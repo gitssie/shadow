@@ -15,11 +15,12 @@ def without_imports(path):
                      if not line.startswith("#import"))
 
 ui = (root / "src/Shadow.app/Screens/Fingerprint/FingerprintDetailViewController.m").read_text()
-assert "return section == 0 ? 8 : 2;" in ui
+assert "return section == 0 ? 9 : 2;" in ui
 row_count = int(re.search(r"return section == 0 \? (\d+) : 2;", ui).group(1))
 label_expression = re.search(r"NSArray \*labels = (@\[.*?\]);", ui).group(1)
 identifier_expression = re.search(r"cell.accessibilityIdentifier = (@\[.*?\])\[indexPath.row\];", ui).group(1)
 assert 'SHDWText(@"TLS fingerprint")' in label_expression
+assert 'SHDWText(@"GPS fingerprint")' in label_expression
 
 assert "webUserAgentChanged:" not in ui
 assert "indexPath.row > 6) return;" in ui
@@ -30,6 +31,10 @@ assert "toggle.enabled = !locked" in tls_row
 assert '@"fingerprint.tls"' in tls_row and "@selector(tlsChanged:)" in tls_row
 tls_handler = re.search(r"- \(void\)tlsChanged:\(UISwitch \*\)toggle \{.*?\n\}", ui, re.S)
 assert tls_handler
+gps_row = ui.split("else if (indexPath.row == 8) {", 1)[1].split("} else", 1)[0]
+assert '@"fingerprint.gps"' in gps_row and "@selector(gpsChanged:)" in gps_row
+gps_handler = re.search(r"- \(void\)gpsChanged:\(UISwitch \*\)toggle \{.*?\n\}", ui, re.S)
+assert gps_handler and "setGPSEnabled:" in gps_handler.group(0)
 
 home = (root / "src/Shadow.app/Screens/Home/HomeViewController.m").read_text()
 refresh = home[home.index("NSDictionary *before ="):home.index("- (void)activityChanged")]
@@ -40,6 +45,7 @@ assert "if (success && changed &&" in refresh and "else if (!success) SHDWShowEr
 source = r'''
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <CoreLocation/CoreLocation.h>
 #import <Shadow/Settings.h>
 #import <Shadow/SHDWPlugin.h>
 #import <Shadow/Fingerprint.h>
@@ -49,8 +55,17 @@ source = r'''
 #import <Shadow/FingerprintOwner.h>
 #import <Shadow/FingerprintAdvertising.h>
 #import <Shadow/FingerprintVolumeTime.h>
+#import "GPSLookup.h"
+#import "SettingsRefresh.h"
 #include <sys/stat.h>
 static NSString *backupFixtureRoot;
+static NSDictionary *gpsFixture;
+static NSUInteger gpsLookups;
+static NSDictionary *managerFetchFingerprintGPS(void) {
+  gpsLookups++;
+  return gpsFixture;
+}
+#define SHDWFetchFingerprintGPS managerFetchFingerprintGPS
 #define SHDW_FINGERPRINT_BACKUP_ROOT backupFixtureRoot.fileSystemRepresentation
 #import <Shadow/FingerprintBackup.h>
 #include <sys/sysctl.h>
@@ -183,6 +198,139 @@ static void verifyTLSManager(void) {
 - (void)setObject:(id)value forKey:(NSString *)key { self.values[key] = value; self.pendingWrite = YES; }
 - (void)removeObjectForKey:(NSString *)key { [self.values removeObjectForKey:key]; self.pendingWrite = YES; }
 @end
+static NSDictionary *GPSFromFixture(NSString *json, NSDate *checkedAt) {
+  return SHDWFingerprintGPSFromResponse([json dataUsingEncoding:NSUTF8StringEncoding], checkedAt);
+}
+
+static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
+  NSDate *checkedAt = [NSDate dateWithTimeIntervalSince1970:1700000000];
+  NSDictionary *paris = GPSFromFixture(@"{\"success\":true,\"ip\":\"198.51.100.1\",\"latitude\":48.86,\"longitude\":2.35}", checkedAt);
+  assert([paris[@"Latitude"] isEqual:@48.86] && [paris[@"Longitude"] isEqual:@2.35]);
+  assert([paris[@"SourceIP"] isEqual:@"198.51.100.1"] && [paris[@"CheckedAt"] isEqual:checkedAt]);
+  NSDictionary *boundary = GPSFromFixture(@"{\"success\":true,\"ip\":\"2001:db8::1\",\"latitude\":-90,\"longitude\":180}", checkedAt);
+  assert(boundary);
+  for (NSDictionary *anchor in @[boundary, GPSFromFixture(
+       @"{\"success\":true,\"ip\":\"2001:db8::2\",\"latitude\":0,\"longitude\":180}", checkedAt)]) {
+    NSDictionary *app = @{@"Fingerprint_Config":@{@"GPS":@{@"Enabled":@YES}},
+                          @"Fingerprint_Data":@{@"GPSAnchor":anchor, @"GPS":anchor}};
+    CLLocation *center = [[CLLocation alloc] initWithLatitude:[anchor[@"Latitude"] doubleValue]
+                                                   longitude:[anchor[@"Longitude"] doubleValue]];
+    BOOL positiveLongitude = NO, negativeLongitude = NO;
+    for (int iteration = 0; iteration < 50; iteration++) {
+      NSDictionary *prepared = SHDWPrepareFingerprintGPS(app);
+      assert(SHDWPreparedFingerprintGPSValid(app, prepared));
+      NSDictionary *sample = prepared[@"GPS"];
+      double longitude = [sample[@"Longitude"] doubleValue];
+      positiveLongitude |= longitude > 0;
+      negativeLongitude |= longitude < 0;
+      CLLocation *location = [[CLLocation alloc] initWithLatitude:[sample[@"Latitude"] doubleValue]
+                                                        longitude:longitude];
+      assert([center distanceFromLocation:location] <= 6000);
+    }
+    assert(positiveLongitude && negativeLongitude);
+  }
+  for (NSString *invalid in @[
+       @"not json", @"[]",
+       @"{\"success\":false,\"ip\":\"198.51.100.1\",\"latitude\":48,\"longitude\":2}",
+       @"{\"success\":1,\"ip\":\"198.51.100.1\",\"latitude\":48,\"longitude\":2}",
+       @"{\"success\":true,\"ip\":\"not an ip\",\"latitude\":48,\"longitude\":2}",
+       @"{\"success\":true,\"ip\":\"198.51.100.1\",\"latitude\":true,\"longitude\":2}",
+       @"{\"success\":true,\"ip\":\"198.51.100.1\",\"latitude\":\"48\",\"longitude\":2}",
+       @"{\"success\":true,\"ip\":\"198.51.100.1\",\"latitude\":91,\"longitude\":2}",
+       @"{\"success\":true,\"ip\":\"198.51.100.1\",\"latitude\":48,\"longitude\":-181}"])
+    assert(!GPSFromFixture(invalid, checkedAt));
+
+  NSString *identifier = @"gps.fixture";
+  NSError *error = nil;
+  assert([store registerApplication:identifier error:&error]);
+  NSMutableDictionary *config = [[store configurationForApplication:identifier] mutableCopy];
+  assert([config[@"GPS"][@"Enabled"] isEqual:@NO]);
+  [config removeObjectForKey:@"GPS"];
+  assert([[SHDWFingerprintConfiguration configurationByValidating:config error:&error][@"GPS"][@"Enabled"] isEqual:@NO]);
+  config[@"GPS"] = @{@"Enabled":@1};
+  assert(![SHDWFingerprintConfiguration configurationByValidating:config error:&error]);
+  assert([store refreshApplication:identifier error:&error]);
+  assert(!gpsLookups && ![settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"]);
+
+  assert([store setLocked:NO forApplication:identifier error:&error]);
+  NSDictionary *before = [settings.userDefaults dictionaryForKey:identifier];
+  assert(![store setGPSEnabled:YES forApplication:identifier error:&error] && error.code == 8);
+  assert(gpsLookups == 1 && [[settings.userDefaults dictionaryForKey:identifier] isEqual:before]);
+
+  gpsFixture = paris;
+  assert([store setGPSEnabled:YES forApplication:identifier error:&error]);
+  assert(gpsLookups == 2);
+  NSDictionary *enabled = [settings.userDefaults dictionaryForKey:identifier];
+  assert([enabled[@"Fingerprint_Config"][@"GPS"][@"Enabled"] isEqual:@YES]);
+  assert([enabled[@"Fingerprint_Data"][@"GPSAnchor"] isEqual:paris]);
+  assert([enabled[@"Fingerprint_Data"][@"VendorIdentifier"] isEqual:before[@"Fingerprint_Data"][@"VendorIdentifier"]]);
+  assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:paris]);
+  assert([store profileForBundleIdentifier:identifier] && gpsLookups == 2);
+
+  gpsFixture = nil;
+  CLLocation *origin = [[CLLocation alloc] initWithLatitude:48.86 longitude:2.35];
+  NSDictionary *projected = nil;
+  for (int iteration = 0; iteration < 50; iteration++) {
+    NSDictionary *last = projected;
+    assert([store refreshApplication:identifier error:&error]);
+    assert(![store refreshApplication:identifier error:&error] && error.code == 6);
+    projected = [settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"];
+    assert(projected && ![projected isEqual:last]);
+    CLLocation *location = [[CLLocation alloc] initWithLatitude:[projected[@"Latitude"] doubleValue]
+                                                      longitude:[projected[@"Longitude"] doubleValue]];
+    assert([origin distanceFromLocation:location] <= 6000);
+    assert([projected[@"SourceIP"] isEqual:paris[@"SourceIP"]]);
+    assert([[settings.userDefaults dictionaryForKey:identifier][@"Fingerprint_Data"][@"GPSAnchor"] isEqual:paris]);
+    assert([store setLocked:NO forApplication:identifier error:&error]);
+  }
+  NSDictionary *prepared = [store prepareGPSForApplication:identifier error:&error];
+  assert([prepared[@"Anchor"] isEqual:paris]);
+  assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:projected]);
+  NSMutableDictionary *app = [[settings.userDefaults dictionaryForKey:identifier] mutableCopy];
+  NSMutableDictionary *replacement = [app[@"Fingerprint_Data"] mutableCopy];
+  replacement[@"GPSAnchor"] = boundary;
+  replacement[@"GPS"] = boundary;
+  app[@"Fingerprint_Data"] = replacement;
+  [settings.userDefaults setObject:app forKey:identifier];
+  assert([settings.userDefaults synchronize]);
+  assert(![store refreshApplication:identifier replaceBackedData:YES preparedGPS:prepared error:&error]);
+  assert(![store lockedForApplication:identifier]);
+  assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:boundary]);
+
+  prepared = [store prepareGPSForApplication:identifier error:&error];
+  assert([prepared[@"Anchor"] isEqual:boundary]);
+  assert([store refreshApplication:identifier replaceBackedData:YES preparedGPS:prepared error:&error]);
+  assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:prepared[@"GPS"]]);
+
+  assert([store setLocked:NO forApplication:identifier error:&error]);
+  assert([store setGPSEnabled:NO forApplication:identifier error:&error]);
+  assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:prepared[@"GPS"]]);
+  assert([store refreshApplication:identifier error:&error]);
+  assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:prepared[@"GPS"]]);
+  assert([store setLocked:NO forApplication:identifier error:&error]);
+  assert([store setGPSEnabled:YES forApplication:identifier error:&error]);
+  assert(gpsLookups == 2 && [[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:prepared[@"GPS"]]);
+  assert([store removeApplication:identifier error:&error]);
+
+  gpsFixture = paris;
+  assert([store registerApplication:identifier error:&error]);
+  assert([store setGPSEnabled:YES forApplication:identifier error:&error]);
+  assert(gpsLookups == 3 && ![store profileForBundleIdentifier:identifier]);
+  assert(![settings fingerprintDataForIdentifier:identifier]);
+  assert([store setGPSEnabled:NO forApplication:identifier error:&error]);
+  assert(![settings fingerprintDataForIdentifier:identifier]);
+  assert([store refreshApplication:identifier error:&error]);
+  assert([[store profileForBundleIdentifier:identifier][@"GPSAnchor"] isEqual:paris]);
+  assert([[store profileForBundleIdentifier:identifier][@"GPS"] isEqual:paris]);
+  assert([store setLocked:NO forApplication:identifier error:&error]);
+  assert([store setGPSEnabled:YES forApplication:identifier error:&error] && gpsLookups == 3);
+  assert([settings refreshFingerprintDataForIdentifier:identifier]);
+  assert(gpsLookups == 3);
+  assert(SHDWGPSSampleMatchesAnchor([store profileForBundleIdentifier:identifier][@"GPS"], paris));
+  assert([store removeApplication:identifier error:&error]);
+  puts("fingerprint GPS: first-enable lookup, offline radius, transactional refresh and retention passed");
+}
+
 int main(int argc, const char **argv) { @autoreleasepool {
   verifyManagerRowCatalog();
   verifyTLSManager();
@@ -643,6 +791,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(!SHDWFingerprintDataIsReadOnly(backedBundle, backedData));
   assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:&error]);
   assert(SHDWFingerprintDataIsReadOnly(backedBundle, backedData));
+  assert(![store setGPSEnabled:YES forApplication:backedBundle error:&error] && error.code == 8);
+  assert(!gpsLookups && [[defaults dictionaryForKey:backedBundle] isEqual:backedApp]);
   assert(!SHDWFingerprintDataIsReadOnly(@"other.fixture", backedData));
   assert(!SHDWFingerprintDataIsReadOnly(backedBundle, @{@"VendorIdentifier":NSUUID.UUID.UUIDString}));
   assert(!SHDWFingerprintDataIsReadOnly(backedBundle, @{}));
@@ -662,6 +812,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert([[defaults dictionaryForKey:backedBundle][@"Fingerprint_Data"] isEqual:backedData]);
   assert([store refreshApplication:backedBundle replaceBackedData:YES error:&error]);
   assert(![[defaults dictionaryForKey:backedBundle][@"Fingerprint_Data"] isEqual:backedData]);
+  verifyGPS(store, settings);
   assert([NSFileManager.defaultManager removeItemAtPath:backupFixtureRoot error:&error]);
   puts("fingerprint configuration: validation, hardware catalog, literal radio selections, defaults, read-only legacy, locks, data isolation and rollback passed");
   puts("fingerprint manager: registered default on, registration, persistence, refresh, digest stability, isolation and removal passed");
@@ -673,8 +824,8 @@ with tempfile.TemporaryDirectory(prefix="shadow-manager-tests-") as tmp:
     src.write_text(source)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
                     "-Wno-deprecated-declarations", "-Wno-unused-variable", "-fsanitize=address,undefined",
-                    "-framework", "Foundation", "-I", str(framework / "Headers"),
-                    str(src), "-o", str(binary)], check=True)
+                    "-framework", "Foundation", "-framework", "CoreLocation", "-I", str(framework / "Headers"), "-I", str(framework / "Fingerprint"),
+                    str(framework / "Fingerprint/GPSLookup.m"), str(src), "-o", str(binary)], check=True)
     subprocess.run([str(binary), "--migration-write"], check=True)
     subprocess.run([str(binary), "--migration-read"], check=True)
     subprocess.run([str(binary)], check=True)

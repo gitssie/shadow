@@ -6,6 +6,8 @@
 #import <Shadow/SHDWPlugin.h>
 #import "Profile.h"
 #import "StoredApplication.h"
+#import "GPSLookup.h"
+#import "SettingsRefresh.h"
 #import "../../common.h"
 
 static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
@@ -68,7 +70,8 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
 - (NSDictionary *)profileForBundleIdentifier:(NSString *)bundleID {
   if (![self validIdentifier:bundleID error:nil]) return nil;
   id data = [self application:bundleID][@"Fingerprint_Data"];
-  return [data isKindOfClass:NSDictionary.class] && [data count] > 0 ? [data copy] : nil;
+  return [data isKindOfClass:NSDictionary.class] && [data count] > 0 &&
+      !SHDWFingerprintGPSOnlyData(data) ? [data copy] : nil;
 }
 
 - (BOOL)saveApplication:(NSDictionary *)app identifier:(NSString *)bundleID
@@ -108,21 +111,55 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   return [self refreshApplication:bundleID replaceBackedData:NO error:error];
 }
 
+- (NSDictionary *)registeredEnabledApplication:(NSString *)bundleID error:(NSError **)error {
+  if (![self validIdentifier:bundleID error:error]) return nil;
+  NSDictionary *app = [self application:bundleID];
+  if (!SHDWFingerprintApplicationIsRegistered(app)) {
+    SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
+    return nil;
+  }
+  if (!SHDWFingerprintApplicationEnabled(app)) {
+    SHDWFingerprintStoreFailure(error, 5, @"Fingerprint is disabled.");
+    return nil;
+  }
+  return app;
+}
+
+- (NSDictionary *)GPSForApplicationRecord:(NSDictionary *)app error:(NSError **)error {
+  NSDictionary *gps = SHDWPrepareFingerprintGPS(app);
+  if (!gps) {
+    SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
+  }
+  return gps;
+}
+
+- (NSDictionary *)prepareGPSForApplication:(NSString *)bundleID error:(NSError **)error {
+  NSDictionary *app = [self registeredEnabledApplication:bundleID error:error];
+  return app ? [self GPSForApplicationRecord:app error:error] : nil;
+}
+
 - (BOOL)refreshApplication:(NSString *)bundleID replaceBackedData:(BOOL)replaceBackedData error:(NSError **)error {
+  NSDictionary *app = [self registeredEnabledApplication:bundleID error:error];
+  if (!app) return NO;
+  if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleID, app[@"Fingerprint_Data"])) return YES;
+  if (SHDWFingerprintApplicationLocked(app)) {
+    return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
+  }
+
+  NSDictionary *gps = [self GPSForApplicationRecord:app error:error];
+  return gps && [self refreshApplication:bundleID replaceBackedData:replaceBackedData preparedGPS:gps error:error];
+}
+
+- (BOOL)refreshApplication:(NSString *)bundleID replaceBackedData:(BOOL)replaceBackedData preparedGPS:(NSDictionary *)gps error:(NSError **)error {
   @synchronized(ShadowSettings.sharedInstance) {
-    if (![self validIdentifier:bundleID error:error]) return NO;
-    NSDictionary *app = [self application:bundleID];
-    if (!SHDWFingerprintApplicationIsRegistered(app)) {
-      return SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
-    }
-    if (!SHDWFingerprintApplicationEnabled(app)) {
-      return SHDWFingerprintStoreFailure(error, 5, @"Fingerprint is disabled.");
-    }
+    NSDictionary *app = [self registeredEnabledApplication:bundleID error:error];
+    if (!app) return NO;
     if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleID, app[@"Fingerprint_Data"])) return YES;
     if (SHDWFingerprintApplicationLocked(app)) {
       return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
     }
-    if (![ShadowSettings.sharedInstance refreshFingerprintDataForIdentifier:bundleID lockOnSuccess:YES replaceBackedData:replaceBackedData]) {
+    if (![ShadowSettings.sharedInstance refreshFingerprintDataForIdentifier:bundleID lockOnSuccess:YES
+                                                           replaceBackedData:replaceBackedData preparedGPS:gps]) {
       return SHDWFingerprintStoreFailure(error, 2, @"Unable to generate a valid device profile.");
     }
     return YES;
@@ -165,10 +202,71 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
       return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
     NSDictionary *validated = [SHDWFingerprintConfiguration configurationByValidating:configuration error:error];
     if (!validated) return NO;
+    if (SHDWGPSConfigEnabled(validated) != SHDWGPSConfigEnabled(existing[@"Fingerprint_Config"]))
+      return SHDWFingerprintStoreFailure(error, 7, @"Invalid fingerprint configuration.");
     NSMutableDictionary *updated = [validated mutableCopy];
     updated[@"UpdatedAt"] = @(NSDate.date.timeIntervalSince1970);
     NSMutableDictionary *app = [existing mutableCopy];
     app[@"Fingerprint_Config"] = updated;
+    return [self saveApplication:app identifier:bundleID error:error];
+  }
+}
+
+- (BOOL)setGPSEnabled:(BOOL)enabled forApplication:(NSString *)bundleID error:(NSError **)error {
+  if (![self validIdentifier:bundleID error:error]) return NO;
+  NSDictionary *previous = [self application:bundleID];
+  if (!SHDWFingerprintApplicationIsRegistered(previous))
+    return SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
+  if (SHDWFingerprintApplicationLocked(previous))
+    return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
+
+  NSDictionary *fetched = nil;
+  id previousData = previous[@"Fingerprint_Data"];
+  id previousAnchor = [previousData isKindOfClass:NSDictionary.class] ? previousData[@"GPSAnchor"] : nil;
+  if (enabled && !SHDWFingerprintGPSFieldsValid(previousData) &&
+      SHDWFingerprintDataIsReadOnly(bundleID, previousData))
+    return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before enabling GPS.");
+  if (enabled && !SHDWGPSDataValid(previousAnchor)) {
+    fetched = SHDWFetchFingerprintGPS();
+    if (!SHDWGPSDataValid(fetched))
+      return SHDWFingerprintStoreFailure(error, 8, @"Could not get the location of the current public IP.");
+  }
+
+  @synchronized(ShadowSettings.sharedInstance) {
+    NSDictionary *current = [self application:bundleID];
+    if (!SHDWFingerprintApplicationIsRegistered(current))
+      return SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
+    if (SHDWFingerprintApplicationLocked(current))
+      return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
+
+    id data = current[@"Fingerprint_Data"];
+    BOOL hasData = [data isKindOfClass:NSDictionary.class];
+    id anchor = hasData ? data[@"GPSAnchor"] : nil;
+    id sample = hasData ? data[@"GPS"] : nil;
+    BOOL validAnchor = SHDWGPSDataValid(anchor);
+    BOOL validSample = SHDWGPSSampleMatchesAnchor(sample, anchor);
+    if (enabled == SHDWGPSConfigEnabled(current[@"Fingerprint_Config"]) &&
+        (!enabled || validSample))
+      return YES;
+    if (enabled && !validSample && SHDWFingerprintDataIsReadOnly(bundleID, data))
+      return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before enabling GPS.");
+    if (enabled && !validAnchor) {
+      if (!fetched || ![previous isEqual:current])
+        return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
+      anchor = fetched;
+    }
+
+    NSMutableDictionary *app = [current mutableCopy];
+    NSMutableDictionary *configuration = [[self configurationForApplication:bundleID] mutableCopy];
+    configuration[@"GPS"] = @{@"Enabled":@(enabled)};
+    configuration[@"UpdatedAt"] = @(NSDate.date.timeIntervalSince1970);
+    app[@"Fingerprint_Config"] = configuration;
+    if (enabled && !validSample) {
+      NSMutableDictionary *updated = hasData ? [data mutableCopy] : [NSMutableDictionary new];
+      updated[@"GPSAnchor"] = anchor;
+      updated[@"GPS"] = anchor;
+      app[@"Fingerprint_Data"] = updated;
+    }
     return [self saveApplication:app identifier:bundleID error:error];
   }
 }

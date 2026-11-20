@@ -4,6 +4,7 @@
 #import "../common.h"
 #import <Shadow/Settings.h>
 #import <Shadow/Fingerprint.h>
+#import <Shadow/FingerprintGPS.h>
 #import <Shadow/FingerprintState.h>
 #import <Shadow/FingerprintConfiguration.h>
 #include <math.h>
@@ -55,7 +56,10 @@ static NSDictionary *StateMobileFingerprint(NSString *mode, NSDictionary *target
     }
     if ([mode isEqual:@"state-fingerprint-reset-check"]) {
         Require(SHDWFingerprintApplicationEnabled(app),@"Fingerprint is disabled.");
-        return @{@"ready":@YES};
+        NSError *failure = nil;
+        NSDictionary *gps = [SHDWFingerprintStore.sharedStore prepareGPSForApplication:identifier error:&failure];
+        Require(gps != nil, failure.localizedDescription ?: @"Could not prepare the GPS fingerprint.");
+        return @{@"ready":@YES, @"gps":gps};
     }
     if ([mode isEqual:@"state-fingerprint-reset"]) {
         Require(getppid()==keychainParent && TargetStopped(target),@"The application must remain stopped before resetting its fingerprint");
@@ -63,10 +67,12 @@ static NSDictionary *StateMobileFingerprint(NSString *mode, NSDictionary *target
         NSString *expected=request[@"idfv"];
         Require([app[@"Fingerprint_Data"][@"VendorIdentifier"] isEqual:expected],@"The application identity changed before fingerprint reset.");
         SHDWFingerprintStore *store=SHDWFingerprintStore.sharedStore;NSError *failure=nil;
+        NSDictionary *gps = request[@"gps"];
+        Require([gps isKindOfClass:NSDictionary.class], @"Fingerprint GPS preparation is missing.");
         BOOL locked=[store lockedForApplication:identifier],refreshed=NO;
         @try {
             Require(!locked || [store setLocked:NO forApplication:identifier error:&failure],failure.localizedDescription ?: @"Cannot unlock fingerprint");
-            refreshed=[store refreshApplication:identifier replaceBackedData:YES error:&failure];
+            refreshed=[store refreshApplication:identifier replaceBackedData:YES preparedGPS:gps error:&failure];
             Require(refreshed,failure.localizedDescription ?: @"Cannot refresh fingerprint");
         } @finally {
             if(!refreshed && locked && ![store lockedForApplication:identifier])Require([store setLocked:YES forApplication:identifier error:&failure],@"Cannot restore fingerprint lock");
@@ -93,6 +99,9 @@ static NSDictionary *StateMobileFingerprint(NSString *mode, NSDictionary *target
     Require([fingerprint isKindOfClass:NSDictionary.class] && [fingerprint[@"data"] isKindOfClass:NSDictionary.class] &&
         [fingerprint[@"configuration"] isKindOfClass:NSDictionary.class] &&
         [NSPropertyListSerialization propertyList:@[fingerprint[@"data"], fingerprint[@"configuration"]] isValidForFormat:NSPropertyListBinaryFormat_v1_0], @"Archived fingerprint preferences cannot be imported");
+    NSDictionary *profile = fingerprint[@"data"];
+    if (profile[@"GPS"] || profile[@"GPSAnchor"] || SHDWGPSConfigEnabled(fingerprint[@"configuration"]))
+        Require(SHDWGPSSampleMatchesAnchor(profile[@"GPS"], profile[@"GPSAnchor"]), @"Archived GPS fingerprint is invalid.");
     Require(!fingerprint[@"resetBaseline"] || SHDWFingerprintResetBaselineValid(fingerprint[@"resetBaseline"]), @"Archived directory reset baseline is invalid");
     if (fingerprint[@"resetBaseline"]) {
         NSMutableSet *identifiers = [NSMutableSet new];
@@ -379,7 +388,10 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
             return @{@"ok":@YES,@"result":[StateEncode(result) base64EncodedStringWithOptions:0]};
         }
         NSDictionary *target = [backend resolveBundle:identifier error:&error]; if(!target)return StateErrorTerminal(error);
-        StateWorkerValue(target[@"authority"], ([action isEqual:@"backupAndReset"] || [action isEqual:@"discardAndReset"])?@"state-fingerprint-reset-check":@"state-registration", nil);
+        BOOL resetting = [action isEqual:@"backupAndReset"] || [action isEqual:@"discardAndReset"];
+        NSDictionary *preflight = StateWorkerValue(target[@"authority"], resetting ? @"state-fingerprint-reset-check" : @"state-registration", nil);
+        NSDictionary *preparedGPS = resetting ? preflight[@"gps"] : nil;
+        if (resetting) Require([preparedGPS isKindOfClass:NSDictionary.class], @"Fingerprint GPS preparation is missing.");
         SHDWAppStateStore *store = [[SHDWAppStateStore alloc] initWithRoot:StateStorage ownerUID:501 ownerGID:501 backend:backend error:&error]; if(!store)return StateErrorTerminal(error);
         store.progressHandler=StateProgressHandler(^(NSDictionary *frame){StateOutput(frame);});
         id result = nil;
@@ -398,7 +410,7 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
                         resetStage=step;StateParent();Require(TargetStopped(authority),@"Target application restarted; reset stopped");
                         stateFailureCode=@"idfv_mismatch";Require([StateReadExternalIdentity(identifier) isEqual:expected],@"The application identity changed during reset.");stateFailureCode=@"operation_failed";
                         StateOutput(@{@"event":@"progress",@"progress":@{@"phase":@"reset",@"stage":step}});
-                        if([step isEqual:@"fingerprint"]){mutated=YES;StateWorkerValue(authority,@"state-fingerprint-reset",@{@"idfv":expected});}
+                        if([step isEqual:@"fingerprint"]){mutated=YES;StateWorkerValue(authority,@"state-fingerprint-reset",@{@"idfv":expected, @"gps":preparedGPS});}
                         else CleanupRunStep(authority,step,queries);
                     }
                     resetStage=@"verify";StateParent();StateOutput(@{@"event":@"progress",@"progress":@{@"phase":@"reset",@"stage":@"verify"}});

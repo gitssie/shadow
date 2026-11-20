@@ -326,3 +326,7 @@
 
 "Newest first" = "最新优先";
 "Oldest first" = "最早优先";
+"GPS fingerprint" = "GPS 指纹";
+"Could not prepare the GPS fingerprint." = "无法准备 GPS 指纹。";
+"Could not get the location of the current public IP." = "无法获取当前公网 IP 的位置。";
+"Reset the backed-up fingerprint before enabling GPS." = "请先重置已备份的指纹，再开启 GPS。";

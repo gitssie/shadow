@@ -141,6 +141,7 @@ verify-fingerprint:
 	python3 verify-fingerprint-identity-settings.py
 	python3 verify-fingerprint-identity-storage.py
 	python3 verify-fingerprint-storage.py
+	python3 verify-fingerprint-gps-runtime.py
 	python3 verify-map-defaults.py
 	python3 verify-fingerprint-interfaces.py
 	python3 verify-receipts.py

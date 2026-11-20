@@ -509,6 +509,7 @@ void shdw_universal_fingerprint(SHDWHookSession *hooks) {
     if(!shdw_fingerprint_enabled) return;
     shdw_universal_fingerprint_localization(hooks);
     shdw_universal_fingerprint_interfaces(hooks);
+    shdw_universal_fingerprint_gps(hooks, shdw_fingerprint_bundle_id);
     shdw_universal_url_resources(hooks);
     shdw_universal_file_attributes(hooks);
     shdw_universal_fingerprint_prepare(hooks);

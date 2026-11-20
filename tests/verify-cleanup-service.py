@@ -14,7 +14,7 @@ source = r'''
 #include <assert.h>
 NSString *SHDWLocalizedText(NSString *value) { return value; }
 NSString *JBPath(NSString *value) { return value; }
-static BOOL enabled, locked, rejectRefresh, noOpRefresh;
+static BOOL enabled, locked, rejectRefresh, noOpRefresh, rejectGPS;
 static NSDictionary *configuration;
 static NSUInteger generation;
 static NSString *CurrentVendor(void) { return [NSString stringWithFormat:@"11111111-1111-4111-8111-%012lu", (unsigned long)generation]; }
@@ -30,7 +30,16 @@ static NSMutableArray *calls, *events;
 - (NSDictionary *)configurationForApplication:(NSString *)identifier { return configuration; }
 - (BOOL)setConfiguration:(NSDictionary *)value forApplication:(NSString *)identifier error:(NSError **)error { assert(!"cleanup must preserve existing configuration"); return NO; }
 - (BOOL)refreshApplication:(NSString *)identifier error:(NSError **)error { assert(!"cleanup must explicitly replace backed data"); return NO; }
-- (BOOL)refreshApplication:(NSString *)identifier replaceBackedData:(BOOL)replaceBackedData error:(NSError **)error {
+- (NSDictionary *)prepareGPSForApplication:(NSString *)identifier error:(NSError **)error {
+    (void)identifier;
+    if (rejectGPS) {
+        *error = [NSError errorWithDomain:@"fixture" code:97 userInfo:nil];
+        return nil;
+    }
+    return @{};
+}
+- (BOOL)refreshApplication:(NSString *)identifier replaceBackedData:(BOOL)replaceBackedData preparedGPS:(NSDictionary *)gps error:(NSError **)error {
+    assert(gps != nil);
     assert(replaceBackedData); assert(enabled && !locked); [calls addObject:@"refresh"]; if(rejectRefresh) { *error=[NSError errorWithDomain:@"fixture" code:98 userInfo:@{NSLocalizedDescriptionKey:@"refresh failed"}]; return NO; } if(!noOpRefresh) generation++; locked=YES; return YES;
 }
 @end
@@ -129,6 +138,11 @@ static void Next(void) {
         noOpRefresh=YES;
         assert([NSFileManager.defaultManager removeItemAtPath:@SHDW_FINGERPRINT_BACKUP_ROOT error:NULL]);
         Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"refresh",@"finalize",@"recheck"],NO,^(NSError *e){assert(e.code==9 && generation==5 && locked);});break;
+    case 15:
+        locked=YES;rejectGPS=YES;
+        Run(@[@"files",@"fingerprint"],@[],NO,^(NSError *e){
+            assert(e.code==97 && locked && generation==5 && ![e.userInfo[@"stateMayBePartial"]boolValue]);
+        });break;
     default:
         puts("cleanup service: ordered stages, automatic unlock/lock restoration, disabled preflight, optional refresh, backed replacement, configuration preservation and strict final recheck passed");exit(0);
     }

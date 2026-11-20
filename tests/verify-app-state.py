@@ -384,13 +384,15 @@ static void ResetBaselineArchiveTests(NSString *base) {
     NSDictionary *baseline=@{@"Version":@1,@"Containers":@{BID:@{@"Identity":[@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0],@"Seconds":@999000000,@"Nanoseconds":@123456789}}};
     FakeBackend *backend=[FakeBackend new];backend.calls=[NSMutableArray new];backend.keychain=@[];backend.preferences=@{};
     backend.target=@{@"bundleID":BID,@"token":@"baseline-install",@"version":@"1",@"build":@"1",@"containers":@{@"data":data},@"keychainGroups":@[]};
-    NSMutableDictionary *saved=[FP(A,@"saved-baseline",NO) mutableCopy];saved[@"resetBaseline"]=baseline;backend.fingerprint=saved;
+    NSDictionary *anchor=@{@"Latitude":@34.05,@"Longitude":@(-118.24),@"SourceIP":@"192.0.2.10",@"CheckedAt":[NSDate dateWithTimeIntervalSince1970:100]};
+    NSMutableDictionary *saved=[FP(A,@"saved-baseline",NO) mutableCopy];saved[@"resetBaseline"]=baseline;NSMutableDictionary *profile=[saved[@"data"] mutableCopy];profile[@"GPSAnchor"]=anchor;profile[@"GPS"]=anchor;saved[@"data"]=profile;backend.fingerprint=saved;
     NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];Check(store!=nil,@"create reset baseline store");
     Check([store backupBundle:BID metadata:nil error:&error]!=nil,[NSString stringWithFormat:@"backup optional baseline: %@",error]);
     NSString *statePath=SnapshotPath(root,A,@"state.tar.zst");NSData *oldState=[NSData dataWithContentsOfFile:statePath];
     backend.fingerprint=FP(B,@"current",NO);SetBirth(documents,1700000000,0);Put(data,@"Documents/value",Bytes(@"live"));Reset(backend);
     Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,[NSString stringWithFormat:@"restore optional baseline: %@",error]);
     Check([backend.fingerprint[@"resetBaseline"]isEqual:baseline],@"backup did not restore original reset baseline");
+    Check([backend.fingerprint[@"data"][@"GPSAnchor"]isEqual:anchor],@"backup did not restore the original GPS anchor");
     Check(SameBirth(savedDates,Times(documents))&&[Get(data,@"Documents/value")isEqual:Bytes(@"saved")],@"baseline restore changed archived Documents time or content");
     Check([oldState isEqual:[NSData dataWithContentsOfFile:statePath]],@"restore rewrote saved baseline archive");
     backend.fingerprint=FP(C,@"legacy-without-baseline",NO);Reset(backend);
@@ -398,6 +400,7 @@ static void ResetBaselineArchiveTests(NSString *base) {
     NSDictionary *legacyDates=Times(documents);backend.fingerprint=FP(B,@"live",NO);SetBirth(documents,1700000100,0);Reset(backend);
     Check([store restoreBundle:BID idfv:C saveCurrent:NO error:&error]!=nil,[NSString stringWithFormat:@"legacy backup baseline compatibility: %@",error]);
     Check(SameBirth(legacyDates,Times(documents)),@"legacy restore randomized Documents creation time");
+    Check(!backend.fingerprint[@"data"][@"GPSAnchor"],@"legacy identity acquired a GPS anchor");
     puts("app-state reset baseline: optional metadata roundtrip, old identity compatibility, preserved archive bytes and exact Documents creation time passed");
 }
 static void StatePreferenceReplayTests(NSString *base) {

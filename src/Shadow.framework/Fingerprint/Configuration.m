@@ -162,6 +162,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
   return @{@"Version":@1, @"System":system,
     @"Network":@{@"RadioTechnologies":@[@"4g",@"5g"], @"Transport":@"auto"},
     @"Receipts":@{@"InterceptEnabled":@YES}, @"Advertising":@{@"Mode":@"zero"},
+    @"GPS":@{@"Enabled":@NO},
     @"Localization":@{@"Region":@"native", @"Language":@"native", @"TimeZone":@"native"}};
 }
 + (BOOL)usesCurlTransportForConfiguration:(NSDictionary *)configuration {
@@ -358,7 +359,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
 }
 
 + (NSDictionary *)configurationByValidating:(id)value error:(NSError **)error {
-  if (!SHDWConfigurationKeys(value, @[@"Version",@"System",@"Network",@"Receipts"], @[@"UpdatedAt",@"Advertising",@"Localization",@"WebKit"]))
+  if (!SHDWConfigurationKeys(value, @[@"Version",@"System",@"Network",@"Receipts"], @[@"UpdatedAt",@"Advertising",@"Localization",@"WebKit",@"GPS"]))
     return SHDWConfigurationInvalid(error);
   NSDictionary *localization = SHDWConfigurationLocalization(value[@"Localization"]);
   if (!localization) return SHDWConfigurationInvalid(error);
@@ -382,6 +383,11 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
   id advertising=value[@"Advertising"];
   if (advertising && (!SHDWConfigurationKeys(advertising,@[@"Mode"],@[]) ||
       ![@[@"system",@"zero",@"perApp"] containsObject:advertising[@"Mode"]])) return SHDWConfigurationInvalid(error);
+  id gps = value[@"GPS"];
+  if (gps && (!SHDWConfigurationKeys(gps, @[@"Enabled"], @[]) ||
+      ![gps[@"Enabled"] isKindOfClass:NSNumber.class] ||
+      CFGetTypeID((__bridge CFTypeRef)gps[@"Enabled"]) != CFBooleanGetTypeID()))
+    return SHDWConfigurationInvalid(error);
   NSArray *radios=network[@"RadioTechnologies"];
   if (![radios isKindOfClass:NSArray.class] || radios.count > 2)
     return SHDWConfigurationInvalid(error);
@@ -399,6 +405,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
   if (!normalizedNetwork[@"Transport"]) normalizedNetwork[@"Transport"] = @"auto";
   normalized[@"Network"] = normalizedNetwork;
   normalized[@"Localization"] = localization;
+  normalized[@"GPS"] = gps ?: @{@"Enabled":@NO};
   return [NSPropertyListSerialization propertyListWithData:
     [NSPropertyListSerialization dataWithPropertyList:normalized format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil]
     options:NSPropertyListImmutable format:NULL error:nil];

@@ -22,6 +22,7 @@ void shdw_universal_fingerprint_identity_prepare(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_receipts(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_receipts_prepare(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_interfaces(SHDWHookSession *hooks);
+void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID);
 NSString *shdw_fingerprint_bundle_identifier_for_caller(const void *caller);
 void shdw_universal_fingerprint_prepare(SHDWHookSession *hooks);
 BOOL shdw_fingerprint_is_enabled(void);

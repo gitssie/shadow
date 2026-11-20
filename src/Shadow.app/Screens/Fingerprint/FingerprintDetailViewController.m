@@ -2,6 +2,7 @@
 #import "Appearance/Theme.h"
 #import <Shadow/Fingerprint.h>
 #import <Shadow/FingerprintConfiguration.h>
+#import <Shadow/FingerprintGPS.h>
 
 // A selection stays local until Done; the store enforces the lock again on save.
 @interface SHDWConfigurationSelectionController : UITableViewController <UISearchResultsUpdating>
@@ -53,6 +54,7 @@
 
 @interface SHDWFingerprintDetailViewController ()
 @property(nonatomic, copy) NSString *bundleIdentifier;
+@property(nonatomic) BOOL savingGPS;
 @end
 @implementation SHDWFingerprintDetailViewController
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier name:(NSString *)name {
@@ -64,7 +66,7 @@
 }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.tableView reloadData]; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 8 : 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 9 : 2; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; cell.selectionStyle = UITableViewCellSelectionStyleNone; cell.textLabel.textColor = SHDWInk(); cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; cell.detailTextLabel.font = cell.textLabel.font; cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     if (indexPath.section == 0) {
@@ -73,9 +75,9 @@
         BOOL locked = [store lockedForApplication:self.bundleIdentifier];
         cell.textLabel.textColor = locked ? UIColor.secondaryLabelColor : SHDWInk();
         NSDictionary *localization = [SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:configuration];
-        NSArray *labels = @[@"iOS", SHDWText(@"Region"), SHDWText(@"Time zone"), SHDWText(@"Language"), SHDWText(@"Network"), SHDWText(@"Receipt interception"), SHDWText(@"Advertising tracking"), SHDWText(@"TLS fingerprint")];
+        NSArray *labels = @[@"iOS", SHDWText(@"Region"), SHDWText(@"Time zone"), SHDWText(@"Language"), SHDWText(@"Network"), SHDWText(@"Receipt interception"), SHDWText(@"Advertising tracking"), SHDWText(@"TLS fingerprint"), SHDWText(@"GPS fingerprint")];
         cell.textLabel.text = labels[indexPath.row];
-        cell.accessibilityIdentifier = @[@"fingerprint.system", @"fingerprint.region", @"fingerprint.time-zone", @"fingerprint.language", @"fingerprint.network", @"fingerprint.receipts-row", @"fingerprint.advertising-mode", @"fingerprint.tls-row"][indexPath.row];
+        cell.accessibilityIdentifier = @[@"fingerprint.system", @"fingerprint.region", @"fingerprint.time-zone", @"fingerprint.language", @"fingerprint.network", @"fingerprint.receipts-row", @"fingerprint.advertising-mode", @"fingerprint.tls-row", @"fingerprint.gps-row"][indexPath.row];
         if (indexPath.row == 0) {
             NSDictionary *profile = [SHDWFingerprintConfiguration systemProfileForConfiguration:configuration];
             cell.detailTextLabel.text = profile[@"Version"] ?: UIDevice.currentDevice.systemVersion;
@@ -95,6 +97,20 @@
             toggle.on = [SHDWFingerprintConfiguration usesCurlTransportForConfiguration:configuration]; toggle.enabled = !locked;
             toggle.accessibilityIdentifier = @"fingerprint.tls";
             [toggle addTarget:self action:@selector(tlsChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
+        } else if (indexPath.row == 8) {
+            UISwitch *toggle = [UISwitch new];
+            toggle.onTintColor = SHDWAccent();
+            toggle.on = SHDWGPSConfigEnabled(configuration);
+            toggle.enabled = !locked && !self.savingGPS;
+            toggle.accessibilityIdentifier = @"fingerprint.gps";
+            [toggle addTarget:self action:@selector(gpsChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            if (toggle.on) {
+                NSDictionary *location = [store profileForBundleIdentifier:self.bundleIdentifier][@"GPS"];
+                cell.detailTextLabel.text = SHDWGPSCoordinatesValid(location[@"Latitude"], location[@"Longitude"])
+                    ? [NSString stringWithFormat:@"%.4f, %.4f", [location[@"Latitude"] doubleValue], [location[@"Longitude"] doubleValue]]
+                    : SHDWText(@"Refresh fingerprint");
+            }
         } else {
             UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent(); toggle.on = [configuration[@"Receipts"][@"InterceptEnabled"] boolValue]; toggle.enabled = !locked;
             toggle.accessibilityIdentifier = @"fingerprint.receipts"; [toggle addTarget:self action:@selector(receiptsChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
@@ -135,6 +151,26 @@
     network[@"Transport"] = toggle.on ? @"auto" : @"native";
     configuration[@"Network"] = network;
     if (![self saveConfiguration:configuration]) toggle.on = !toggle.on;
+}
+- (void)gpsChanged:(UISwitch *)toggle {
+    BOOL enabled = toggle.on;
+    NSString *identifier = self.bundleIdentifier;
+    self.savingGPS = YES;
+    toggle.enabled = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL saved = [[SHDWFingerprintStore sharedStore] setGPSEnabled:enabled forApplication:identifier error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.savingGPS = NO;
+            [self.tableView reloadData];
+            if (!saved && self.viewIfLoaded.window) {
+                NSString *message = SHDWText(error.localizedDescription ?: @"Could not prepare the GPS fingerprint.");
+                NSError *localized = [NSError errorWithDomain:error.domain ?: @"Shadow" code:error.code
+                    userInfo:@{NSLocalizedDescriptionKey: message}];
+                SHDWShowError(self, localized);
+            }
+        });
+    });
 }
 - (void)receiptsChanged:(UISwitch *)toggle {
     NSMutableDictionary *configuration = [[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier] mutableCopy];

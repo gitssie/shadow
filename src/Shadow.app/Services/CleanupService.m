@@ -161,6 +161,13 @@ static NSError *SHDWCleanupError(NSInteger code, NSString *message, NSString *st
             if (!error && [selection containsObject:@"fingerprint"] && ![store enabledForApplication:identifier])
                 error = SHDWCleanupError(4, @"Enable the fingerprint, or deselect Refresh fingerprint.", @"fingerprint", NO);
             for (NSString *step in order) update(step, [selection containsObject:step] ? @"pending" : @"skipped", nil);
+            NSDictionary *preparedGPS = nil;
+            if (!error && [selection containsObject:@"fingerprint"]) {
+                activeStep = @"fingerprint";
+                preparedGPS = [store prepareGPSForApplication:identifier error:&error];
+                if (!preparedGPS && !error)
+                    error = SHDWCleanupError(6, @"Could not prepare the GPS fingerprint.", activeStep, NO);
+            }
             update(@"recheck", @"pending", nil);
             NSDictionary *plan = error ? nil : [self invokeHelper:@[@"inspect", identifier] error:&error];
             NSString *token = [plan[@"token"] isKindOfClass:NSString.class] ? plan[@"token"] : nil;
@@ -184,7 +191,7 @@ static NSError *SHDWCleanupError(NSInteger code, NSString *message, NSString *st
                         if (wasLocked && ![store setLocked:NO forApplication:identifier error:&error] && !error)
                             error = SHDWCleanupError(6, @"Unable to refresh the fingerprint.", step, mutated);
                         if (!error) {
-                            refreshed = [store refreshApplication:identifier replaceBackedData:YES error:&error];
+                            refreshed = [store refreshApplication:identifier replaceBackedData:YES preparedGPS:preparedGPS error:&error];
                             if (!refreshed && !error) error = SHDWCleanupError(6, @"Unable to refresh the fingerprint.", step, mutated);
                         }
                     } @finally {

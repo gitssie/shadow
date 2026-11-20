@@ -1,0 +1,334 @@
+"""Exercise GPS projection with real Core Location objects and ImageIO bytes."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+if sys.platform != "darwin":
+    raise SystemExit("This optional check requires Core Location and ImageIO")
+
+root = Path(__file__).resolve().parents[1]
+core = root / "src/ShadowCore.dylib"
+policy = core / "policy"
+headers = root / "src/Shadow.framework/Headers"
+fixture = r'''
+#import "FingerprintGPSProjection.h"
+#import "SHDWHookSession.h"
+#import <Shadow/Core.h>
+#import <ImageIO/ImageIO.h>
+#include <errno.h>
+#include <assert.h>
+#include <math.h>
+
+void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID);
+
+static _Thread_local NSUInteger internalDepth;
+static NSDictionary *configuration;
+static NSDictionary *fingerprintData;
+static NSData *photoData;
+static CLLocation *managerLocation;
+static id __weak nativeDelegate;
+static NSUInteger installs;
+static NSMutableArray<BOOL (^)(SHDWHookSession *)> *pending;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wincomplete-implementation"
+@implementation Shadow
++ (void)shdwEnterInternalRead { internalDepth++; }
++ (void)shdwExitInternalRead { assert(internalDepth); internalDepth--; }
++ (BOOL)shdwIsInternalRead { return internalDepth > 0; }
+@end
+
+static void setNativeDelegate(id receiver, SEL selector, id delegate) {
+    (void)receiver;
+    (void)selector;
+    nativeDelegate = delegate;
+    errno = EDOM;
+}
+
+static CLLocation *readNativeLocation(id receiver, SEL selector) {
+    (void)receiver;
+    (void)selector;
+    errno = EDOM;
+    return managerLocation;
+}
+
+static NSData *readNativePhoto(id receiver, SEL selector) {
+    (void)receiver;
+    (void)selector;
+    errno = EDOM;
+    return photoData;
+}
+
+@implementation SHDWHookSession
+- (BOOL)performWhenTargetAvailable:(BOOL (^)(SHDWHookSession *session))attempt {
+    if(attempt(self)) return YES;
+    [pending addObject:[attempt copy]];
+    return NO;
+}
+- (BOOL)hookMessageInClass:(Class)cls withSelector:(SEL)selector
+           withReplacement:(void *)replacement outOldPtr:(void **)oldPtr {
+    Method method = class_getInstanceMethod(cls, selector);
+    assert(method);
+    if(cls == CLLocationManager.class && selector == @selector(setDelegate:)) {
+        *oldPtr = (void *)setNativeDelegate;
+    } else if(cls == CLLocationManager.class && selector == @selector(location)) {
+        *oldPtr = (void *)readNativeLocation;
+    } else {
+        *oldPtr = (void *)method_getImplementation(method);
+    }
+    method_setImplementation(method, (IMP)replacement);
+    installs++;
+    return YES;
+}
+@end
+#pragma clang diagnostic pop
+
+NSDictionary *SHDWFingerprintConfig(NSString *bundle) {
+    assert([bundle isEqual:@"app.fixture"] && internalDepth);
+    return configuration;
+}
+NSDictionary *SHDWFingerprintData(NSString *bundle) {
+    assert([bundle isEqual:@"app.fixture"] && internalDepth);
+    return fingerprintData;
+}
+
+@interface GPSFixtureDelegate : NSObject<CLLocationManagerDelegate>
+@property(nonatomic, copy) NSArray<CLLocation *> *latest;
+@property(nonatomic, strong) CLLocation *legacyLocation;
+@property(nonatomic, strong) CLLocation *oldLocation;
+@end
+@implementation GPSFixtureDelegate
+- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
+    assert(manager && errno == EDOM);
+    self.latest = locations;
+}
+- (void)locationManager:(CLLocationManager *)manager didUpdateToLocation:(CLLocation *)location
+           fromLocation:(CLLocation *)oldLocation {
+    assert(manager && errno == EDOM);
+    self.legacyLocation = location;
+    self.oldLocation = oldLocation;
+}
+@end
+
+static NSData *nativePhoto(CFStringRef type, BOOL hasGPS) {
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(NULL, 16, 16, 8, 0, colorSpace,
+                                                  (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(colorSpace);
+    assert(context);
+    CGContextSetRGBFillColor(context, 0.2, 0.3, 0.4, 1);
+    CGContextFillRect(context, CGRectMake(0, 0, 16, 16));
+    CGImageRef image = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    assert(image);
+
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, type, 1, NULL);
+    BOOL encoded = NO;
+    if(destination) {
+        NSMutableDictionary *properties = [@{
+            (__bridge NSString *)kCGImagePropertyOrientation: @6,
+            (__bridge NSString *)kCGImagePropertyExifDictionary: @{
+                (__bridge NSString *)kCGImagePropertyExifDateTimeOriginal: @"2020:01:02 03:04:05",
+                (__bridge NSString *)kCGImagePropertyExifUserComment: @"retain this",
+            },
+        } mutableCopy];
+        if(hasGPS) properties[(__bridge NSString *)kCGImagePropertyGPSDictionary] = @{
+                (__bridge NSString *)kCGImagePropertyGPSLatitude: @10,
+                (__bridge NSString *)kCGImagePropertyGPSLatitudeRef: @"S",
+                (__bridge NSString *)kCGImagePropertyGPSLongitude: @20,
+                (__bridge NSString *)kCGImagePropertyGPSLongitudeRef: @"E",
+                (__bridge NSString *)kCGImagePropertyGPSAltitude: @30,
+                (__bridge NSString *)kCGImagePropertyGPSAltitudeRef: @0,
+        };
+        CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
+        encoded = CGImageDestinationFinalize(destination);
+        CFRelease(destination);
+    }
+    CGImageRelease(image);
+    return encoded ? data : nil;
+}
+
+static NSDictionary *properties(NSData *data, CFStringRef type) {
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    assert(source && CFEqual(CGImageSourceGetType(source), type));
+    NSDictionary *result = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    CFRelease(source);
+    return result;
+}
+
+static NSData *jpegCodingData(NSData *data) {
+    const uint8_t *bytes = data.bytes;
+    NSMutableData *coding = [NSMutableData data];
+    assert(data.length > 4 && bytes[0] == 0xff && bytes[1] == 0xd8);
+    for(NSUInteger offset = 2; offset + 4 <= data.length;) {
+        assert(bytes[offset] == 0xff);
+        uint8_t marker = bytes[offset + 1];
+        if(marker == 0xda) {
+            [coding appendBytes:bytes + offset length:data.length - offset];
+            return coding;
+        }
+        NSUInteger length = ((NSUInteger)bytes[offset + 2] << 8) | bytes[offset + 3];
+        assert(length >= 2 && length + 2 <= data.length - offset);
+        if(marker < 0xe0 || marker > 0xef) [coding appendBytes:bytes + offset length:length + 2];
+        offset += length + 2;
+    }
+    abort();
+}
+
+static void assertPhoto(NSData *native, CFStringRef type, CLLocationCoordinate2D coordinate) {
+    NSData *data = SHDWGPSProjectPhoto(native, coordinate);
+    assert(data && data != native);
+    NSDictionary *before = properties(native, type);
+    NSDictionary *after = properties(data, type);
+    NSString *gpsKey = (__bridge NSString *)kCGImagePropertyGPSDictionary;
+    NSDictionary *gps = after[gpsKey];
+    assert(gps);
+    assert(fabs([gps[(__bridge NSString *)kCGImagePropertyGPSLatitude] doubleValue] -
+                fabs(coordinate.latitude)) < 1e-5);
+    assert(fabs([gps[(__bridge NSString *)kCGImagePropertyGPSLongitude] doubleValue] -
+                fabs(coordinate.longitude)) < 1e-5);
+    assert([gps[(__bridge NSString *)kCGImagePropertyGPSLatitudeRef]
+            isEqual:(coordinate.latitude < 0 ? @"S" : @"N")]);
+    assert([gps[(__bridge NSString *)kCGImagePropertyGPSLongitudeRef]
+            isEqual:(coordinate.longitude < 0 ? @"W" : @"E")]);
+    NSMutableDictionary *preservedGPS = [gps mutableCopy];
+    [preservedGPS removeObjectsForKeys:@[
+        (__bridge NSString *)kCGImagePropertyGPSLatitude,
+        (__bridge NSString *)kCGImagePropertyGPSLatitudeRef,
+        (__bridge NSString *)kCGImagePropertyGPSLongitude,
+        (__bridge NSString *)kCGImagePropertyGPSLongitudeRef,
+    ]];
+    [preservedGPS enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+        (void)stop;
+        assert([before[gpsKey][key] isEqual:value]);
+    }];
+    NSString *altitudeKey = (__bridge NSString *)kCGImagePropertyGPSAltitude;
+    if(before[gpsKey]) assert([gps[altitudeKey] isEqual:before[gpsKey][altitudeKey]]);
+    for(NSString *key in @[
+        (__bridge NSString *)kCGImagePropertyExifDictionary,
+        (__bridge NSString *)kCGImagePropertyOrientation,
+        (__bridge NSString *)kCGImagePropertyPixelWidth,
+        (__bridge NSString *)kCGImagePropertyPixelHeight,
+    ]) assert(before[key] && [before[key] isEqual:after[key]]);
+    if(CFEqual(type, CFSTR("public.jpeg"))) assert([jpegCodingData(native) isEqual:jpegCodingData(data)]);
+}
+
+static void assertHooks(CLLocation *location, CLLocation *invalid, NSData *jpeg,
+                        CLLocationCoordinate2D coordinate) {
+    SHDWHookSession *session = [SHDWHookSession new];
+    pending = [NSMutableArray new];
+    configuration = @{@"GPS": @{@"Enabled": @NO}};
+    fingerprintData = @{@"GPS": @{@"Latitude": @(coordinate.latitude), @"Longitude": @(coordinate.longitude)}};
+    shdw_universal_fingerprint_gps(session, @"app.fixture");
+    assert(!installs && !pending.count);
+    configuration = @{@"GPS": @{@"Enabled": @YES}};
+    NSDictionary *validData = fingerprintData;
+    fingerprintData = @{@"GPS": @{@"Latitude": @YES, @"Longitude": @0}};
+    shdw_universal_fingerprint_gps(session, @"app.fixture");
+    assert(!installs && !pending.count);
+    fingerprintData = validData;
+    shdw_universal_fingerprint_gps(session, @"app.fixture");
+    assert(installs >= 2);
+
+    CLLocationManager *manager = [CLLocationManager new];
+    GPSFixtureDelegate *delegate = [GPSFixtureDelegate new];
+    NSUInteger beforeDelegate = installs;
+    manager.delegate = delegate;
+    assert(nativeDelegate == delegate && errno == EDOM && installs == beforeDelegate + 2);
+    manager.delegate = delegate;
+    assert(installs == beforeDelegate + 2);
+    assert(!manager.location && !delegate.latest);
+    managerLocation = location;
+    CLLocation *actual = manager.location;
+    assert(actual != location && actual.coordinate.latitude == coordinate.latitude && errno == EDOM);
+    SHADOW_INTERNAL_SCOPE { assert(manager.location == location); }
+
+    NSArray *batch = @[location, invalid];
+    errno = EDOM;
+    [delegate locationManager:manager didUpdateLocations:batch];
+    assert(delegate.latest.count == 2 && delegate.latest[0] != location && delegate.latest[1] == invalid);
+    assert(delegate.latest[0].coordinate.longitude == coordinate.longitude);
+    errno = EDOM;
+    [delegate locationManager:manager didUpdateToLocation:location fromLocation:invalid];
+    assert(delegate.legacyLocation.coordinate.longitude == coordinate.longitude && delegate.oldLocation == invalid);
+
+    assert(!objc_getClass("AVCapturePhoto"));
+    Class photoClass = objc_allocateClassPair(NSObject.class, "AVCapturePhoto", 0);
+    SEL selector = sel_registerName("fileDataRepresentation");
+    assert(class_addMethod(photoClass, selector, (IMP)readNativePhoto, "@@:"));
+    objc_registerClassPair(photoClass);
+    NSUInteger beforePhoto = installs;
+    for(BOOL (^attempt)(SHDWHookSession *) in [pending copy]) {
+        if(attempt(session)) [pending removeObject:attempt];
+    }
+    assert(installs == beforePhoto + 1);
+    photoData = jpeg;
+    id photo = [photoClass new];
+    NSData *(*fileRepresentation)(id, SEL) = (void *)[photo methodForSelector:selector];
+    NSData *patched = fileRepresentation(photo, selector);
+    assert(patched != jpeg && errno == EDOM);
+    SHADOW_INTERNAL_SCOPE { assert(fileRepresentation(photo, selector) == jpeg); }
+}
+
+int main(void) {
+    @autoreleasepool {
+        CLLocationCoordinate2D coordinate = CLLocationCoordinate2DMake(48.23456, -133.76543);
+        CLLocationCoordinate2D original = CLLocationCoordinate2DMake(33.435, 123.42);
+        NSDate *timestamp = [NSDate dateWithTimeIntervalSince1970:1234567];
+        CLLocationSourceInformation *source = [[CLLocationSourceInformation alloc]
+            initWithSoftwareSimulationState:YES andExternalAccessoryState:NO];
+        CLLocation *location = [[CLLocation alloc] initWithCoordinate:original altitude:42
+            horizontalAccuracy:11 verticalAccuracy:12 course:13 courseAccuracy:14 speed:15
+            speedAccuracy:16 timestamp:timestamp sourceInfo:source];
+        CLLocation *projected = SHDWGPSProjectLocation(location, coordinate);
+        assert(projected != location && projected.coordinate.latitude == coordinate.latitude &&
+               projected.coordinate.longitude == coordinate.longitude);
+        assert(location.coordinate.latitude == original.latitude && location.coordinate.longitude == original.longitude);
+        assert(projected.altitude == location.altitude && projected.horizontalAccuracy == location.horizontalAccuracy &&
+               projected.verticalAccuracy == location.verticalAccuracy && projected.course == location.course &&
+               projected.courseAccuracy == location.courseAccuracy && projected.speed == location.speed &&
+               projected.speedAccuracy == location.speedAccuracy && [projected.timestamp isEqual:timestamp]);
+        assert(projected.sourceInformation.isSimulatedBySoftware == source.isSimulatedBySoftware);
+        assert(projected.sourceInformation.isProducedByAccessory == source.isProducedByAccessory);
+        assert(SHDWGPSProjectLocation(projected, coordinate) == projected);
+        assert(SHDWGPSProjectLocation(nil, coordinate) == nil);
+        CLLocation *invalid = [[CLLocation alloc] initWithCoordinate:original altitude:0 horizontalAccuracy:-1
+            verticalAccuracy:-1 timestamp:timestamp];
+        assert(SHDWGPSProjectLocation(invalid, coordinate) == invalid);
+
+        NSData *unsupported = [@"unrecognized bytes" dataUsingEncoding:NSUTF8StringEncoding];
+        assert(SHDWGPSProjectPhoto(unsupported, coordinate) == unsupported);
+        NSData *jpeg = nativePhoto(CFSTR("public.jpeg"), YES);
+        assert(jpeg);
+        assertPhoto(jpeg, CFSTR("public.jpeg"), coordinate);
+        assertPhoto(jpeg, CFSTR("public.jpeg"), CLLocationCoordinate2DMake(0, 0));
+        assertHooks(location, invalid, jpeg, coordinate);
+        assertPhoto(nativePhoto(CFSTR("public.jpeg"), NO), CFSTR("public.jpeg"), coordinate);
+        NSData *heic = nativePhoto(CFSTR("public.heic"), YES);
+        if(heic) {
+            assertPhoto(heic, CFSTR("public.heic"), coordinate);
+            assertPhoto(nativePhoto(CFSTR("public.heic"), NO), CFSTR("public.heic"), coordinate);
+        }
+        puts(heic ? "GPS projection passed (JPEG and HEIC)" : "GPS projection passed (JPEG; HEIC encoder unavailable)");
+    }
+}
+'''
+
+with tempfile.TemporaryDirectory() as tempdir:
+    temp = Path(tempdir)
+    test = temp / "main.m"
+    test.write_text(fixture)
+    binary = temp / "gps-runtime"
+    subprocess.run(
+        ["xcrun", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-mmacosx-version-min=12.0",
+         "-x", "objective-c", "-I", str(core), "-I", str(policy), "-I", str(headers), str(test),
+         str(policy / "FingerprintGPSProjection.m"), str(core / "hooks/Universal/FingerprintGPS.x"),
+         "-o", str(binary),
+         "-framework", "Foundation", "-framework", "CoreLocation", "-framework", "CoreGraphics",
+         "-framework", "ImageIO"],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

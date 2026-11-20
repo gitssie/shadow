@@ -18,9 +18,15 @@ __attribute__((visibility("default")))
 - (BOOL)refreshApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 // Used by explicit cleanup/reset flows that create a new environment.
 - (BOOL)refreshApplication:(NSString *)bundleID replaceBackedData:(BOOL)replaceBackedData error:(NSError * _Nullable * _Nullable)error;
+// Samples the saved GPS anchor before a cleanup/reset mutates state.
+- (nullable NSDictionary *)prepareGPSForApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
+// Commits the generation with the GPS result of the same pending operation.
+- (BOOL)refreshApplication:(NSString *)bundleID replaceBackedData:(BOOL)replaceBackedData preparedGPS:(NSDictionary *)gps error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)removeApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 - (NSDictionary *)configurationForApplication:(NSString *)bundleID;
 - (BOOL)setConfiguration:(NSDictionary *)configuration forApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
+// Enabling without a saved anchor may look up the public IP. Call on a worker.
+- (BOOL)setGPSEnabled:(BOOL)enabled forApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)enabledForApplication:(NSString *)bundleID;
 - (BOOL)setEnabled:(BOOL)value forApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)lockedForApplication:(NSString *)bundleID;

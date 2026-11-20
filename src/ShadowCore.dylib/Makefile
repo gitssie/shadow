@@ -16,7 +16,7 @@ ShadowCore_FILES += ../Localization/Environment.m ../Localization/Bootstrap.m ..
 ShadowCore_FILES += ../WebUserAgent/Bootstrap.m policy/WebUserAgent.mm
 ShadowCore_CCFLAGS += -std=c++17
 ShadowCore_LIBRARIES = sandy
-ShadowCore_FRAMEWORKS = Foundation IOKit AdSupport
+ShadowCore_FRAMEWORKS = Foundation IOKit AdSupport CoreLocation ImageIO
 ShadowCore_EXTRA_FRAMEWORKS = Shadow HookKit
 ShadowCore_PRIVATE_FRAMEWORKS = MobileCoreServices
 ShadowCore_CFLAGS = -fobjc-arc -fvisibility=hidden -I. -I hooks -I../Shadow.framework/Headers $(SHADOW_HOOKKIT_CFLAGS)

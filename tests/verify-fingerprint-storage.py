@@ -32,10 +32,12 @@ for signature in ["static NSUUID *SHDWStoredVendorIdentifier(",
                   "static NSDictionary *SHDWStoredFingerprintApplication(",
                   "static NSDictionary *SHDWFingerprintRuntimeSnapshot("]:
     helpers += "\n" + function(settings, signature).replace("NSUserDefaults *defaults", "FileDefaults *defaults")
-methods = function(settings, "- (NSDictionary *)fingerprintDataForIdentifier:") + "\n"
+methods = function(settings, "- (NSDictionary *)storedFingerprintApplicationForIdentifier:") + "\n"
+methods += function(settings, "- (NSDictionary *)fingerprintDataForIdentifier:") + "\n"
 methods += function(settings, "- (BOOL)refreshFingerprintDataForIdentifier:")
 methods += function(settings, "- (BOOL)refreshFingerprintDataForIdentifier:(NSString *)bundleIdentifier\n                            lockOnSuccess:")
 methods += "\n" + function(settings, "- (BOOL)refreshFingerprintDataForIdentifier:(NSString *)bundleIdentifier\n                            lockOnSuccess:(BOOL)lockOnSuccess\n                        replaceBackedData:")
+methods += "\n" + function(settings, "- (BOOL)refreshFingerprintDataForIdentifier:(NSString *)bundleIdentifier\n                            lockOnSuccess:(BOOL)lockOnSuccess\n                        replaceBackedData:(BOOL)replaceBackedData\n                              preparedGPS:")
 methods += "\n" + function(settings, "- (NSString *)fingerprintOwnerIdentifierForIdentifier:")
 methods += "\n" + function(settings, "- (NSDictionary *)runtimeFingerprintDataForIdentifier:")
 methods += "\n" + function(settings, "- (NSDictionary *)runtimeFingerprintDataForIdentifier:(NSString *)bundleIdentifier\n                                   vendorIdentifier:")
@@ -46,6 +48,7 @@ source = r'''
 #import <Shadow/FingerprintVolumeTime.h>
 #import <Shadow/FingerprintAdvertising.h>
 #import <Shadow/FingerprintOwner.h>
+#import "GPSLookup.h"
 #include <assert.h>
 #include <math.h>
 #include <sys/time.h>
@@ -105,6 +108,7 @@ static NSString *fallbackPath;
 @end
 @interface ShadowSettings : NSObject
 @property(nonatomic, strong) FileDefaults *userDefaults;
+- (NSDictionary *)storedFingerprintApplicationForIdentifier:(NSString *)identifier;
 + (instancetype)sharedInstance;
 - (NSDictionary *)fingerprintDataForIdentifier:(NSString *)identifier;
 - (NSString *)fingerprintOwnerIdentifierForIdentifier:(NSString *)identifier;
@@ -113,6 +117,7 @@ static NSString *fallbackPath;
 - (BOOL)refreshFingerprintDataForIdentifier:(NSString *)identifier;
 - (BOOL)refreshFingerprintDataForIdentifier:(NSString *)identifier lockOnSuccess:(BOOL)lockOnSuccess;
 - (BOOL)refreshFingerprintDataForIdentifier:(NSString *)identifier lockOnSuccess:(BOOL)lockOnSuccess replaceBackedData:(BOOL)replaceBackedData;
+- (BOOL)refreshFingerprintDataForIdentifier:(NSString *)identifier lockOnSuccess:(BOOL)lockOnSuccess replaceBackedData:(BOOL)replaceBackedData preparedGPS:(NSDictionary *)gps;
 @end
 static ShadowSettings *sharedSettings;
 '''
@@ -401,6 +406,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-fingerprint-storage-") as tmp:
     src.write_text(source)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-framework", "Foundation", "-I", str(root / "src/Shadow.framework/Headers"), "-I",
-        str(root / "src/ShadowCore.dylib/policy"), str(src), "-o", str(binary)], check=True)
+        str(root / "src/ShadowCore.dylib/policy"), "-I", str(root / "src/Shadow.framework/Fingerprint"),
+        str(root / "src/Shadow.framework/Fingerprint/GPSLookup.m"), str(src), "-o", str(binary)], check=True)
     for phase in ["seed", "restart", "restart", "vendor-migrate", "vendor-restart", "bounds", "clock", "backed-reboot", "reboot", "fresh"]:
         subprocess.run([str(binary), str(prefs), phase], check=True)

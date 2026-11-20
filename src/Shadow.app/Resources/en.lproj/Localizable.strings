@@ -326,3 +326,7 @@
 
 "Newest first" = "Newest first";
 "Oldest first" = "Oldest first";
+"GPS fingerprint" = "GPS fingerprint";
+"Could not prepare the GPS fingerprint." = "Could not prepare the GPS fingerprint.";
+"Could not get the location of the current public IP." = "Could not get the location of the current public IP.";
+"Reset the backed-up fingerprint before enabling GPS." = "Reset the backed-up fingerprint before enabling GPS.";

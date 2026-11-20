@@ -50,6 +50,7 @@ source = r'''
 #import <Foundation/Foundation.h>
 #import <Shadow/FingerprintState.h>
 #import <Shadow/FingerprintAdvertising.h>
+#import "GPSLookup.h"
 #include <assert.h>
 #include <math.h>
 static const NSInteger kSHDWBootOffsetLimit = 86400;
@@ -214,5 +215,5 @@ with tempfile.TemporaryDirectory(prefix="shadow-identity-settings-") as tmp:
     src.write_text(source)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-framework", "Foundation", "-I",
-        str(root / "src/Shadow.framework/Headers"), str(src), "-o", str(binary)], check=True)
+        str(root / "src/Shadow.framework/Headers"), "-I", str(root / "src/Shadow.framework/Fingerprint"), str(src), "-o", str(binary)], check=True)
     subprocess.run([str(binary), tmp], check=True)

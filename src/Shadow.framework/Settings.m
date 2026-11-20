@@ -4,6 +4,8 @@
 #import <Shadow/FingerprintOwner.h>
 #import <Shadow/FingerprintVolumeTime.h>
 #import <Shadow/FingerprintAdvertising.h>
+#import "Fingerprint/GPSLookup.h"
+#import "Fingerprint/SettingsRefresh.h"
 
 #import "../common.h"
 #import "SettingsMigration.h"
@@ -71,6 +73,9 @@ static BOOL SHDWValidFingerprintData(id value) {
   if (![value isKindOfClass:[NSDictionary class]]) {
     return NO;
   }
+  id gps = value[@"GPS"];
+  id anchor = value[@"GPSAnchor"];
+  if ((gps || anchor) && !SHDWGPSSampleMatchesAnchor(gps, anchor)) return NO;
   id version = value[@"Version"];
   id delta = value[@"MemoryDelta"];
   id seed = value[@"InterfaceSeed"];
@@ -454,7 +459,9 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
 
     // Reading an unregistered application never creates a device identity.
     id registration = app[@"Fingerprint_Data"];
-    if (![registration isKindOfClass:[NSDictionary class]] ||
+    if (SHDWGPSConfigEnabled(app[@"Fingerprint_Config"]) ||
+        SHDWFingerprintGPSOnlyData(registration) ||
+        ![registration isKindOfClass:[NSDictionary class]] ||
         [registration count] == 0) {
       return nil;
     }
@@ -510,25 +517,27 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
 - (BOOL)refreshFingerprintDataForIdentifier:(NSString *)bundleIdentifier
                             lockOnSuccess:(BOOL)lockOnSuccess
                         replaceBackedData:(BOOL)replaceBackedData {
+  if (bundleIdentifier.length == 0) return NO;
+  NSDictionary *app = [self storedFingerprintApplicationForIdentifier:bundleIdentifier];
+  if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleIdentifier, app[@"Fingerprint_Data"])) return YES;
+  if (!SHDWFingerprintApplicationEnabled(app) || SHDWFingerprintApplicationLocked(app)) return NO;
+  NSDictionary *gps = SHDWPrepareFingerprintGPS(app);
+  return gps && [self refreshFingerprintDataForIdentifier:bundleIdentifier lockOnSuccess:lockOnSuccess
+                                         replaceBackedData:replaceBackedData preparedGPS:gps];
+}
+
+- (BOOL)refreshFingerprintDataForIdentifier:(NSString *)bundleIdentifier
+                            lockOnSuccess:(BOOL)lockOnSuccess
+                        replaceBackedData:(BOOL)replaceBackedData
+                              preparedGPS:(NSDictionary *)gps {
   if (bundleIdentifier.length == 0) {
     return NO;
   }
   @synchronized(self) {
     [self.userDefaults synchronize];
     id previous = [self.userDefaults objectForKey:bundleIdentifier];
-    id storedApp = previous;
-    if (![storedApp isKindOfClass:[NSDictionary class]]) {
-      for (NSString *path in @[
-             JBPath(@SHADOW_PREFS_PLIST), @SHADOW_PREFS_PLIST
-           ]) {
-        NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:path];
-        id fileApp = root[bundleIdentifier];
-        if ([fileApp isKindOfClass:[NSDictionary class]]) {
-          storedApp = fileApp;
-          break;
-        }
-      }
-    }
+    NSDictionary *storedApp = [previous isKindOfClass:NSDictionary.class]
+        ? previous : [self storedFingerprintApplicationForIdentifier:bundleIdentifier];
     if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleIdentifier, [storedApp isKindOfClass:NSDictionary.class] ? storedApp[@"Fingerprint_Data"] : nil)) return YES;
     if (!SHDWFingerprintApplicationEnabled(storedApp) ||
         SHDWFingerprintApplicationLocked(storedApp)) {
@@ -537,6 +546,7 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
     NSMutableDictionary *app =
         [storedApp isKindOfClass:[NSDictionary class]]
             ? [storedApp mutableCopy] : [NSMutableDictionary new];
+    if (!SHDWPreparedFingerprintGPSValid(app, gps)) return NO;
     NSDictionary *generated = SHDWNewFingerprintData();
     if (!generated) {
       return NO;
@@ -548,6 +558,16 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
     if (!SHDWFingerprintVolumeTimeRange(generatedAt, generatedZone,
           generatedAt.timeIntervalSince1970, &first, &count)) return NO;
     NSMutableDictionary *volumeData = [generated mutableCopy];
+    if (gps[@"GPS"]) {
+      volumeData[@"GPSAnchor"] = [gps[@"Anchor"] copy];
+      volumeData[@"GPS"] = [gps[@"GPS"] copy];
+    } else {
+      NSDictionary *storedData = app[@"Fingerprint_Data"];
+      if (SHDWFingerprintGPSFieldsValid(storedData)) {
+        volumeData[@"GPSAnchor"] = storedData[@"GPSAnchor"];
+        volumeData[@"GPS"] = storedData[@"GPS"];
+      }
+    }
     volumeData[@"AdvertisingIdentifier"] = [NSUUID UUID].UUIDString;
     volumeData[@"HomeVolumeCreationTime"] = @(first + arc4random_uniform(count));
     volumeData[@"HomeVolumeCreationTimeZone"] = generatedZone.name;
