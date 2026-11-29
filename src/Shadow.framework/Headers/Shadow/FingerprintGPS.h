@@ -25,8 +25,16 @@ static inline BOOL SHDWGPSAddressValid(id address) {
   return inet_pton(AF_INET, bytes, &ipv4) == 1 || inet_pton(AF_INET6, bytes, &ipv6) == 1;
 }
 
+static inline BOOL SHDWGPSAltitudeValid(id value) {
+  return [value isKindOfClass:NSNumber.class] &&
+      CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() &&
+      isfinite([value doubleValue]) && [value doubleValue] >= -12000 && [value doubleValue] <= 10000;
+}
+
 static inline BOOL SHDWGPSDataValid(id value) {
-  if (![value isKindOfClass:NSDictionary.class] || [value count] != 4) return NO;
+  if (![value isKindOfClass:NSDictionary.class] ||
+      [value count] != (value[@"Altitude"] ? 5 : 4) ||
+      (value[@"Altitude"] && !SHDWGPSAltitudeValid(value[@"Altitude"]))) return NO;
   id date = value[@"CheckedAt"];
   return SHDWGPSCoordinatesValid(value[@"Latitude"], value[@"Longitude"]) &&
       SHDWGPSAddressValid(value[@"SourceIP"]) && [date isKindOfClass:NSDate.class] &&

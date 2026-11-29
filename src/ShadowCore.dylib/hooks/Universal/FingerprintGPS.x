@@ -5,13 +5,15 @@
 #import <Shadow/FingerprintGPS.h>
 #include <errno.h>
 
-static CLLocationCoordinate2D shdw_gps_coordinate;
+static CLLocationCoordinate2D shdw_gps_coordinate = {NAN, NAN};
+static double shdw_gps_altitude = NAN;
+static NSString *shdw_photo_system_version;
 static SHDWHookSession *shdw_gps_hooks;
 
 static CLLocation *shdw_gps_location(CLLocation *location) {
     if([Shadow shdwIsInternalRead]) return location;
     SHADOW_INTERNAL_SCOPE {
-        return SHDWGPSProjectLocation(location, shdw_gps_coordinate);
+        return SHDWGPSProjectLocation(location, shdw_gps_coordinate, shdw_gps_altitude);
     }
     return location;
 }
@@ -22,7 +24,7 @@ static NSArray *shdw_gps_locations(NSArray *locations) {
     SHADOW_INTERNAL_SCOPE {
         for(NSUInteger index = 0; index < locations.count; index++) {
             CLLocation *original = locations[index];
-            CLLocation *location = SHDWGPSProjectLocation(original, shdw_gps_coordinate);
+            CLLocation *location = SHDWGPSProjectLocation(original, shdw_gps_coordinate, shdw_gps_altitude);
             if(location == original) continue;
             if(!projected) projected = [locations mutableCopy];
             projected[index] = location;
@@ -141,7 +143,7 @@ static NSData *shdw_gps_photo_data(id photo, SEL selector) {
     int nativeErrno = errno;
     if(![Shadow shdwIsInternalRead]) {
         SHADOW_INTERNAL_SCOPE {
-            data = SHDWGPSProjectPhoto(data, shdw_gps_coordinate);
+            data = SHDWFingerprintProjectPhoto(data, shdw_gps_coordinate, shdw_gps_altitude, shdw_photo_system_version);
         }
     }
     errno = nativeErrno;
@@ -162,6 +164,20 @@ static void shdw_gps_hook_getter(SHDWHookSession *hooks, const char *className, 
 }
 
 void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID) {
+    BOOL wantsGPS = NO;
+    SHADOW_INTERNAL_SCOPE {
+        NSDictionary *configuration = SHDWFingerprintConfig(bundleID);
+        id gps = SHDWFingerprintData(bundleID)[@"GPS"];
+        wantsGPS = SHDWGPSConfigEnabled(configuration) && [gps isKindOfClass:NSDictionary.class] &&
+            SHDWGPSCoordinatesValid(gps[@"Latitude"], gps[@"Longitude"]);
+        if([configuration[@"System"][@"Mode"] isEqual:@"profile"]) {
+            id version = SHDWFingerprintSystem(bundleID)[@"Version"];
+            if([version isKindOfClass:NSString.class] && [version length]) shdw_photo_system_version = [version copy];
+        }
+    }
+    if(shdw_photo_system_version.length || wantsGPS)
+        shdw_gps_hook_getter(hooks, "AVCapturePhoto", sel_registerName("fileDataRepresentation"),
+            (void *)shdw_gps_photo_data, (void **)&shdw_native_gps_photo_data);
     SHADOW_INTERNAL_SCOPE {
         id config = SHDWFingerprintConfig(bundleID)[@"GPS"];
         id enabled = [config isKindOfClass:NSDictionary.class] ? config[@"Enabled"] : nil;
@@ -172,6 +188,7 @@ void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID) 
         id latitude = data[@"Latitude"];
         id longitude = data[@"Longitude"];
         if(!SHDWGPSCoordinatesValid(latitude, longitude)) return;
+        shdw_gps_altitude = SHDWGPSAltitudeValid(data[@"Altitude"]) ? [data[@"Altitude"] doubleValue] : NAN;
         shdw_gps_coordinate = CLLocationCoordinate2DMake([latitude doubleValue], [longitude doubleValue]);
     }
 
@@ -187,6 +204,4 @@ void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID) 
         shdw_gps_hook_getter(hooks, "CLUpdate", @selector(location),
             (void *)shdw_gps_update_location, (void **)&shdw_native_gps_update_location);
     }
-    shdw_gps_hook_getter(hooks, "AVCapturePhoto", sel_registerName("fileDataRepresentation"),
-        (void *)shdw_gps_photo_data, (void **)&shdw_native_gps_photo_data);
 }

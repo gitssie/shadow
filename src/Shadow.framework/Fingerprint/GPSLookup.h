@@ -15,6 +15,8 @@ static inline BOOL SHDWFingerprintGPSOnlyData(id data) {
 
 NSDictionary *SHDWFingerprintGPSFromResponse(NSData *data, NSDate *checkedAt);
 NSDictionary *SHDWFetchFingerprintGPS(void);
+NSDictionary *SHDWFingerprintGPSWithAltitude(NSDictionary *gps);
+NSNumber *SHDWFingerprintAltitudeFromResponse(NSData *data);
 NSDictionary *SHDWPrepareFingerprintGPS(NSDictionary *app);
 BOOL SHDWPreparedFingerprintGPSValid(NSDictionary *app, NSDictionary *prepared);
 

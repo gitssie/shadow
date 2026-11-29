@@ -2,28 +2,30 @@
 #import <ImageIO/ImageIO.h>
 #include <math.h>
 
-CLLocation *SHDWGPSProjectLocation(CLLocation *location, CLLocationCoordinate2D coordinate) {
+CLLocation *SHDWGPSProjectLocation(CLLocation *location, CLLocationCoordinate2D coordinate, double altitude) {
     if(![location isKindOfClass:CLLocation.class] || !(location.horizontalAccuracy >= 0)) return location;
     CLLocationCoordinate2D original = location.coordinate;
     if(!CLLocationCoordinate2DIsValid(original) ||
-       (original.latitude == coordinate.latitude && original.longitude == coordinate.longitude)) return location;
+       (original.latitude == coordinate.latitude && original.longitude == coordinate.longitude &&
+        (!isfinite(altitude) || location.altitude == altitude))) return location;
+    if(!isfinite(altitude)) altitude = location.altitude;
 
     if(@available(iOS 15.0, macOS 12.0, *)) {
         CLLocationSourceInformation *source = location.sourceInformation;
         if(source) {
-            return [[CLLocation alloc] initWithCoordinate:coordinate altitude:location.altitude
+            return [[CLLocation alloc] initWithCoordinate:coordinate altitude:altitude
                 horizontalAccuracy:location.horizontalAccuracy verticalAccuracy:location.verticalAccuracy
                 course:location.course courseAccuracy:location.courseAccuracy speed:location.speed
                 speedAccuracy:location.speedAccuracy timestamp:location.timestamp sourceInfo:source];
         }
     }
     if(@available(iOS 13.4, macOS 10.15.4, *)) {
-        return [[CLLocation alloc] initWithCoordinate:coordinate altitude:location.altitude
+        return [[CLLocation alloc] initWithCoordinate:coordinate altitude:altitude
             horizontalAccuracy:location.horizontalAccuracy verticalAccuracy:location.verticalAccuracy
             course:location.course courseAccuracy:location.courseAccuracy speed:location.speed
             speedAccuracy:location.speedAccuracy timestamp:location.timestamp];
     }
-    return [[CLLocation alloc] initWithCoordinate:coordinate altitude:location.altitude
+    return [[CLLocation alloc] initWithCoordinate:coordinate altitude:altitude
         horizontalAccuracy:location.horizontalAccuracy verticalAccuracy:location.verticalAccuracy
         course:location.course speed:location.speed timestamp:location.timestamp];
 }
@@ -39,7 +41,7 @@ static NSString *shdw_gps_metadata_coordinate(double coordinate, char direction)
     return [NSString stringWithFormat:@"%.0f,%.9f%c", degrees, minutes, direction];
 }
 
-static NSDictionary *shdw_gps_photo_preserved_properties(NSDictionary *properties) {
+static NSDictionary *shdw_gps_photo_preserved_properties(NSDictionary *properties, BOOL replacesAltitude, BOOL replacesSoftware) {
     NSString *gpsKey = (__bridge NSString *)kCGImagePropertyGPSDictionary;
     NSMutableDictionary *preserved = [properties mutableCopy];
     NSMutableDictionary *gps = [properties[gpsKey] mutableCopy];
@@ -47,9 +49,19 @@ static NSDictionary *shdw_gps_photo_preserved_properties(NSDictionary *propertie
         (__bridge NSString *)kCGImagePropertyGPSLatitude, (__bridge NSString *)kCGImagePropertyGPSLatitudeRef,
         (__bridge NSString *)kCGImagePropertyGPSLongitude, (__bridge NSString *)kCGImagePropertyGPSLongitudeRef,
     ]];
+    if(replacesAltitude) [gps removeObjectsForKeys:@[
+        (__bridge NSString *)kCGImagePropertyGPSAltitude, (__bridge NSString *)kCGImagePropertyGPSAltitudeRef,
+    ]];
     [preserved removeObjectForKey:(__bridge NSString *)kCGImagePropertyFileSize];
     if(gps.count) preserved[gpsKey] = gps;
     else [preserved removeObjectForKey:gpsKey];
+    if(replacesSoftware) {
+        NSString *tiffKey = (__bridge NSString *)kCGImagePropertyTIFFDictionary;
+        NSMutableDictionary *tiff = [properties[tiffKey] mutableCopy];
+        [tiff removeObjectForKey:(__bridge NSString *)kCGImagePropertyTIFFSoftware];
+        if(tiff.count) preserved[tiffKey] = tiff;
+        else [preserved removeObjectForKey:tiffKey];
+    }
     return preserved;
 }
 
@@ -66,7 +78,7 @@ static BOOL shdw_gps_photo_retains_properties(NSDictionary *original, NSDictiona
     return YES;
 }
 
-static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLLocationCoordinate2D coordinate) {
+static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion) {
     CGImageSourceRef written = CGImageSourceCreateWithData((__bridge CFDataRef)output, NULL);
     if(!written) return NO;
     NSDictionary *actual = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(written, 0, NULL));
@@ -74,20 +86,37 @@ static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLL
     NSDictionary *gps = actual[(__bridge NSString *)kCGImagePropertyGPSDictionary];
     NSNumber *latitude = gps[(__bridge NSString *)kCGImagePropertyGPSLatitude];
     NSNumber *longitude = gps[(__bridge NSString *)kCGImagePropertyGPSLongitude];
-    if(!gps || ![latitude isKindOfClass:NSNumber.class] || ![longitude isKindOfClass:NSNumber.class] ||
+    BOOL hasCoordinates = CLLocationCoordinate2DIsValid(coordinate);
+    if(hasCoordinates && (!gps || ![latitude isKindOfClass:NSNumber.class] || ![longitude isKindOfClass:NSNumber.class] ||
        !(fabs(latitude.doubleValue - fabs(coordinate.latitude)) < 1e-5) ||
        !(fabs(longitude.doubleValue - fabs(coordinate.longitude)) < 1e-5) ||
        ![gps[(__bridge NSString *)kCGImagePropertyGPSLatitudeRef] isEqual:(coordinate.latitude < 0 ? @"S" : @"N")] ||
-       ![gps[(__bridge NSString *)kCGImagePropertyGPSLongitudeRef] isEqual:(coordinate.longitude < 0 ? @"W" : @"E")]) {
+       ![gps[(__bridge NSString *)kCGImagePropertyGPSLongitudeRef] isEqual:(coordinate.longitude < 0 ? @"W" : @"E")])) {
         return NO;
     }
+    if(hasCoordinates && isfinite(altitude)) {
+        id writtenAltitude = gps[(__bridge NSString *)kCGImagePropertyGPSAltitude];
+        id reference = gps[(__bridge NSString *)kCGImagePropertyGPSAltitudeRef];
+        if(![writtenAltitude isKindOfClass:NSNumber.class] || ![reference isKindOfClass:NSNumber.class] ||
+           !(fabs([writtenAltitude doubleValue] - fabs(altitude)) < 0.01) ||
+           [reference integerValue] != (altitude < 0 ? 1 : 0)) return NO;
+    }
+    if(systemVersion.length && ![actual[(__bridge NSString *)kCGImagePropertyTIFFDictionary]
+            [(__bridge NSString *)kCGImagePropertyTIFFSoftware] isEqual:systemVersion]) return NO;
     NSDictionary *original = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
-    return original && shdw_gps_photo_retains_properties(shdw_gps_photo_preserved_properties(original),
-                                                        shdw_gps_photo_preserved_properties(actual));
+    NSDictionary *before = shdw_gps_photo_preserved_properties(original, hasCoordinates && isfinite(altitude), systemVersion.length > 0);
+    NSDictionary *after = shdw_gps_photo_preserved_properties(actual, hasCoordinates && isfinite(altitude), systemVersion.length > 0);
+    if(!hasCoordinates) {
+        NSString *gpsKey = (__bridge NSString *)kCGImagePropertyGPSDictionary;
+        if(![original[gpsKey] isEqual:actual[gpsKey]] && (original[gpsKey] || actual[gpsKey])) return NO;
+    }
+    return original && shdw_gps_photo_retains_properties(before, after);
 }
 
-NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate) {
-    if(![data isKindOfClass:NSData.class] || !data.length || !CLLocationCoordinate2DIsValid(coordinate)) return data;
+NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion) {
+    BOOL hasCoordinates = CLLocationCoordinate2DIsValid(coordinate);
+    if(![systemVersion isKindOfClass:NSString.class]) systemVersion = nil;
+    if(![data isKindOfClass:NSData.class] || !data.length || (!hasCoordinates && !systemVersion.length)) return data;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if(!source) return data;
 
@@ -103,7 +132,12 @@ NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate) {
         CGMutableImageMetadataRef metadata = original ? CGImageMetadataCreateMutableCopy(original) :
             CGImageMetadataCreateMutable();
         if(original) CFRelease(original);
-        if(metadata &&
+        BOOL altitudeWritten = !hasCoordinates || !isfinite(altitude) || (metadata &&
+            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary,
+                kCGImagePropertyGPSAltitude, (__bridge CFStringRef)[NSString stringWithFormat:@"%.0f/1000000", round(fabs(altitude) * 1000000)]) &&
+            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary,
+                kCGImagePropertyGPSAltitudeRef, (__bridge CFNumberRef)@(altitude < 0 ? 1 : 0)));
+        BOOL coordinatesWritten = !hasCoordinates || (metadata &&
            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary,
                kCGImagePropertyGPSLatitude, (__bridge CFStringRef)latitude) &&
            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary,
@@ -111,7 +145,11 @@ NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate) {
            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary,
                kCGImagePropertyGPSLongitude, (__bridge CFStringRef)longitude) &&
            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary,
-               kCGImagePropertyGPSLongitudeRef, coordinate.longitude < 0 ? CFSTR("W") : CFSTR("E"))) {
+               kCGImagePropertyGPSLongitudeRef, coordinate.longitude < 0 ? CFSTR("W") : CFSTR("E")));
+        BOOL softwareWritten = !systemVersion.length || (metadata &&
+            CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyTIFFDictionary,
+                kCGImagePropertyTIFFSoftware, (__bridge CFStringRef)systemVersion));
+        if(metadata && altitudeWritten && coordinatesWritten && softwareWritten) {
             NSDictionary *options = @{
                 (__bridge NSString *)kCGImageDestinationMetadata: (__bridge id)metadata,
                 (__bridge NSString *)kCGImageDestinationMergeMetadata: @(!heic),
@@ -121,7 +159,7 @@ NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate) {
                 (__bridge CFMutableDataRef)output, type, 1, NULL);
             if(destination) {
                 if(CGImageDestinationCopyImageSource(destination, source, (__bridge CFDictionaryRef)options, NULL) &&
-                   shdw_gps_photo_verified(source, output, coordinate)) result = [output copy];
+                   shdw_gps_photo_verified(source, output, coordinate, altitude, systemVersion)) result = [output copy];
                 CFRelease(destination);
             }
         }
@@ -129,4 +167,8 @@ NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate) {
     }
     CFRelease(source);
     return result;
+}
+
+NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude) {
+    return SHDWFingerprintProjectPhoto(data, coordinate, altitude, nil);
 }

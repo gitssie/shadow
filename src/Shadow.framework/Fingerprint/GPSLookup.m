@@ -19,8 +19,7 @@ NSDictionary *SHDWFingerprintGPSFromResponse(NSData *data, NSDate *checkedAt) {
   return SHDWGPSDataValid(gps) ? gps : nil;
 }
 
-NSDictionary *SHDWFetchFingerprintGPS(void) {
-  NSURL *url = [NSURL URLWithString:@"https://ipwho.is/?fields=ip,success,latitude,longitude"];
+static NSData *SHDWGPSFetchResponse(NSURL *url) {
   NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
   configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
   configuration.URLCache = nil;
@@ -28,14 +27,14 @@ NSDictionary *SHDWFetchFingerprintGPS(void) {
   configuration.timeoutIntervalForResource = kSHDWGPSLookupTimeout;
   NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
   dispatch_semaphore_t finished = dispatch_semaphore_create(0);
-  __block NSDictionary *gps;
+  __block NSData *result;
   NSURLSessionDataTask *task = [session dataTaskWithURL:url
       completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
     if (!error && [response isKindOfClass:NSHTTPURLResponse.class] &&
         [response.URL.scheme isEqualToString:@"https"] &&
         [response.URL.host isEqualToString:url.host]) {
       NSInteger status = [(NSHTTPURLResponse *)response statusCode];
-      if (status >= 200 && status < 300) gps = SHDWFingerprintGPSFromResponse(data, NSDate.date);
+      if (status >= 200 && status < 300 && data.length <= kSHDWGPSResponseLimit) result = data;
     }
     dispatch_semaphore_signal(finished);
   }];
@@ -46,7 +45,37 @@ NSDictionary *SHDWFetchFingerprintGPS(void) {
     return nil;
   }
   [session finishTasksAndInvalidate];
-  return gps;
+  return result;
+}
+
+NSNumber *SHDWFingerprintAltitudeFromResponse(NSData *data) {
+  if (!data.length || data.length > kSHDWGPSResponseLimit) return nil;
+  id result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  id values = [result isKindOfClass:NSDictionary.class] ? result[@"elevation"] : nil;
+  if (![values isKindOfClass:NSArray.class] || [values count] != 1) return nil;
+  return SHDWGPSAltitudeValid(values[0]) ? values[0] : nil;
+}
+
+NSDictionary *SHDWFingerprintGPSWithAltitude(NSDictionary *gps) {
+  if (!SHDWGPSDataValid(gps)) return nil;
+  if (SHDWGPSAltitudeValid(gps[@"Altitude"])) return gps;
+  NSURLComponents *url = [NSURLComponents componentsWithString:@"https://api.open-meteo.com/v1/elevation"];
+  url.queryItems = @[
+    [NSURLQueryItem queryItemWithName:@"latitude" value:[gps[@"Latitude"] stringValue]],
+    [NSURLQueryItem queryItemWithName:@"longitude" value:[gps[@"Longitude"] stringValue]],
+  ];
+  // Open-Meteo returns terrain elevation in metres from Copernicus GLO-90.
+  NSNumber *altitude = SHDWFingerprintAltitudeFromResponse(SHDWGPSFetchResponse(url.URL));
+  if (!altitude) return nil;
+  NSMutableDictionary *updated = [gps mutableCopy];
+  updated[@"Altitude"] = altitude;
+  return [updated copy];
+}
+
+NSDictionary *SHDWFetchFingerprintGPS(void) {
+  NSURL *url = [NSURL URLWithString:@"https://ipwho.is/?fields=ip,success,latitude,longitude"];
+  NSDictionary *gps = SHDWFingerprintGPSFromResponse(SHDWGPSFetchResponse(url), NSDate.date);
+  return SHDWFingerprintGPSWithAltitude(gps);
 }
 
 static double SHDWGPSRandomUnit(void) {
@@ -75,7 +104,8 @@ NSDictionary *SHDWPrepareFingerprintGPS(NSDictionary *app) {
     @"Latitude": @(newLatitude * 180 / M_PI), @"Longitude": @(newLongitude * 180 / M_PI),
     @"SourceIP": anchor[@"SourceIP"], @"CheckedAt": anchor[@"CheckedAt"],
   };
-  return @{@"Anchor":anchor, @"GPS":gps};
+  gps = SHDWFingerprintGPSWithAltitude(gps);
+  return gps ? @{@"Anchor":anchor, @"GPS":gps} : nil;
 }
 
 BOOL SHDWPreparedFingerprintGPSValid(NSDictionary *app, NSDictionary *prepared) {
@@ -84,5 +114,6 @@ BOOL SHDWPreparedFingerprintGPSValid(NSDictionary *app, NSDictionary *prepared) 
   id data = app[@"Fingerprint_Data"];
   id anchor = [data isKindOfClass:NSDictionary.class] ? data[@"GPSAnchor"] : nil;
   return prepared.count == 2 && [anchor isEqual:prepared[@"Anchor"]] &&
+      SHDWGPSAltitudeValid(prepared[@"GPS"][@"Altitude"]) &&
       SHDWGPSSampleMatchesAnchor(prepared[@"GPS"], anchor);
 }
