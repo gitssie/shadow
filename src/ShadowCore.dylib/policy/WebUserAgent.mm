@@ -1,4 +1,5 @@
 #import "WebUserAgent.h"
+#import <Shadow/FingerprintVersion.h>
 #import "../../Localization/FunctionHook.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -30,17 +31,7 @@ static SHDWWebUserAgentString MarketingVersion(void) {
 
 BOOL SHDWWebUserAgentVersionIsValid(NSString *version) {
     int saved = errno;
-    if (![version isKindOfClass:NSString.class] || !version.length || version.length > 32) {
-        errno = saved;
-        return NO;
-    }
-    static NSRegularExpression *format;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        format = [NSRegularExpression regularExpressionWithPattern:@"[0-9]+(?:\\.[0-9]+){1,2}" options:0 error:NULL];
-    });
-    NSRange whole = NSMakeRange(0, version.length);
-    BOOL valid = NSEqualRanges([format rangeOfFirstMatchInString:version options:0 range:whole], whole);
+    BOOL valid = SHDWFingerprintParseSystemVersion(version, NULL);
     errno = saved;
     return valid;
 }
@@ -52,6 +43,14 @@ BOOL SHDWWebUserAgentInstall(NSString *version) {
         return NO;
     }
     NSString *snapshot = [version copy];
+    NSUInteger components[3] = {0};
+    if (!SHDWFingerprintParseSystemVersion(snapshot, components)) {
+        errno = saved;
+        return NO;
+    }
+    // WebKit freezes the OS token in its default mobile UA for iOS 26+.
+    NSString *userAgentVersion = components[0] >= 26 ? @"18_7" :
+        [snapshot stringByReplacingOccurrencesOfString:@"." withString:@"_"];
     unsigned state = __atomic_load_n(&installState, __ATOMIC_ACQUIRE);
     if (state) {
         BOOL ready = state == 2 && [versionStorage isEqualToString:snapshot];
@@ -74,7 +73,7 @@ BOOL SHDWWebUserAgentInstall(NSString *version) {
     }
     versionStorage = snapshot;
     static NSString *underscoredVersion;
-    underscoredVersion = [snapshot stringByReplacingOccurrencesOfString:@"." withString:@"_"];
+    underscoredVersion = userAgentVersion;
     __atomic_store_n(&stringFromUTF8, factory, __ATOMIC_RELEASE);
     __atomic_store_n(&versionPointer, (uintptr_t)(__bridge void *)underscoredVersion, __ATOMIC_RELEASE);
     BOOL installed = SHDWLocalizationHookFunction(symbol, target, (void *)&MarketingVersion, (void **)&nativeMarketingVersion);

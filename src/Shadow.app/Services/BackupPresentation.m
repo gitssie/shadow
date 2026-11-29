@@ -1,4 +1,5 @@
 #import "BackupPresentation.h"
+#import "RegionPresentation.h"
 #import "Language.h"
 #import <Shadow/FingerprintConfiguration.h>
 #import "../../AppState/BackupStatus.h"
@@ -9,6 +10,10 @@ static NSString *Display(id value) { return String(value) ?: SHDWLocalizedText(@
 static NSString *Choice(id value) { return [value isEqual:@"native"] ? SHDWLocalizedText(@"Follow system") : Display(value); }
 static NSDictionary *Row(NSString *label, id value) {
     return @{@"label":SHDWLocalizedText(label), @"value":Display(value)};
+}
+NSString *SHDWBackupRegionIndicator(NSDictionary *snapshot) {
+    NSDictionary *config = Dictionary(snapshot[@"Fingerprint_Config"]);
+    return SHDWRegionIndicator(String(Dictionary(config[@"Localization"])[@"Region"]));
 }
 NSString *SHDWBackupStatusTitle(NSString *status) {
     if (!String(status)) return nil;
@@ -42,7 +47,7 @@ NSArray<NSDictionary *> *SHDWBackupDetailFields(NSDictionary *snapshot, NSString
     NSString *tls = config ? SHDWLocalizedText([SHDWFingerprintConfiguration usesCurlTransportForConfiguration:@{@"Network":network ?: @{}}] ? @"Enabled" : @"Disabled") : nil;
     NSMutableArray *radios = [NSMutableArray new];
     if ([network[@"RadioTechnologies"] isKindOfClass:NSArray.class])
-        for (NSString *radio in @[@"4g", @"5g"]) if ([network[@"RadioTechnologies"] containsObject:radio]) [radios addObject:radio.uppercaseString];
+        for (NSString *radio in [SHDWFingerprintConfiguration supportedRadioTechnologies]) if ([network[@"RadioTechnologies"] containsObject:radio]) [radios addObject:radio.uppercaseString];
     NSString *mode = String(Dictionary(config[@"Advertising"])[@"Mode"]) ?: (config ? @"zero" : nil);
     NSString *advertising = mode ? SHDWLocalizedText([mode isEqual:@"zero"] ? @"Disable tracking" : [mode isEqual:@"system"] ? @"Follow system" : @"Advertising fingerprint") : nil;
     id receipts = Dictionary(config[@"Receipts"])[@"InterceptEnabled"];

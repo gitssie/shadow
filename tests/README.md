@@ -91,8 +91,10 @@ Only newly created native
 client sessions are eligible, and subsequent window replenishment remains native.
 Native entry discovery validates optimized branch stubs against the selected
 system library. Stub patches preserve the original function bodies and pin the
-validated bytes through preparation and commit. The current ABI guard requires system libapple_nghttp2 1.47.0; unknown versions
-refuse installation. These hooks activate only after TLS installation succeeds.
+validated bytes through preparation and commit. Preparation requires the version-info
+ABI (age 1), all required symbols and validated entry coverage;
+it does not require a particular libapple_nghttp2 release. These hooks activate
+only after TLS installation succeeds.
 
 The TLS preset does not select the User-Agent OS version. WebKit default UA
 versions come from its native version-string generation entrypoint, before page
@@ -128,6 +130,29 @@ Xcode command-line tools, and HookKit headers installed under `$THEOS` as
 resolved by `build-support/hookkit.mk`. It includes strict localization configuration and
 central native-value resolution, process-local environment changes, calendar
 consistency, and the native WebContent bootstrap, ownership checks, and function entrypoint adapter with HookKit doubles.
+Region selection supplies the language and timezone together, including normalization
+of older mixed configurations. Contacts checks exercise default-country getters,
+late class loading, ABI refusal, and native/internal reads with runtime doubles.
+Advertising checks exercise configuration-derived IDFA, ATT status and request
+callbacks, legacy tracking state, late classes/selectors, concrete and inherited
+manager implementations, native/internal reads, and UUID string/byte/Swift
+representations. They do not change system authorization settings.
+Map checks cover ordinary and zero-size views, selected-country centers, and
+preservation of explicit positions and system defaults.
+Bundle checks use real localized resources and prewarmed caches, including
+development-language and nonlocalized-table fallbacks, explicit language
+preferences, Foundation paths/URLs and CF Copy ownership. Preference checks
+cover single and batch reads and key enumeration in current-app/global domains,
+native/internal reads, unrelated domains, unchanged persistent data, and shared
+domain-hook initialization in either feature installation order. Production
+preference installation checks cover both group orders, refusal, late exports,
+original continuations and isolation from unrelated functions.
+Network configuration checks preserve background-session identifiers, scheduling
+options and explicit headers through copying and host secure-coding round trips;
+they do not establish device background-request headers or TLS behavior.
+Web bootstrap checks compile both TLS-enabled and transport-free paths;
+Networking localization remains available without the TLS module, and a refused
+WebContent host-timezone hook does not prevent language/locale application.
 Localization behavior checks use AddressSanitizer and UndefinedBehaviorSanitizer.
 They cover typed XPC payloads, missing and mismatched host identities, native
 pass-through, prepared continuation publication, safe provider fallback, hook activation failures, and isolation from persistent system preferences. These checks do not
@@ -205,6 +230,10 @@ simulates older iOS JSON1 function flags. Shared query tests exercise Manager's
 boolean encoding across property-list IPC and reject malformed query options.
 Controller checks execute automatic scroll pagination, concurrent-request guards,
 footer loading, failed-page retries and query-error recovery with view doubles.
+Region filtering checks cover the flag cycle, query gates and search/order/paging
+preservation; service checks verify the region reaches the catalog request.
+Selection checks execute shared home/backup selection reloads and stale home
+operation notifications, including deferred reloads and removed applications.
 
 This target
 does not verify UIKit rendering or device entitlements and is not in `test` or CI.

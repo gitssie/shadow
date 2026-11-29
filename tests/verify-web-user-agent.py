@@ -94,6 +94,15 @@ static BOOL install(NSString *version) {
 int main(int argc,char **argv) { @autoreleasepool {
     assert(argc==2);
     if(!strcmp(argv[1],"validation")) {
+        NSUInteger parts[3] = {7, 8, 9};
+        assert(!SHDWFingerprintParseSystemVersion(@"18..7", parts));
+        assert(parts[0] == 7 && parts[1] == 8 && parts[2] == 9);
+        assert(SHDWFingerprintParseSystemVersion(@"18.7", parts));
+        assert(parts[0] == 18 && parts[1] == 7 && parts[2] == 0);
+        assert(SHDWFingerprintParseSystemVersion(@"00018.0007.0008", parts));
+        assert(parts[0] == 18 && parts[1] == 7 && parts[2] == 8);
+        assert(SHDWFingerprintParseSystemVersion(@"999999999999999999999999.4", parts));
+        assert(parts[0] == 1000 && parts[1] == 4 && parts[2] == 0);
         assert(!install(nil));
         for(id value in @[NSNull.null,@42,@"",@"16",@"16_4",@" 16.4",@"16.4 ",@"16.4\n",@"16..4",@"16.4.1.2",@"16.4(a)",@"１６.４",@"1.222222222222222222222222222222222"])
             assert(!install((NSString *)value));
@@ -121,6 +130,22 @@ int main(int argc,char **argv) { @autoreleasepool {
         [input setString:@"17.7.2"];
         consume(replacement,"18_4");assert(!nativeCalls && factoryCalls==2);
         assert(install(@"18.4") && !install(input) && hooks==1 && lookups==2);
+    } else if(!strncmp(argv[1],"frozen-",7)) {
+        NSMutableString *input=[@(argv[1]+7) mutableCopy];
+        NSString *requested=[input copy];
+        assert(install(input));
+        [input setString:@"16.3"];
+        consume(replacement,"18_7");
+        assert([versionStorage isEqual:requested]);
+        assert(install(requested) && hooks==1 && lookups==2);
+        assert(!install([requested isEqual:@"27.1"]?@"26.5":@"27.1"));
+        consume(replacement,"18_7");
+    } else if(!strcmp(argv[1],"legacy")) {
+        assert(install(@"18.7.8"));
+        consume(replacement,"18_7_8");
+    } else if(!strcmp(argv[1],"below-freeze")) {
+        assert(install(@"25.9"));
+        consume(replacement,"25_9");
     } else if(!strcmp(argv[1],"terminal")) {
         backendSucceeds=NO;
         assert(!install(@"18.4") && hooks==1 && lookups==2);
@@ -154,8 +179,8 @@ with tempfile.TemporaryDirectory(prefix="shadow-web-user-agent-") as directory:
     subprocess.run([
         "xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-fno-sanitize=function", "-framework", "Foundation", "-I",
-        str(root / "src/ShadowCore.dylib/policy"), str(source_path), "-o", str(binary),
+        str(root / "src/ShadowCore.dylib/policy"), "-I", str(root / "src/Shadow.framework/Headers"), str(source_path), "-o", str(binary),
     ], check=True)
-    for scenario in ("validation", "retry", "missing-factory", "snapshot", "terminal", "fallback", "without-original"):
+    for scenario in ("validation", "retry", "missing-factory", "snapshot", "frozen-26.0", "frozen-26.5", "frozen-27.1", "legacy", "below-freeze", "terminal", "fallback", "without-original"):
         subprocess.run([str(binary), scenario], check=True, timeout=10)
 print("WebCore UA source: native nontrivial sret slot/ownership, underscored factory output, validation, immutable snapshot, reentrant install, missing-target/factory retry, terminal idempotence, conflict and errno/fallback passed")
