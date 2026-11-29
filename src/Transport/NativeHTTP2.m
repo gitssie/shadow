@@ -294,7 +294,7 @@ BOOL SHDWNativeHTTP2Prepare(const SHDWH2Configuration *selected) {
         const H2Version *(*version)(int) = dlsym(library, "nghttp2_version");
         clientAllowed = dlsym(library, "nghttp2_session_check_request_allowed");
         const H2Version *info = version ? version(0) : NULL;
-        if (!info || info->age != 1 || info->version != 0x012f00 || !clientAllowed) return;
+        if (!info || info->age != 1 || !clientAllowed) return;
         const char *names[] = {"nghttp2_submit_settings", "nghttp2_submit_window_update",
             "nghttp2_session_set_local_window_size", "nghttp2_submit_request", "nghttp2_submit_headers",
             "nghttp2_submit_priority", "nghttp2_session_del", "nghttp2_session_client_new2"};

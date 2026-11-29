@@ -91,8 +91,10 @@ Only newly created native
 client sessions are eligible, and subsequent window replenishment remains native.
 Native entry discovery validates optimized branch stubs against the selected
 system library. Stub patches preserve the original function bodies and pin the
-validated bytes through preparation and commit. The current ABI guard requires system libapple_nghttp2 1.47.0; unknown versions
-refuse installation. These hooks activate only after TLS installation succeeds.
+validated bytes through preparation and commit. Preparation requires the version-info
+ABI (age 1), all required symbols and validated entry coverage;
+it does not require a particular libapple_nghttp2 release. These hooks activate
+only after TLS installation succeeds.
 
 The TLS preset does not select the User-Agent OS version. WebKit default UA
 versions come from its native version-string generation entrypoint, before page

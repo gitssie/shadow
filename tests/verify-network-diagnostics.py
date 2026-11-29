@@ -17,9 +17,18 @@ source = r'''
 #include <assert.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dlfcn.h>
 static BOOL enabled;
 static unsigned hookCount, baseResumes, concreteResumes, baseResponses, concreteResponses, baseStates, concreteStates;
 static NSMutableArray *records;
+static unsigned bufferCalls;
+static const UInt8 fixtureBufferBytes[] = "buffer";
+static const UInt8 *FixtureStreamBuffer(CFReadStreamRef stream, CFIndex maximum, CFIndex *count) {
+    (void)stream;assert(maximum==7);bufferCalls++;*count=6;errno=EWOULDBLOCK;return fixtureBufferBytes;
+}
+static bool SHDWLocalizationHookFunction(const char *name, void *target, void *replacement, void **original) {
+    (void)name;(void)replacement;*original=target;return target!=NULL;
+}
 static BOOL SHDWCurlDiagnosticsEnabled(void) { return enabled; }
 static void SHDWCurlTrace(NSString *stage, NSURLRequest *request, NSDictionary *details) {
     [records addObject:@{@"stage":stage, @"request":request ?: NSNull.null, @"details":details}];
@@ -35,14 +44,32 @@ static void SHDWCurlTrace(NSString *stage, NSURLRequest *request, NSDictionary *
 @property int64_t countOfBytesReceived;
 @property int64_t countOfBytesSent;
 @property(nonatomic,strong) id fixtureMetrics;
+@property(nonatomic,strong) NSInputStream *fixtureStream;
 - (void)resume;
 - (id)_incompleteTaskMetrics;
+- (void)_onqueue_didReceiveDispatchData:(dispatch_data_t)data completion:(void (^)(void))completion;
+- (void)_onqueue_needNewBodyStream:(id)request withCompletion:(void (^)(NSInputStream *))completion;
 @end
 @implementation FixtureTask
 - (void)resume { baseResumes++;errno=EBUSY; }
 - (id)_incompleteTaskMetrics { return self.fixtureMetrics; }
 - (void)setResponse:(NSURLResponse *)response { baseResponses++;_response=response;errno=ENOENT; }
 - (void)setState:(NSInteger)state { baseStates++;_state=state;errno=ERANGE; }
+- (void)_onqueue_didReceiveDispatchData:(dispatch_data_t)data completion:(void (^)(void))completion {
+    assert(data);errno=EINTR;if(completion)completion();errno=ECANCELED;
+}
+- (void)_onqueue_needNewBodyStream:(id)request withCompletion:(void (^)(NSInputStream *))completion {
+    (void)request;errno=EINTR;if(completion)completion(self.fixtureStream);errno=EBADF;
+}
+@end
+@interface FixtureBodyDelegate : NSObject
+@property(nonatomic) unsigned calls;
+- (void)URLSession:(id)session task:(FixtureTask *)task needNewBodyStream:(void (^)(NSInputStream *))completion;
+@end
+@implementation FixtureBodyDelegate
+- (void)URLSession:(id)session task:(FixtureTask *)task needNewBodyStream:(void (^)(NSInputStream *))completion {
+    (void)session;self.calls++;errno=EINTR;if(completion)completion(task.fixtureStream);errno=EBADF;
+}
 @end
 @interface FixtureTransaction : NSObject
 @property(nonatomic,strong) NSURLRequest *request;
@@ -74,6 +101,12 @@ static void SHDWCurlTrace(NSString *stage, NSURLRequest *request, NSDictionary *
 - (void)resume { concreteResumes++;[super resume]; }
 - (void)setResponse:(NSURLResponse *)response { concreteResponses++;[super setResponse:response]; }
 - (void)setState:(NSInteger)state { concreteStates++;[super setState:state]; }
+- (void)_onqueue_didReceiveDispatchData:(dispatch_data_t)data completion:(void (^)(void))completion {
+    [super _onqueue_didReceiveDispatchData:data completion:completion];
+}
+- (void)_onqueue_needNewBodyStream:(id)request withCompletion:(void (^)(NSInputStream *))completion {
+    [super _onqueue_needNewBodyStream:request withCompletion:completion];
+}
 @end
 @interface OtherFixture : NSObject
 - (void)resume;
@@ -91,6 +124,7 @@ static void SHDWCurlTrace(NSString *stage, NSURLRequest *request, NSDictionary *
 }
 @end
 #define SHDW_CURL_DIAGNOSTIC_BODY_LIMIT (32 * 1024)
+#define SHDW_NETWORK_DIAGNOSTIC_BODY_LIMIT (32 * 1024)
 ''' + body_helpers + r'''
 #define NSURLSessionTask FixtureTask
 ''' + implementation + r'''
@@ -120,8 +154,8 @@ int main(void) { @autoreleasepool {
     [records removeAllObjects];
     SHDWHookSession *hooks=[SHDWHookSession new];
     SHDWNetworkDiagnosticsInstall(nil);assert(!hookCount);
-    SHDWNetworkDiagnosticsInstall(hooks);assert(hookCount==6);
-    SHDWNetworkDiagnosticsInstall(hooks);assert(hookCount==6);
+    SHDWNetworkDiagnosticsInstall(hooks);assert(hookCount>=11);unsigned installedHooks=hookCount;
+    SHDWNetworkDiagnosticsInstall(hooks);assert(hookCount==installedHooks);
     NSURLRequest *request=[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/native?fixture=1"]];
     NSMutableURLRequest *configured=[request mutableCopy];
     configured.timeoutInterval=17.5;
@@ -261,7 +295,121 @@ int main(void) { @autoreleasepool {
     assert(baseResumes==6 && concreteResumes==2);
     assert(baseResponses==6 && concreteResponses==2);
     assert(baseStates==9 && concreteStates==3);
-    puts("network diagnostics: native untagged tasks, exact forwarding, concrete/inherited super dedup, stable associated IDs, full headers, request/upload raw body snapshots, bounded file reads, status/error/counts, errno and disabled collection passed");
+    // The observer forwards the same data and completion once through super.
+    FixtureTask *received=[ConcreteTask new];received.currentRequest=request;received.originalRequest=request;
+    [received resume];
+    NSMutableData *payload=[NSMutableData dataWithLength:SHDW_NETWORK_DIAGNOSTIC_BODY_LIMIT+17];
+    for(NSUInteger i=0;i<payload.length;i++) ((uint8_t *)payload.mutableBytes)[i]=(uint8_t)i;
+    dispatch_data_t delivered=dispatch_data_create(payload.bytes,payload.length,NULL,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSUInteger dataBefore=records.count;__block unsigned completions=0;
+    [received _onqueue_didReceiveDispatchData:delivered completion:^{assert(errno==EINTR);completions++;}];
+    assert(completions==1 && errno==ECANCELED);
+    NSMutableData *joined=[NSMutableData new];NSUInteger sequence=0;
+    for(NSUInteger i=dataBefore;i<records.count;i++) {
+        NSDictionary *event=records[i];assert([event[@"stage"] isEqual:@"task.body"]);
+        NSDictionary *chunk=event[@"details"][@"bodyChunk"];
+        assert([chunk[@"direction"] isEqual:@"response"]);
+        assert([chunk[@"offset"] unsignedIntegerValue]==joined.length);
+        assert([chunk[@"sequence"] unsignedIntegerValue]==++sequence);
+        [joined appendData:[[NSData alloc]initWithBase64EncodedString:chunk[@"base64"] options:0]];
+    }
+    assert(sequence==2 && joined.length==SHDW_NETWORK_DIAGNOSTIC_BODY_LIMIT);
+    assert([joined isEqual:[payload subdataWithRange:NSMakeRange(0,joined.length)]]);
+    SHDWNetworkBodyCapture *receivedCapture=objc_getAssociatedObject(received,&bodyCaptureKey);
+    assert(receivedCapture.responseBytes==payload.length && receivedCapture.responseTruncated);
+    NSUInteger disabledBefore=records.count;enabled=NO;
+    [received _onqueue_didReceiveDispatchData:delivered completion:^{completions++;}];
+    assert(records.count==disabledBefore && completions==2 && errno==ECANCELED);enabled=YES;
+    // Attaching an upload stream never opens, replaces, seeks or pre-reads it.
+    FixtureTask *streamed=[FixtureTask new];
+    NSInputStream *input=[NSInputStream inputStreamWithData:[@"stream-body" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSMutableURLRequest *streamRequest=[request mutableCopy];streamRequest.HTTPBody=nil;streamRequest.HTTPBodyStream=input;
+    streamed.currentRequest=streamRequest;streamed.originalRequest=streamRequest;
+    [streamed resume];assert(input.streamStatus==NSStreamStatusNotOpen);
+    SHDWNetworkBodyCapture *streamCapture=objc_getAssociatedObject(streamed,&bodyCaptureKey);assert(!streamCapture.requestObserved);
+    [input open];uint8_t streamBytes[32]={0};NSInteger count=[input read:streamBytes maxLength:sizeof(streamBytes)];
+    assert(count==11 && !memcmp(streamBytes,"stream-body",11));
+    assert(streamCapture.requestBytes==11 && streamCapture.requestCaptured==11);
+    assert([input read:streamBytes maxLength:sizeof(streamBytes)]==0);[input close];
+    NSInputStream *cfInput=[NSInputStream inputStreamWithData:[@"cf" dataUsingEncoding:NSUTF8StringEncoding]];
+    SHDWNetworkTrackStream(cfInput,streamCapture);[cfInput open];
+    assert(SHDWNetworkReadStream((__bridge CFReadStreamRef)cfInput,streamBytes,sizeof(streamBytes))==2);
+    assert(!memcmp(streamBytes,"cf",2) && streamCapture.requestBytes==13);[cfInput close];
+    NSInputStream *buffered=[NSInputStream inputStreamWithData:[@"buffer" dataUsingEncoding:NSUTF8StringEncoding]];
+    SHDWNetworkTrackStream(buffered,streamCapture);CFIndex bufferedCount=0;
+    void *savedBufferGetter=nativeStreamBuffer;nativeStreamBuffer=(void *)&FixtureStreamBuffer;
+    const UInt8 *bufferedBytes=SHDWNetworkStreamBuffer((__bridge CFReadStreamRef)buffered,7,&bufferedCount);
+    assert(bufferedBytes==fixtureBufferBytes && bufferedCount==6 && bufferCalls==1 && errno==EWOULDBLOCK);
+    assert(streamCapture.requestBytes==19 && buffered.streamStatus==NSStreamStatusNotOpen);
+    nativeStreamBuffer=savedBufferGetter;
+    NSString *oldID=streamCapture.requestID;
+    // A connection retry can ask for a new stream before any response exists.
+    streamed.fixtureStream=[NSInputStream inputStreamWithData:NSData.data];
+    __block unsigned streamCallbacks=0;
+    [streamed _onqueue_needNewBodyStream:streamRequest withCompletion:^(NSInputStream *value){
+        assert(value==streamed.fixtureStream && errno==EINTR);streamCallbacks++;
+    }];
+    assert(streamCallbacks==1 && errno==EBADF);
+    SHDWNetworkBodyCapture *retryCapture=objc_getAssociatedObject(streamed,&bodyCaptureKey);
+    assert(![retryCapture.requestID isEqual:oldID] && [retryCapture.taskID isEqual:streamCapture.taskID]);
+    assert(!retryCapture.requestObserved && retryCapture.requestBytes==0);
+    NSMutableURLRequest *redirect=[streamRequest mutableCopy];redirect.URL=[NSURL URLWithString:@"https://example.test/redirected"];
+    streamed.currentRequest=redirect;[streamed resume];
+    SHDWNetworkBodyCapture *redirectCapture=objc_getAssociatedObject(streamed,&bodyCaptureKey);
+    assert(![redirectCapture.requestID isEqual:retryCapture.requestID] && [redirectCapture.taskID isEqual:retryCapture.taskID]);
+    assert(redirectCapture.request.HTTPBody==nil && redirectCapture.request.HTTPBodyStream==nil);
+    NSArray *history=objc_getAssociatedObject(streamed,&bodyHistoryKey);assert(history.count==3);
+    NSMutableArray *attempts=[NSMutableArray new];
+    for(SHDWNetworkBodyCapture *attempt in history) {
+        FixtureTransaction *transaction=[FixtureTransaction new];transaction.request=attempt.request;
+        [attempts addObject:transaction];
+    }
+    FixtureMetrics *attemptMetrics=[FixtureMetrics new];attemptMetrics.transactionMetrics=attempts;streamed.fixtureMetrics=attemptMetrics;
+    NSUInteger attemptBefore=records.count;SHDWNetworkObserve(@"task.complete",streamed,nil,nil);
+    for(NSUInteger i=0;i<history.count;i++)
+        assert([records[attemptBefore+i][@"details"][@"requestID"] isEqual:[history[i] requestID]]);
+    // The previous response can have no owner outside the task/capture.
+    FixtureTask *sameURL=[FixtureTask new];sameURL.currentRequest=request;sameURL.originalRequest=request;
+    @autoreleasepool {
+        [sameURL setResponse:[[NSHTTPURLResponse alloc]initWithURL:request.URL statusCode:307 HTTPVersion:@"HTTP/1.1" headerFields:@{}]];
+    }
+    SHDWNetworkBodyCapture *firstResponse=objc_getAssociatedObject(sameURL,&bodyCaptureKey);
+    [sameURL setResponse:[[NSHTTPURLResponse alloc]initWithURL:request.URL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{}]];
+    SHDWNetworkBodyCapture *nextResponse=objc_getAssociatedObject(sameURL,&bodyCaptureKey);
+    assert(![firstResponse.requestID isEqual:nextResponse.requestID]);
+    assert([(NSHTTPURLResponse *)firstResponse.observedResponse statusCode]==307);
+    FixtureTask *snapshotTask=[FixtureTask new];
+    NSMutableURLRequest *post=[request mutableCopy];post.HTTPMethod=@"POST";
+    snapshotTask.currentRequest=post;snapshotTask.originalRequest=post;
+    SHDWNetworkDiagnosticsAttachUploadData(snapshotTask,[@"post-only" dataUsingEncoding:NSUTF8StringEncoding]);
+    SHDWNetworkObserve(@"task.resume",snapshotTask,nil,nil);
+    assert(records.lastObject[@"details"][@"uploadBody"]);
+    NSMutableURLRequest *get=[post mutableCopy];get.HTTPMethod=@"GET";get.HTTPBody=nil;
+    snapshotTask.currentRequest=get;SHDWNetworkObserve(@"task.resume",snapshotTask,nil,nil);
+    assert(!records.lastObject[@"details"][@"uploadBody"]);
+    FixtureTask *delegateTask=[FixtureTask new];delegateTask.currentRequest=streamRequest;delegateTask.originalRequest=streamRequest;
+    delegateTask.fixtureStream=[NSInputStream inputStreamWithData:[@"delegate" dataUsingEncoding:NSUTF8StringEncoding]];
+    FixtureBodyDelegate *delegate=[FixtureBodyDelegate new];__block unsigned provided=0;
+    [delegate URLSession:nil task:delegateTask needNewBodyStream:^(NSInputStream *value){
+        assert(value==delegateTask.fixtureStream && value.streamStatus==NSStreamStatusNotOpen && errno==EINTR);provided++;
+    }];
+    assert(delegate.calls==1 && provided==1 && errno==EBADF);
+    [delegateTask.fixtureStream open];assert([delegateTask.fixtureStream read:streamBytes maxLength:sizeof(streamBytes)]==8);
+    assert(!memcmp(streamBytes,"delegate",8));[delegateTask.fixtureStream close];
+    SHDWNetworkBodyCapture *delegated=objc_getAssociatedObject(delegateTask,&bodyCaptureKey);assert(delegated.requestBytes==8);
+    // Native clients can enter running state without dispatching public resume.
+    FixtureTask *nativeStart=[FixtureTask new];
+    NSInputStream *nativeInput=[NSInputStream inputStreamWithData:[@"native-start" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSMutableURLRequest *nativeRequest=[streamRequest mutableCopy];nativeRequest.HTTPBodyStream=nativeInput;
+    nativeStart.currentRequest=nativeRequest;nativeStart.originalRequest=nativeRequest;
+    [nativeStart setState:NSURLSessionTaskStateRunning];
+    assert(nativeInput.streamStatus==NSStreamStatusNotOpen);
+    [nativeInput open];assert([nativeInput read:streamBytes maxLength:sizeof(streamBytes)]==12);
+    assert(!memcmp(streamBytes,"native-start",12));[nativeInput close];
+    SHDWNetworkBodyCapture *nativeCapture=objc_getAssociatedObject(nativeStart,&bodyCaptureKey);
+    assert(nativeCapture.requestBytes==12 && nativeCapture.requestCaptured==12);
+    puts("network diagnostics: forwarding, concrete/inherited dedup, IDs, request snapshots, files, metrics, errno and disabled collection passed");
+    puts("network bodies: exact delivered bytes, bounded chunks, disabled callbacks, native stream reads, retry/redirect isolation passed");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix="shadow-network-diagnostics-") as directory:
