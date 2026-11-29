@@ -142,7 +142,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   NSDictionary *app = [self registeredEnabledApplication:bundleID error:error];
   if (!app) return NO;
   if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleID, app[@"Fingerprint_Data"])) return YES;
-  if (SHDWFingerprintApplicationLocked(app)) {
+  if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(app), SHDWFingerprintLockOperationRefresh)) {
     return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
   }
 
@@ -155,7 +155,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
     NSDictionary *app = [self registeredEnabledApplication:bundleID error:error];
     if (!app) return NO;
     if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleID, app[@"Fingerprint_Data"])) return YES;
-    if (SHDWFingerprintApplicationLocked(app)) {
+    if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(app), SHDWFingerprintLockOperationRefresh)) {
       return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
     }
     if (![ShadowSettings.sharedInstance refreshFingerprintDataForIdentifier:bundleID lockOnSuccess:YES
@@ -170,7 +170,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   @synchronized(ShadowSettings.sharedInstance) {
     if (![self validIdentifier:bundleID error:error]) return NO;
     NSDictionary *existing = [self application:bundleID];
-    if (SHDWFingerprintApplicationLocked(existing)) {
+    if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(existing), SHDWFingerprintLockOperationRemove)) {
       return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
     }
     if (!existing[@"Fingerprint_Data"] && !existing[@"Fingerprint_Managed"] &&
@@ -198,7 +198,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
     NSDictionary *existing = [self application:bundleID];
     if (!SHDWFingerprintApplicationIsRegistered(existing))
       return SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
-    if (SHDWFingerprintApplicationLocked(existing))
+    if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(existing), SHDWFingerprintLockOperationConfiguration))
       return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
     NSDictionary *validated = [SHDWFingerprintConfiguration configurationByValidating:configuration error:error];
     if (!validated) return NO;
@@ -217,7 +217,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   NSDictionary *previous = [self application:bundleID];
   if (!SHDWFingerprintApplicationIsRegistered(previous))
     return SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
-  if (SHDWFingerprintApplicationLocked(previous))
+  if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(previous), SHDWFingerprintLockOperationGPSEnabled))
     return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
 
   NSDictionary *fetched = nil;
@@ -247,7 +247,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
     NSDictionary *current = [self application:bundleID];
     if (!SHDWFingerprintApplicationIsRegistered(current))
       return SHDWFingerprintStoreFailure(error, 4, @"Application is not registered.");
-    if (SHDWFingerprintApplicationLocked(current))
+    if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(current), SHDWFingerprintLockOperationGPSEnabled))
       return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
 
     id data = current[@"Fingerprint_Data"];
@@ -281,6 +281,40 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
       updated[@"GPS"] = preparedSample;
       app[@"Fingerprint_Data"] = updated;
     }
+    return [self saveApplication:app identifier:bundleID error:error];
+  }
+}
+
+- (BOOL)refreshGPSForApplication:(NSString *)bundleID error:(NSError **)error {
+  NSDictionary *previous = [self registeredEnabledApplication:bundleID error:error];
+  if (!previous) return NO;
+  if (!SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(previous), SHDWFingerprintLockOperationRefreshGPS))
+    return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
+  if (!SHDWGPSConfigEnabled(previous[@"Fingerprint_Config"]))
+    return SHDWFingerprintStoreFailure(error, 8, @"GPS fingerprint is disabled.");
+  if (SHDWFingerprintDataIsReadOnly(bundleID, previous[@"Fingerprint_Data"]))
+    return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before refreshing GPS.");
+
+  NSDictionary *anchor = SHDWFetchFingerprintGPS();
+  if (!SHDWGPSDataValid(anchor))
+    return SHDWFingerprintStoreFailure(error, 8, @"Could not get the location of the current public IP.");
+  NSDictionary *candidate = @{@"Fingerprint_Config":previous[@"Fingerprint_Config"],
+                            @"Fingerprint_Data":@{@"GPSAnchor":anchor}};
+  NSDictionary *prepared = SHDWPrepareFingerprintGPS(candidate);
+  if (!SHDWPreparedFingerprintGPSValid(candidate, prepared))
+    return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
+  @synchronized(ShadowSettings.sharedInstance) {
+    NSDictionary *current = [self application:bundleID];
+    if (![current isEqual:previous])
+      return SHDWFingerprintStoreFailure(error, 8, @"Fingerprint changed. Please try again.");
+    if (SHDWFingerprintDataIsReadOnly(bundleID, current[@"Fingerprint_Data"]))
+      return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before refreshing GPS.");
+    NSMutableDictionary *app = [current mutableCopy];
+    id existing = current[@"Fingerprint_Data"];
+    NSMutableDictionary *data = [existing isKindOfClass:NSDictionary.class] ? [existing mutableCopy] : [NSMutableDictionary new];
+    data[@"GPSAnchor"] = prepared[@"Anchor"];
+    data[@"GPS"] = prepared[@"GPS"];
+    app[@"Fingerprint_Data"] = data;
     return [self saveApplication:app identifier:bundleID error:error];
   }
 }

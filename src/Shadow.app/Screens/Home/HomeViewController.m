@@ -16,6 +16,7 @@
 #import "Appearance/Theme.h"
 #import <Shadow/Fingerprint.h>
 #import <Shadow/FingerprintConfiguration.h>
+#import <Shadow/FingerprintGPS.h>
 static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleIdentifier";
 @interface SHDWHomeViewController () <UIGestureRecognizerDelegate>
 @property(nonatomic, strong) SHDWAppSelectorView *selector;
@@ -31,6 +32,9 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
 @property(nonatomic, strong) SHDWInstalledApplication *selected;
 @property(nonatomic, strong) dispatch_queue_t operationQueue;
 @property(nonatomic) BOOL busy;
+@property(nonatomic) BOOL refreshingGPS;
+@property(nonatomic, copy) NSString *highlightedGPSIdentifier;
+@property(nonatomic) NSUInteger gpsHighlightGeneration;
 @property(nonatomic, strong) SHDWBackupService *cleanupBackupService;
 @end
 @implementation SHDWHomeViewController
@@ -42,6 +46,7 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     self.selector.selectionChanged = ^(SHDWInstalledApplication *app) { typeof(self) self = weakSelf; if (!self || self.busy || [SHDWOperationCoordinator isRunning]) return; self.selected = app; [self.refreshControl setWorking:NO]; [self renderSelection]; };
     self.refreshControl = [SHDWFingerprintActionControl new]; [self.refreshControl addTarget:self action:@selector(refreshFingerprint) forControlEvents:UIControlEventTouchUpInside];
     self.summary = [SHDWFingerprintSummaryView new]; self.summary.cleanupTapped = ^{ [weakSelf showCleanup]; }; [self.summary addTarget:self action:@selector(showDetails) forControlEvents:UIControlEventTouchUpInside];
+    self.summary.gpsTapped = ^{ [weakSelf refreshGPS]; };
     UIImageView *mark = [[UIImageView alloc] initWithImage:SHDWSymbol(@"touchid", 30)]; mark.tintColor = SHDWAccent(); mark.contentMode = UIViewContentModeScaleAspectFit; mark.accessibilityIdentifier = @"home.fingerprint-logo";
     self.ipSwitchButton = [UIButton buttonWithType:UIButtonTypeSystem]; self.ipSwitchButton.tintColor = SHDWAccent();
     [self.ipSwitchButton setImage:SHDWIPSwitchSymbol(20) forState:UIControlStateNormal];
@@ -91,14 +96,20 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
     BOOL locked = present && [store lockedForApplication:self.selected.bundleIdentifier];
     BOOL enabled = present && [store enabledForApplication:self.selected.bundleIdentifier];
-    [self.refreshControl setRefreshAllowed:enabled locked:locked];
+    [self.refreshControl setRefreshAllowed:enabled locked:!SHDWFingerprintLockAllows(locked, SHDWFingerprintLockOperationRefresh)];
     self.lockButton.hidden = !present; self.lockButton.enabled = present && !unavailable;
     [self.lockButton setImage:SHDWSymbol(locked ? @"lock.fill" : @"lock.open", 17) forState:UIControlStateNormal]; self.lockButton.tintColor = SHDWAccent();
     self.lockButton.accessibilityLabel = SHDWText(locked ? @"Unlock fingerprint" : @"Lock fingerprint");
     NSDictionary *configuration = present ? [store configurationForApplication:self.selected.bundleIdentifier] : [SHDWFingerprintConfiguration defaultConfiguration];
     NSDictionary *systemProfile = [SHDWFingerprintConfiguration systemProfileForConfiguration:configuration];
     [self.summary showSystemVersion:systemProfile[@"Version"] ?: UIDevice.currentDevice.systemVersion region:[SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:configuration][@"CountryCode"] ?: @"—" tlsEnabled:[SHDWFingerprintConfiguration usesCurlTransportForConfiguration:configuration]];
-    [self.summary showUpdatedAt:present ? [[SHDWFingerprintStore sharedStore] profileForBundleIdentifier:self.selected.bundleIdentifier][@"UpdatedAt"] : nil];
+    NSDictionary *profile = present ? [store profileForBundleIdentifier:self.selected.bundleIdentifier] : nil;
+    if(![self.highlightedGPSIdentifier isEqual:self.selected.bundleIdentifier]) self.highlightedGPSIdentifier = nil;
+    [self.summary showUpdatedAt:profile[@"UpdatedAt"] GPS:SHDWGPSConfigEnabled(configuration) ? profile[@"GPS"] : nil
+        highlighted:self.highlightedGPSIdentifier != nil];
+    [self.summary showGPSEnabled:present && SHDWGPSConfigEnabled(configuration)
+        refreshAllowed:enabled && SHDWFingerprintLockAllows(locked, SHDWFingerprintLockOperationRefreshGPS) &&
+            !unavailable && !switchingIP working:self.refreshingGPS];
 }
 - (void)chooseIPSwitch {
     if (self.busy || [SHDWOperationCoordinator isRunning] || SHDWIPSwitchService.sharedService.running) return;
@@ -139,7 +150,8 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
 - (void)refreshFingerprint {
     if (self.busy || [SHDWOperationCoordinator isRunning] || !self.selected) return;
     SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
-    if (![store enabledForApplication:self.selected.bundleIdentifier] || [store lockedForApplication:self.selected.bundleIdentifier]) { [self renderSelection]; return; }
+    if (![store enabledForApplication:self.selected.bundleIdentifier] ||
+        !SHDWFingerprintLockAllows([store lockedForApplication:self.selected.bundleIdentifier], SHDWFingerprintLockOperationRefresh)) { [self renderSelection]; return; }
     NSError *activityError = nil; if (![SHDWOperationCoordinator beginOperation:&activityError]) { SHDWShowError(self, activityError); return; }
     [self.selector setExpanded:NO animated:YES];
     NSString *identifier = [self.selected.bundleIdentifier copy]; self.busy = YES; self.selector.enabled = NO; self.summary.enabled = NO; self.manageButton.enabled = NO; self.lockButton.enabled = NO; [self.refreshControl setWorking:YES];
@@ -151,6 +163,51 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
         BOOL changed = ![before isEqual:[store profileForBundleIdentifier:identifier]];
         dispatch_async(dispatch_get_main_queue(), ^{ [SHDWOperationCoordinator endOperation]; typeof(self) self = weakSelf; if (!self) return; self.busy = NO; self.selector.enabled = YES; self.summary.enabled = YES; self.manageButton.enabled = YES; [self.refreshControl setWorking:NO]; [self reloadApplications];
             if (success && changed && [self.selected.bundleIdentifier isEqualToString:identifier]) [self.refreshControl showCompleted]; else if (!success) SHDWShowError(self, error);
+        });
+    });
+}
+- (void)refreshGPS {
+    if(self.busy || [SHDWOperationCoordinator isRunning] || SHDWIPSwitchService.sharedService.running || !self.selected) return;
+    SHDWFingerprintStore *store = SHDWFingerprintStore.sharedStore;
+    NSString *identifier = [self.selected.bundleIdentifier copy];
+    if(![store enabledForApplication:identifier] ||
+        !SHDWFingerprintLockAllows([store lockedForApplication:identifier], SHDWFingerprintLockOperationRefreshGPS) ||
+        !SHDWGPSConfigEnabled([store configurationForApplication:identifier])) { [self renderSelection]; return; }
+    NSError *activityError = nil;
+    if(![SHDWOperationCoordinator beginOperation:&activityError]) { SHDWShowError(self, activityError); return; }
+    [self.selector setExpanded:NO animated:YES];
+    self.busy = YES; self.refreshingGPS = YES; [self renderSelection];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.operationQueue, ^{
+        NSError *error = nil;
+        SHDWFingerprintStore *store = SHDWFingerprintStore.sharedStore;
+        NSDictionary *beforeGPS = [store profileForBundleIdentifier:identifier][@"GPS"];
+        BOOL success = [store refreshGPSForApplication:identifier error:&error];
+        NSDictionary *afterGPS = [store profileForBundleIdentifier:identifier][@"GPS"];
+        BOOL changed = success && SHDWGPSCoordinatesValid(afterGPS[@"Latitude"], afterGPS[@"Longitude"]) &&
+            (![beforeGPS[@"Latitude"] isEqual:afterGPS[@"Latitude"]] || ![beforeGPS[@"Longitude"] isEqual:afterGPS[@"Longitude"]]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [SHDWOperationCoordinator endOperation];
+            typeof(self) self = weakSelf; if(!self) return;
+            if(success) { self.highlightedGPSIdentifier = changed ? identifier : nil; self.gpsHighlightGeneration++; }
+            self.busy = NO; self.refreshingGPS = NO; [self reloadApplications];
+            if(success && changed) {
+                NSUInteger generation = self.gpsHighlightGeneration;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    typeof(self) self = weakSelf;
+                    if(!self || self.gpsHighlightGeneration != generation || ![self.highlightedGPSIdentifier isEqual:identifier]) return;
+                    self.highlightedGPSIdentifier = nil;
+                    [self renderSelection];
+                });
+            }
+            if(![self.selected.bundleIdentifier isEqual:identifier] || !self.view.window ||
+                self.tabBarController.selectedViewController != self.navigationController) return;
+            if(!success) {
+                NSString *message = SHDWText(error.localizedDescription ?: @"Could not prepare the GPS fingerprint.");
+                NSError *localized = [NSError errorWithDomain:error.domain ?: @"Shadow" code:error.code
+                    userInfo:@{NSLocalizedDescriptionKey:message}];
+                SHDWShowError(self, localized);
+            }
         });
     });
 }

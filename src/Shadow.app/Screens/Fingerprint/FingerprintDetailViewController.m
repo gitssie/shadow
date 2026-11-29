@@ -72,7 +72,8 @@
     if (indexPath.section == 0) {
         SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
         NSDictionary *configuration = [store configurationForApplication:self.bundleIdentifier];
-        BOOL locked = [store lockedForApplication:self.bundleIdentifier];
+        SHDWFingerprintLockOperation operation = indexPath.row == 8 ? SHDWFingerprintLockOperationGPSEnabled : SHDWFingerprintLockOperationConfiguration;
+        BOOL locked = !SHDWFingerprintLockAllows([store lockedForApplication:self.bundleIdentifier], operation);
         cell.textLabel.textColor = locked ? UIColor.secondaryLabelColor : SHDWInk();
         NSDictionary *localization = [SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:configuration];
         NSArray *labels = @[@"iOS", SHDWText(@"Region"), SHDWText(@"Time zone"), SHDWText(@"Language"), SHDWText(@"Network"), SHDWText(@"Receipt interception"), SHDWText(@"Advertising tracking"), SHDWText(@"TLS fingerprint"), SHDWText(@"GPS fingerprint")];
@@ -181,7 +182,7 @@
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != 0 || indexPath.row == 2 || indexPath.row == 5 || indexPath.row > 6) return;
     SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
-    if ([store lockedForApplication:self.bundleIdentifier]) return;
+    if (!SHDWFingerprintLockAllows([store lockedForApplication:self.bundleIdentifier], SHDWFingerprintLockOperationConfiguration)) return;
     NSDictionary *configuration = [store configurationForApplication:self.bundleIdentifier];
     SHDWConfigurationSelectionController *controller = [[SHDWConfigurationSelectionController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     controller.multiple = indexPath.row == 4;

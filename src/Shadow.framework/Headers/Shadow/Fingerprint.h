@@ -2,6 +2,7 @@
 #define shadow_fingerprint_h
 
 #import <Foundation/Foundation.h>
+#import <Shadow/FingerprintLock.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -27,6 +28,8 @@ __attribute__((visibility("default")))
 - (BOOL)setConfiguration:(NSDictionary *)configuration forApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 // Enabling without a saved anchor may look up the public IP. Call on a worker.
 - (BOOL)setGPSEnabled:(BOOL)enabled forApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
+// Replaces only the saved GPS anchor and sample. Call on a worker.
+- (BOOL)refreshGPSForApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)enabledForApplication:(NSString *)bundleID;
 - (BOOL)setEnabled:(BOOL)value forApplication:(NSString *)bundleID error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)lockedForApplication:(NSString *)bundleID;

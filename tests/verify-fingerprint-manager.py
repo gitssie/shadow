@@ -63,8 +63,10 @@ source = r'''
 static NSString *backupFixtureRoot;
 static NSDictionary *gpsFixture;
 static NSUInteger gpsLookups;
+static void (^gpsFetchMutation)(void);
 static NSDictionary *managerFetchFingerprintGPS(void) {
   gpsLookups++;
+  if(gpsFetchMutation) { void (^mutation)(void) = gpsFetchMutation; gpsFetchMutation = nil; mutation(); }
   return gpsFixture;
 }
 #define SHDWFetchFingerprintGPS managerFetchFingerprintGPS
@@ -236,6 +238,12 @@ static NSDictionary *GPSFromFixture(NSString *json, NSDate *checkedAt) {
 }
 
 static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
+  for(NSUInteger operation = SHDWFingerprintLockOperationRefresh; operation <= SHDWFingerprintLockOperationRefreshGPS; operation++) {
+    assert(SHDWFingerprintLockAllows(NO, (SHDWFingerprintLockOperation)operation));
+    assert(SHDWFingerprintLockAllows(YES, (SHDWFingerprintLockOperation)operation) ==
+        (operation == SHDWFingerprintLockOperationRefreshGPS));
+  }
+  assert(!SHDWFingerprintLockAllows(YES, (SHDWFingerprintLockOperation)NSUIntegerMax));
   method_exchangeImplementations(class_getClassMethod(NSURLSessionConfiguration.class, @selector(ephemeralSessionConfiguration)),
       class_getClassMethod(NSURLSessionConfiguration.class, @selector(elevationFixtureConfiguration)));
   for (NSString *invalid in @[@"{}", @"[]", @"{\"elevation\":[]}", @"{\"elevation\":[1,2]}",
@@ -401,6 +409,43 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   assert([settings refreshFingerprintDataForIdentifier:identifier]);
   assert(gpsLookups == 3);
   assert(SHDWGPSSampleMatchesAnchor([store profileForBundleIdentifier:identifier][@"GPS"], paris));
+  // The GPS-only action re-fetches the IP anchor and changes no other fields.
+  assert([store setLocked:YES forApplication:identifier error:&error]);
+  NSUInteger lookupCount;
+  assert(![store refreshApplication:identifier error:&error] && error.code == 6);
+  assert(![store setGPSEnabled:NO forApplication:identifier error:&error] && error.code == 6);
+  NSDictionary *beforeGPS = [settings.userDefaults dictionaryForKey:identifier];
+  gpsFixture = nil;
+  assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8);
+  assert([[settings.userDefaults dictionaryForKey:identifier] isEqual:beforeGPS]);
+  gpsFixture = boundary; failElevation = YES;
+  assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8);
+  assert([[settings.userDefaults dictionaryForKey:identifier] isEqual:beforeGPS]);
+  failElevation = NO;
+  assert([store refreshGPSForApplication:identifier error:&error]);
+  NSDictionary *afterGPS = [settings.userDefaults dictionaryForKey:identifier];
+  assert([store lockedForApplication:identifier]);
+  assert([afterGPS[@"Fingerprint_Data"][@"GPSAnchor"] isEqual:boundary]);
+  assert(SHDWGPSSampleMatchesAnchor(afterGPS[@"Fingerprint_Data"][@"GPS"], boundary));
+  assert([afterGPS[@"Fingerprint_Data"][@"GPS"][@"Altitude"] isEqual:@-5.25]);
+  NSMutableDictionary *expectedGPSData = [beforeGPS[@"Fingerprint_Data"] mutableCopy];
+  expectedGPSData[@"GPSAnchor"] = afterGPS[@"Fingerprint_Data"][@"GPSAnchor"];
+  expectedGPSData[@"GPS"] = afterGPS[@"Fingerprint_Data"][@"GPS"];
+  NSMutableDictionary *expectedGPSApp = [beforeGPS mutableCopy]; expectedGPSApp[@"Fingerprint_Data"] = expectedGPSData;
+  assert([expectedGPSApp isEqual:afterGPS]);
+  gpsFetchMutation = ^{ assert([store setLocked:NO forApplication:identifier error:NULL]); };
+  assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8);
+  assert(![store lockedForApplication:identifier]);
+  assert([[settings.userDefaults dictionaryForKey:identifier][@"Fingerprint_Data"] isEqual:afterGPS[@"Fingerprint_Data"]]);
+  assert([store setLocked:NO forApplication:identifier error:&error]);
+  NSString *snapshot = [NSString stringWithFormat:@"%@/%@/snapshots/%@", backupFixtureRoot, identifier,
+      afterGPS[@"Fingerprint_Data"][@"VendorIdentifier"]];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:&error]);
+  lookupCount = gpsLookups;
+  assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8 && gpsLookups == lookupCount);
+  assert([NSFileManager.defaultManager removeItemAtPath:snapshot error:&error]);
+  assert([store setGPSEnabled:NO forApplication:identifier error:&error]);
+  assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8 && gpsLookups == lookupCount);
   assert([store removeApplication:identifier error:&error]);
   puts("fingerprint GPS: persisted altitude, bounded radius, transactional refresh and retention passed");
 }

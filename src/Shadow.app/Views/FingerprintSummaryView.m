@@ -1,11 +1,16 @@
 #import "FingerprintSummaryView.h"
 #import "Appearance/Theme.h"
 #import "Services/RegionPresentation.h"
+#import <Shadow/FingerprintGPS.h>
 #include <math.h>
 @interface SHDWFingerprintSummaryView ()
 @property(nonatomic, strong) UILabel *updatedAt;
 @property(nonatomic, strong) UILabel *value;
 @property(nonatomic, strong) UILabel *tlsIcon;
+@property(nonatomic, strong) UIButton *gpsButton;
+@property(nonatomic, strong) UIView *gpsBadge;
+@property(nonatomic, strong) UIActivityIndicatorView *gpsSpinner;
+@property(nonatomic) BOOL gpsRefreshAllowed;
 @property(nonatomic, strong) UIControl *details;
 @property(nonatomic, strong) UIButton *cleanup;
 @end
@@ -27,10 +32,11 @@
         UILabel *value = [UILabel new]; self.value = value; value.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody]; value.textColor = SHDWInk(); value.adjustsFontForContentSizeCategory = YES;
         UIImageView *icon = [[UIImageView alloc] initWithImage:SHDWSymbol(@"slider.horizontal.3", 24)]; icon.tintColor = SHDWAccent(); icon.contentMode = UIViewContentModeScaleAspectFit;
         UIImageView *chevron = [[UIImageView alloc] initWithImage:SHDWSymbol(@"chevron.right", 15)]; chevron.tintColor = SHDWAccent(); chevron.contentMode = UIViewContentModeScaleAspectFit;
-        _updatedAt = [UILabel new]; _updatedAt.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]; _updatedAt.textColor = UIColor.secondaryLabelColor;
-        UIImageView *clock = [[UIImageView alloc] initWithImage:SHDWSymbol(@"clock", 12)]; clock.tintColor = UIColor.secondaryLabelColor; clock.contentMode = UIViewContentModeScaleAspectFit;
-        UIStackView *time = [[UIStackView alloc] initWithArrangedSubviews:@[clock, _updatedAt]]; time.spacing = 6; time.alignment = UIStackViewAlignmentCenter;
-        [NSLayoutConstraint activateConstraints:@[[clock.widthAnchor constraintEqualToConstant:12], [clock.heightAnchor constraintEqualToConstant:14]]];
+        _updatedAt = [UILabel new]; _updatedAt.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular]; _updatedAt.textColor = UIColor.secondaryLabelColor;
+        _updatedAt.numberOfLines = 1; _updatedAt.adjustsFontSizeToFitWidth = YES; _updatedAt.minimumScaleFactor = 0.8;
+        UIImageView *clock = [[UIImageView alloc] initWithImage:SHDWSymbol(@"clock", 10)]; clock.tintColor = UIColor.secondaryLabelColor; clock.contentMode = UIViewContentModeScaleAspectFit;
+        UIStackView *time = [[UIStackView alloc] initWithArrangedSubviews:@[clock, _updatedAt]]; time.spacing = 4; time.alignment = UIStackViewAlignmentCenter;
+        [NSLayoutConstraint activateConstraints:@[[clock.widthAnchor constraintEqualToConstant:10], [clock.heightAnchor constraintEqualToConstant:12]]];
         _tlsIcon = [UILabel new]; _tlsIcon.text = @"TLS";
         _tlsIcon.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightSemibold];
         _tlsIcon.textAlignment = NSTextAlignmentCenter; _tlsIcon.textColor = SHDWAccent();
@@ -39,9 +45,34 @@
         _tlsIcon.hidden = YES; _tlsIcon.accessibilityIdentifier = @"home.tls-enabled";
         NSLayoutConstraint *tlsWidth = [_tlsIcon.widthAnchor constraintEqualToConstant:26]; tlsWidth.priority = UILayoutPriorityDefaultHigh;
         [NSLayoutConstraint activateConstraints:@[tlsWidth, [_tlsIcon.heightAnchor constraintEqualToConstant:14]]];
-        UIStackView *version = [[UIStackView alloc] initWithArrangedSubviews:@[value, _tlsIcon]]; version.spacing = 6; version.alignment = UIStackViewAlignmentCenter;
+        _gpsButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _gpsButton.hidden = YES; _gpsButton.accessibilityIdentifier = @"home.refresh-gps";
+        _gpsButton.accessibilityLabel = SHDWText(@"Refresh GPS");
+        [_gpsButton addTarget:self action:@selector(gpsPressed) forControlEvents:UIControlEventTouchUpInside];
+        _gpsBadge = [UIView new]; _gpsBadge.backgroundColor = _tlsIcon.backgroundColor;
+        _gpsBadge.layer.cornerRadius = 3; _gpsBadge.clipsToBounds = YES;
+        UILabel *gpsText = [UILabel new]; gpsText.text = @"GPS"; gpsText.font = _tlsIcon.font; gpsText.textColor = SHDWAccent();
+        UIImageView *gpsRefreshIcon = [[UIImageView alloc] initWithImage:SHDWSymbol(@"arrow.clockwise", 9)];
+        gpsRefreshIcon.tintColor = SHDWAccent(); gpsRefreshIcon.contentMode = UIViewContentModeScaleAspectFit;
+        for(UIView *part in @[gpsText, gpsRefreshIcon]) { part.translatesAutoresizingMaskIntoConstraints = NO; [_gpsBadge addSubview:part]; }
+        [NSLayoutConstraint activateConstraints:@[[gpsText.leadingAnchor constraintEqualToAnchor:_gpsBadge.leadingAnchor constant:4],
+            [gpsText.centerYAnchor constraintEqualToAnchor:_gpsBadge.centerYAnchor],
+            [gpsRefreshIcon.leadingAnchor constraintGreaterThanOrEqualToAnchor:gpsText.trailingAnchor constant:3],
+            [gpsRefreshIcon.trailingAnchor constraintEqualToAnchor:_gpsBadge.trailingAnchor constant:-4],
+            [gpsRefreshIcon.centerYAnchor constraintEqualToAnchor:_gpsBadge.centerYAnchor],
+            [gpsRefreshIcon.widthAnchor constraintEqualToConstant:9], [gpsRefreshIcon.heightAnchor constraintEqualToConstant:9]]];
+        _gpsSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        _gpsSpinner.color = SHDWAccent(); _gpsSpinner.hidesWhenStopped = YES;
+        for(UIView *part in @[_gpsBadge, _gpsSpinner]) { part.translatesAutoresizingMaskIntoConstraints = NO; part.userInteractionEnabled = NO; [_gpsButton addSubview:part]; }
+        NSLayoutConstraint *gpsWidth = [_gpsButton.widthAnchor constraintEqualToConstant:44]; gpsWidth.priority = UILayoutPriorityDefaultHigh;
+        [NSLayoutConstraint activateConstraints:@[gpsWidth, [_gpsButton.heightAnchor constraintEqualToConstant:44],
+            [_gpsBadge.widthAnchor constraintEqualToConstant:40], [_gpsBadge.heightAnchor constraintEqualToConstant:14],
+            [_gpsBadge.centerXAnchor constraintEqualToAnchor:_gpsButton.centerXAnchor], [_gpsBadge.centerYAnchor constraintEqualToAnchor:_gpsButton.centerYAnchor],
+            [_gpsSpinner.centerXAnchor constraintEqualToAnchor:_gpsButton.centerXAnchor], [_gpsSpinner.centerYAnchor constraintEqualToAnchor:_gpsButton.centerYAnchor]]];
+        self.accessibilityElements = @[_details, _gpsButton, _cleanup];
+        UIStackView *version = [[UIStackView alloc] initWithArrangedSubviews:@[value, _tlsIcon, _gpsButton]]; version.spacing = 6; version.alignment = UIStackViewAlignmentCenter;
         UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[version, time]]; labels.axis = UILayoutConstraintAxisVertical; labels.spacing = 5; labels.alignment = UIStackViewAlignmentLeading;
-        for (UIView *view in @[icon, labels, chevron]) { view.translatesAutoresizingMaskIntoConstraints = NO; view.userInteractionEnabled = NO; [self.details addSubview:view]; }
+        for (UIView *view in @[icon, labels, chevron]) { view.translatesAutoresizingMaskIntoConstraints = NO; view.userInteractionEnabled = view == labels; [self.details addSubview:view]; }
         [NSLayoutConstraint activateConstraints:@[[icon.leadingAnchor constraintEqualToAnchor:self.details.leadingAnchor constant:18], [icon.widthAnchor constraintEqualToConstant:26], [icon.heightAnchor constraintEqualToConstant:26], [icon.centerYAnchor constraintEqualToAnchor:self.details.centerYAnchor], [labels.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:14], [labels.centerYAnchor constraintEqualToAnchor:self.details.centerYAnchor], [labels.topAnchor constraintGreaterThanOrEqualToAnchor:self.details.topAnchor constant:14], [labels.bottomAnchor constraintLessThanOrEqualToAnchor:self.details.bottomAnchor constant:-14], [chevron.trailingAnchor constraintEqualToAnchor:self.details.trailingAnchor constant:-18], [chevron.widthAnchor constraintEqualToConstant:12], [chevron.heightAnchor constraintEqualToConstant:18], [chevron.centerYAnchor constraintEqualToAnchor:self.details.centerYAnchor], [labels.trailingAnchor constraintLessThanOrEqualToAnchor:chevron.leadingAnchor constant:-12]]];
         [self showUpdatedAt:nil];
     } return self;
@@ -54,16 +85,54 @@
     self.details.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", self.value.text, self.updatedAt.text ?: @"—"];
 }
 - (void)showUpdatedAt:(NSNumber *)timestamp {
+    [self showUpdatedAt:timestamp GPS:nil];
+}
+- (void)showUpdatedAt:(NSNumber *)timestamp GPS:(NSDictionary *)gps {
+    [self showUpdatedAt:timestamp GPS:gps highlighted:NO];
+}
+- (void)showUpdatedAt:(NSNumber *)timestamp GPS:(NSDictionary *)gps highlighted:(BOOL)highlighted {
     NSString *text = @"—";
     if ([timestamp isKindOfClass:NSNumber.class] && isfinite(timestamp.doubleValue) && timestamp.doubleValue > 0) {
         NSDateFormatter *format = [NSDateFormatter new]; format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"]; format.dateFormat = @"yyyy-MM-dd HH:mm:ss";
         text = [format stringFromDate:[NSDate dateWithTimeIntervalSince1970:timestamp.doubleValue]];
     }
-    self.updatedAt.text = text;
+    NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:text];
+    if([gps isKindOfClass:NSDictionary.class] && SHDWGPSCoordinatesValid(gps[@"Latitude"], gps[@"Longitude"])) {
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:@"  "]];
+        UIColor *locationColor = highlighted ? SHDWAccent() : UIColor.secondaryLabelColor;
+        NSTextAttachment *location = [NSTextAttachment new];
+        location.image = [SHDWSymbol(@"location", 10) imageWithTintColor:locationColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+        location.bounds = CGRectMake(0, -2, 10, 10);
+        [line appendAttributedString:[NSAttributedString attributedStringWithAttachment:location]];
+        NSString *coordinates = [NSString stringWithFormat:@" %.4f, %.4f", [gps[@"Latitude"] doubleValue], [gps[@"Longitude"] doubleValue]];
+        [line appendAttributedString:[[NSAttributedString alloc] initWithString:coordinates attributes:@{NSForegroundColorAttributeName:locationColor}]];
+        text = [text stringByAppendingFormat:@", GPS%@", coordinates];
+    }
+    self.updatedAt.attributedText = line;
     self.details.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", self.value.text ?: @"", text];
 }
 
 - (void)detailsTapped { [self sendActionsForControlEvents:UIControlEventTouchUpInside]; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if(!hit) return nil;
+    if(!self.gpsButton.hidden) {
+        CGPoint local = [self.gpsButton convertPoint:point fromView:self];
+        if([self.gpsButton pointInside:local withEvent:event])
+            return self.gpsButton.enabled ? [self.gpsButton hitTest:local withEvent:event] : nil;
+    }
+    return [hit isDescendantOfView:self.details] ? self.details : hit;
+}
 - (void)cleanupPressed { if (self.cleanupTapped) self.cleanupTapped(); }
-- (void)setEnabled:(BOOL)enabled { [super setEnabled:enabled]; self.details.enabled = enabled; self.cleanup.enabled = enabled; }
+- (void)gpsPressed { if(self.enabled && self.gpsRefreshAllowed && self.gpsTapped) self.gpsTapped(); }
+- (void)showGPSEnabled:(BOOL)enabled refreshAllowed:(BOOL)allowed working:(BOOL)working {
+    self.gpsButton.hidden = !enabled;
+    self.gpsRefreshAllowed = allowed && !working;
+    self.gpsButton.enabled = self.enabled && self.gpsRefreshAllowed;
+    self.gpsBadge.hidden = working;
+    self.gpsBadge.alpha = allowed ? 1 : 0.4;
+    self.gpsButton.accessibilityValue = working ? SHDWText(@"Refreshing GPS…") : nil;
+    if(working) [self.gpsSpinner startAnimating]; else [self.gpsSpinner stopAnimating];
+}
+- (void)setEnabled:(BOOL)enabled { [super setEnabled:enabled]; self.details.enabled = enabled; self.cleanup.enabled = enabled; self.gpsButton.enabled = enabled && self.gpsRefreshAllowed; }
 @end

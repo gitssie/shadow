@@ -72,16 +72,17 @@
     [cell viewWithTag:4].hidden = (NSUInteger)indexPath.row + 1 == self.filtered.count;
     cell.accessibilityLabel = app.name;
     BOOL locked = [[SHDWFingerprintStore sharedStore] lockedForApplication:app.bundleIdentifier];
+    BOOL canRemove = SHDWFingerprintLockAllows(locked, SHDWFingerprintLockOperationRemove);
     UIImageView *lock = locked ? [[UIImageView alloc] initWithImage:SHDWSymbol(@"lock.fill", 17)] : nil;
     lock.tintColor = SHDWAccent(); cell.accessoryView = lock;
-    cell.selectionStyle = locked ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
-    cell.accessibilityHint = locked ? SHDWText(@"Unlock fingerprint before removing application") : nil;
-    cell.accessibilityTraits = locked ? UIAccessibilityTraitNotEnabled : UIAccessibilityTraitNone;
+    cell.selectionStyle = canRemove ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    cell.accessibilityHint = canRemove ? nil : SHDWText(@"Unlock fingerprint before removing application");
+    cell.accessibilityTraits = canRemove ? UIAccessibilityTraitNone : UIAccessibilityTraitNotEnabled;
     cell.accessoryType = [self.stagedIdentifiers containsObject:app.bundleIdentifier] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone; cell.accessibilityIdentifier = [@"applications." stringByAppendingString:app.bundleIdentifier]; return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES]; SHDWInstalledApplication *app = self.filtered[indexPath.row];
-    if ([[SHDWFingerprintStore sharedStore] lockedForApplication:app.bundleIdentifier]) return;
+    if (!SHDWFingerprintLockAllows([[SHDWFingerprintStore sharedStore] lockedForApplication:app.bundleIdentifier], SHDWFingerprintLockOperationRemove)) return;
     if ([self.stagedIdentifiers containsObject:app.bundleIdentifier]) [self.stagedIdentifiers removeObject:app.bundleIdentifier];
     else { [self.stagedIdentifiers addObject:app.bundleIdentifier]; self.lastAddedIdentifier = app.bundleIdentifier; }
     [self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];

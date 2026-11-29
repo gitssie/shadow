@@ -2,6 +2,7 @@
 #define shadow_fingerprint_state_h
 
 #import <Foundation/Foundation.h>
+#import <Shadow/FingerprintLock.h>
 
 static inline BOOL SHDWFingerprintApplicationIsRegistered(NSDictionary *app) {
   if (![app isKindOfClass:NSDictionary.class]) return NO;

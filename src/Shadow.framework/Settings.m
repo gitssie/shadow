@@ -510,7 +510,8 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
   if (bundleIdentifier.length == 0) return NO;
   NSDictionary *app = [self storedFingerprintApplicationForIdentifier:bundleIdentifier];
   if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleIdentifier, app[@"Fingerprint_Data"])) return YES;
-  if (!SHDWFingerprintApplicationEnabled(app) || SHDWFingerprintApplicationLocked(app)) return NO;
+  if (!SHDWFingerprintApplicationEnabled(app) ||
+      !SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(app), SHDWFingerprintLockOperationRefresh)) return NO;
   NSDictionary *gps = SHDWPrepareFingerprintGPS(app);
   return gps && [self refreshFingerprintDataForIdentifier:bundleIdentifier lockOnSuccess:lockOnSuccess
                                          replaceBackedData:replaceBackedData preparedGPS:gps];
@@ -530,7 +531,7 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
         ? previous : [self storedFingerprintApplicationForIdentifier:bundleIdentifier];
     if (!replaceBackedData && SHDWFingerprintDataIsReadOnly(bundleIdentifier, [storedApp isKindOfClass:NSDictionary.class] ? storedApp[@"Fingerprint_Data"] : nil)) return YES;
     if (!SHDWFingerprintApplicationEnabled(storedApp) ||
-        SHDWFingerprintApplicationLocked(storedApp)) {
+        !SHDWFingerprintLockAllows(SHDWFingerprintApplicationLocked(storedApp), SHDWFingerprintLockOperationRefresh)) {
       return NO;
     }
     NSMutableDictionary *app =
