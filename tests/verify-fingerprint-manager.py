@@ -241,7 +241,7 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   for(NSUInteger operation = SHDWFingerprintLockOperationRefresh; operation <= SHDWFingerprintLockOperationRefreshGPS; operation++) {
     assert(SHDWFingerprintLockAllows(NO, (SHDWFingerprintLockOperation)operation));
     assert(SHDWFingerprintLockAllows(YES, (SHDWFingerprintLockOperation)operation) ==
-        (operation == SHDWFingerprintLockOperationRefreshGPS));
+        (operation == SHDWFingerprintLockOperationRefreshGPS || operation == SHDWFingerprintLockOperationGPSEnabled));
   }
   assert(!SHDWFingerprintLockAllows(YES, (SHDWFingerprintLockOperation)NSUIntegerMax));
   method_exchangeImplementations(class_getClassMethod(NSURLSessionConfiguration.class, @selector(ephemeralSessionConfiguration)),
@@ -413,7 +413,9 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   assert([store setLocked:YES forApplication:identifier error:&error]);
   NSUInteger lookupCount;
   assert(![store refreshApplication:identifier error:&error] && error.code == 6);
-  assert(![store setGPSEnabled:NO forApplication:identifier error:&error] && error.code == 6);
+  assert([store setGPSEnabled:NO forApplication:identifier error:&error]);
+  assert([store setGPSEnabled:YES forApplication:identifier error:&error]);
+  assert([store lockedForApplication:identifier]);
   NSDictionary *beforeGPS = [settings.userDefaults dictionaryForKey:identifier];
   gpsFixture = nil;
   assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8);
@@ -442,12 +444,54 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
       afterGPS[@"Fingerprint_Data"][@"VendorIdentifier"]];
   assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:&error]);
   lookupCount = gpsLookups;
-  assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8 && gpsLookups == lookupCount);
+  assert([store refreshGPSForApplication:identifier error:&error] && gpsLookups == lookupCount + 1);
+  lookupCount = gpsLookups;
   assert([NSFileManager.defaultManager removeItemAtPath:snapshot error:&error]);
   assert([store setGPSEnabled:NO forApplication:identifier error:&error]);
   assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8 && gpsLookups == lookupCount);
   assert([store removeApplication:identifier error:&error]);
   puts("fingerprint GPS: persisted altitude, bounded radius, transactional refresh and retention passed");
+}
+
+static void verifyBackedGPSFirstEnable(SHDWFingerprintStore *store, ShadowSettings *settings, BOOL initiallyLocked) {
+  NSString *identifier = initiallyLocked ? @"backed.gps.first-enable.locked" : @"backed.gps.first-enable";
+  NSError *error = nil;
+  assert([store registerApplication:identifier error:&error]);
+  assert([store refreshApplication:identifier error:&error]);
+  assert([store setLocked:initiallyLocked forApplication:identifier error:&error]);
+  NSDictionary *before = [settings.userDefaults dictionaryForKey:identifier];
+  assert(!before[@"Fingerprint_Data"][@"GPS"] && !before[@"Fingerprint_Data"][@"GPSAnchor"]);
+  NSString *snapshot = [NSString stringWithFormat:@"%@/%@/snapshots/%@", backupFixtureRoot, identifier,
+      before[@"Fingerprint_Data"][@"VendorIdentifier"]];
+  assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:&error]);
+  NSData *archive = [NSPropertyListSerialization dataWithPropertyList:before format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+  NSString *archivePath = [snapshot stringByAppendingPathComponent:@"fingerprint.plist"];
+  assert([archive writeToFile:archivePath atomically:YES]);
+  gpsFixture = nil;
+  assert(![store setGPSEnabled:YES forApplication:identifier error:&error] && error.code == 8);
+  assert([[settings.userDefaults dictionaryForKey:identifier] isEqual:before]);
+  gpsFixture = GPSFromFixture(@"{\"success\":true,\"ip\":\"198.51.100.9\",\"latitude\":48.86,\"longitude\":2.35}", NSDate.date);
+  BOOL enabled = [store setGPSEnabled:YES forApplication:identifier error:&error];
+  NSCAssert(enabled, @"First GPS enable on backed fingerprint failed: %@", error.localizedDescription);
+  NSDictionary *updated = [settings.userDefaults dictionaryForKey:identifier];
+  assert([store lockedForApplication:identifier] == initiallyLocked);
+  assert([updated[@"Fingerprint_Config"][@"GPS"][@"Enabled"] boolValue]);
+  assert(SHDWGPSSampleMatchesAnchor(updated[@"Fingerprint_Data"][@"GPS"], updated[@"Fingerprint_Data"][@"GPSAnchor"]));
+  NSMutableDictionary *identity = [updated[@"Fingerprint_Data"] mutableCopy];
+  [identity removeObjectsForKeys:@[@"GPS", @"GPSAnchor"]];
+  assert([identity isEqual:before[@"Fingerprint_Data"]]);
+  assert([store setLocked:YES forApplication:identifier error:&error]);
+  assert([store setGPSEnabled:NO forApplication:identifier error:&error]);
+  assert([store setGPSEnabled:YES forApplication:identifier error:&error]);
+  assert([store refreshGPSForApplication:identifier error:&error]);
+  assert([store lockedForApplication:identifier]);
+  updated = [settings.userDefaults dictionaryForKey:identifier];
+  identity = [updated[@"Fingerprint_Data"] mutableCopy];
+  [identity removeObjectsForKeys:@[@"GPS", @"GPSAnchor"]];
+  assert([identity isEqual:before[@"Fingerprint_Data"]]);
+  assert([[NSData dataWithContentsOfFile:archivePath] isEqual:archive]);
+  assert(SHDWFingerprintDataIsReadOnly(identifier, updated[@"Fingerprint_Data"]));
+  puts("backed GPS: first enable, locked toggle/refresh, identity and archive preservation passed");
 }
 
 int main(int argc, const char **argv) { @autoreleasepool {
@@ -709,7 +753,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert([store lockedForApplication:@"a.app"]);
   assert([defaults boolForKey:SHDWSingleToggleMigrationID]);
   assert([SHDWFingerprintConfiguration.defaultConfiguration[@"System"][@"Mode"] isEqual:@"profile"]);
-  assert([SHDWFingerprintConfiguration.defaultConfiguration[@"System"][@"ProfileID"] isEqual:@"iphone14-5_ios18.7.1_22H31"]);
+  assert([SHDWFingerprintConfiguration.defaultConfiguration[@"System"][@"ProfileID"] isEqual:@"iphone14-5_ios18.7.8_22H352"]);
   assert(SHDWFingerprintConfiguration.systemProfilesForCurrentDevice.count == 21);
   NSMutableDictionary *ios1872 = [SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
   ios1872[@"System"] = @{@"Mode":@"profile", @"ProfileID":@"iphone14-5_ios18.7.2_22H124"};
@@ -808,7 +852,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
   managerFailVersionQueries = NO;
   managerProductType = "iPhone14,5";
   NSDictionary *resolvedProfile = [SHDWFingerprintConfiguration resolvedSystemForConfiguration:SHDWFingerprintConfiguration.defaultConfiguration];
-  assert([resolvedProfile[@"Version"] isEqual:@"18.7.1"] && [resolvedProfile[@"Build"] isEqual:@"22H31"]);
+  assert([resolvedProfile[@"Version"] isEqual:@"18.7.8"] && [resolvedProfile[@"Build"] isEqual:@"22H352"]);
   assert(resolvedProfile == [SHDWFingerprintConfiguration systemProfileForConfiguration:SHDWFingerprintConfiguration.defaultConfiguration]);
   assert(!configuration[@"WebKit"]);
   assert([configuration[@"Network"][@"Transport"] isEqual:@"auto"]);
@@ -910,8 +954,6 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(!SHDWFingerprintDataIsReadOnly(backedBundle, backedData));
   assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:&error]);
   assert(SHDWFingerprintDataIsReadOnly(backedBundle, backedData));
-  assert(![store setGPSEnabled:YES forApplication:backedBundle error:&error] && error.code == 8);
-  assert(!gpsLookups && [[defaults dictionaryForKey:backedBundle] isEqual:backedApp]);
   assert(!SHDWFingerprintDataIsReadOnly(@"other.fixture", backedData));
   assert(!SHDWFingerprintDataIsReadOnly(backedBundle, @{@"VendorIdentifier":NSUUID.UUID.UUIDString}));
   assert(!SHDWFingerprintDataIsReadOnly(backedBundle, @{}));
@@ -932,6 +974,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert([store refreshApplication:backedBundle replaceBackedData:YES error:&error]);
   assert(![[defaults dictionaryForKey:backedBundle][@"Fingerprint_Data"] isEqual:backedData]);
   verifyGPS(store, settings);
+  verifyBackedGPSFirstEnable(store, settings, NO);
+  verifyBackedGPSFirstEnable(store, settings, YES);
   assert([NSFileManager.defaultManager removeItemAtPath:backupFixtureRoot error:&error]);
   puts("fingerprint configuration: validation, hardware catalog, literal radio selections, defaults, read-only legacy, locks, data isolation and rollback passed");
   puts("fingerprint manager: registered default on, registration, persistence, refresh, digest stability, isolation and removal passed");

@@ -227,9 +227,6 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   id previousSample = [previousData isKindOfClass:NSDictionary.class] ? previousData[@"GPS"] : nil;
   BOOL completeSample = SHDWGPSSampleMatchesAnchor(previousSample, previousAnchor) &&
       SHDWGPSAltitudeValid(previousSample[@"Altitude"]);
-  if (enabled && !completeSample &&
-      SHDWFingerprintDataIsReadOnly(bundleID, previousData))
-    return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before enabling GPS.");
   if (enabled && !SHDWGPSDataValid(previousAnchor)) {
     fetched = SHDWFetchFingerprintGPS();
     if (!SHDWGPSDataValid(fetched))
@@ -260,8 +257,6 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
     if (enabled == SHDWGPSConfigEnabled(current[@"Fingerprint_Config"]) &&
         (!enabled || complete))
       return YES;
-    if (enabled && !complete && SHDWFingerprintDataIsReadOnly(bundleID, data))
-      return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before enabling GPS.");
     if (enabled && !validAnchor) {
       if (!fetched || ![previous isEqual:current])
         return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
@@ -292,8 +287,6 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
     return SHDWFingerprintStoreFailure(error, 6, @"Fingerprint is locked.");
   if (!SHDWGPSConfigEnabled(previous[@"Fingerprint_Config"]))
     return SHDWFingerprintStoreFailure(error, 8, @"GPS fingerprint is disabled.");
-  if (SHDWFingerprintDataIsReadOnly(bundleID, previous[@"Fingerprint_Data"]))
-    return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before refreshing GPS.");
 
   NSDictionary *anchor = SHDWFetchFingerprintGPS();
   if (!SHDWGPSDataValid(anchor))
@@ -307,8 +300,6 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
     NSDictionary *current = [self application:bundleID];
     if (![current isEqual:previous])
       return SHDWFingerprintStoreFailure(error, 8, @"Fingerprint changed. Please try again.");
-    if (SHDWFingerprintDataIsReadOnly(bundleID, current[@"Fingerprint_Data"]))
-      return SHDWFingerprintStoreFailure(error, 8, @"Reset the backed-up fingerprint before refreshing GPS.");
     NSMutableDictionary *app = [current mutableCopy];
     id existing = current[@"Fingerprint_Data"];
     NSMutableDictionary *data = [existing isKindOfClass:NSDictionary.class] ? [existing mutableCopy] : [NSMutableDictionary new];

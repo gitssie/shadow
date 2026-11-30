@@ -41,6 +41,90 @@ static NSString *shdw_gps_metadata_coordinate(double coordinate, char direction)
     return [NSString stringWithFormat:@"%.0f,%.9f%c", degrees, minutes, direction];
 }
 
+static NSDictionary *shdw_photo_time_properties(NSDictionary *properties, NSTimeZone *sourceZone, NSTimeZone *targetZone) {
+    if(!sourceZone || !targetZone) return @{};
+    NSDateFormatter *formatter = [NSDateFormatter new];
+    formatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    formatter.dateFormat = @"yyyy:MM:dd HH:mm:ss";
+    formatter.lenient = NO;
+    NSMutableDictionary *updates = [NSMutableDictionary new];
+    for(NSArray<NSString *> *field in @[
+        @[@"{Exif}", @"DateTimeOriginal", @"OffsetTimeOriginal"],
+        @[@"{Exif}", @"DateTimeDigitized", @"OffsetTimeDigitized"],
+        @[@"{TIFF}", @"DateTime", @"OffsetTime"],
+    ]) {
+        id stamp = properties[field[0]][field[1]];
+        if(![stamp isKindOfClass:NSString.class] || [stamp length] != 19) continue;
+        id offset = properties[@"{Exif}"][field[2]];
+        NSTimeZone *zone = sourceZone;
+        if([offset isKindOfClass:NSString.class] && [offset length]) {
+            if([offset isEqual:@"Z"]) zone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+            else {
+                const char *bytes = [offset UTF8String];
+                if([offset length] != 6 || (bytes[0] != '+' && bytes[0] != '-') || bytes[3] != ':' ||
+                   bytes[1] < '0' || bytes[1] > '9' || bytes[2] < '0' || bytes[2] > '9' ||
+                   bytes[4] < '0' || bytes[4] > '9' || bytes[5] < '0' || bytes[5] > '9') continue;
+                NSInteger hours = (bytes[1] - '0') * 10 + bytes[2] - '0';
+                NSInteger minutes = (bytes[4] - '0') * 10 + bytes[5] - '0';
+                if(hours > 23 || minutes > 59) continue;
+                zone = [NSTimeZone timeZoneForSecondsFromGMT:(bytes[0] == '-' ? -1 : 1) * (hours * 3600 + minutes * 60)];
+            }
+        }
+        formatter.timeZone = zone;
+        NSDate *date = [formatter dateFromString:stamp];
+        if(!date || ![[formatter stringFromDate:date] isEqual:stamp]) continue;
+        formatter.timeZone = targetZone;
+        NSString *converted = [formatter stringFromDate:date];
+        NSInteger seconds = [targetZone secondsFromGMTForDate:date];
+        NSString *convertedOffset = [NSString stringWithFormat:@"%c%02ld:%02ld", seconds < 0 ? '-' : '+',
+            (long)labs(seconds) / 3600, (long)(labs(seconds) % 3600) / 60];
+        if(!updates[field[0]]) updates[field[0]] = [NSMutableDictionary new];
+        updates[field[0]][field[1]] = converted;
+        if(!updates[@"{Exif}"]) updates[@"{Exif}"] = [NSMutableDictionary new];
+        updates[@"{Exif}"][field[2]] = convertedOffset;
+    }
+    return updates;
+}
+
+static BOOL shdw_photo_write_times(CGMutableImageMetadataRef metadata, NSDictionary *properties, NSDictionary *updates) {
+    for(NSString *group in updates) {
+        for(NSString *key in updates[group]) {
+            NSString *value = updates[group][key];
+            if([key hasPrefix:@"DateTime"]) {
+                NSMutableString *iso = [value mutableCopy];
+                [iso replaceCharactersInRange:NSMakeRange(4, 1) withString:@"-"];
+                [iso replaceCharactersInRange:NSMakeRange(7, 1) withString:@"-"];
+                [iso replaceCharactersInRange:NSMakeRange(10, 1) withString:@"T"];
+                NSString *fractionKey = [key isEqual:@"DateTimeOriginal"] ? @"SubsecTimeOriginal" :
+                    ([key isEqual:@"DateTimeDigitized"] ? @"SubsecTimeDigitized" : @"SubsecTime");
+                id fraction = properties[@"{Exif}"][fractionKey];
+                if([fraction isKindOfClass:NSString.class] && [fraction length] &&
+                   [fraction rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound)
+                    [iso appendFormat:@".%@", fraction];
+                NSString *offsetKey = [key isEqual:@"DateTimeOriginal"] ? @"OffsetTimeOriginal" :
+                    ([key isEqual:@"DateTimeDigitized"] ? @"OffsetTimeDigitized" : @"OffsetTime");
+                [iso appendString:updates[@"{Exif}"][offsetKey]];
+                value = iso;
+            }
+            if(!CGImageMetadataSetValueMatchingImageProperty(metadata, (__bridge CFStringRef)group,
+                (__bridge CFStringRef)key, (__bridge CFStringRef)value)) return NO;
+        }
+    }
+    return YES;
+}
+
+static NSDictionary *shdw_photo_without_time_updates(NSDictionary *properties, NSDictionary *updates) {
+    NSMutableDictionary *result = [properties mutableCopy];
+    for(NSString *group in updates) {
+        NSMutableDictionary *fields = [result[group] mutableCopy];
+        [fields removeObjectsForKeys:[updates[group] allKeys]];
+        if(fields.count) result[group] = fields;
+        else [result removeObjectForKey:group];
+    }
+    return result;
+}
+
 static NSDictionary *shdw_gps_photo_preserved_properties(NSDictionary *properties, BOOL replacesAltitude, BOOL replacesSoftware) {
     NSString *gpsKey = (__bridge NSString *)kCGImagePropertyGPSDictionary;
     NSMutableDictionary *preserved = [properties mutableCopy];
@@ -78,7 +162,7 @@ static BOOL shdw_gps_photo_retains_properties(NSDictionary *original, NSDictiona
     return YES;
 }
 
-static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion) {
+static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion, NSDictionary *timeUpdates) {
     CGImageSourceRef written = CGImageSourceCreateWithData((__bridge CFDataRef)output, NULL);
     if(!written) return NO;
     NSDictionary *actual = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(written, 0, NULL));
@@ -104,8 +188,12 @@ static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLL
     if(systemVersion.length && ![actual[(__bridge NSString *)kCGImagePropertyTIFFDictionary]
             [(__bridge NSString *)kCGImagePropertyTIFFSoftware] isEqual:systemVersion]) return NO;
     NSDictionary *original = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
-    NSDictionary *before = shdw_gps_photo_preserved_properties(original, hasCoordinates && isfinite(altitude), systemVersion.length > 0);
-    NSDictionary *after = shdw_gps_photo_preserved_properties(actual, hasCoordinates && isfinite(altitude), systemVersion.length > 0);
+    for(NSString *group in timeUpdates) {
+        for(NSString *key in timeUpdates[group])
+            if(![actual[group][key] isEqual:timeUpdates[group][key]]) return NO;
+    }
+    NSDictionary *before = shdw_gps_photo_preserved_properties(shdw_photo_without_time_updates(original, timeUpdates), hasCoordinates && isfinite(altitude), systemVersion.length > 0);
+    NSDictionary *after = shdw_gps_photo_preserved_properties(shdw_photo_without_time_updates(actual, timeUpdates), hasCoordinates && isfinite(altitude), systemVersion.length > 0);
     if(!hasCoordinates) {
         NSString *gpsKey = (__bridge NSString *)kCGImagePropertyGPSDictionary;
         if(![original[gpsKey] isEqual:actual[gpsKey]] && (original[gpsKey] || actual[gpsKey])) return NO;
@@ -113,13 +201,15 @@ static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLL
     return original && shdw_gps_photo_retains_properties(before, after);
 }
 
-NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion) {
+NSData *SHDWFingerprintProjectPhotoWithTimeZone(NSData *data, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion, NSTimeZone *sourceZone, NSTimeZone *targetZone) {
     BOOL hasCoordinates = CLLocationCoordinate2DIsValid(coordinate);
     if(![systemVersion isKindOfClass:NSString.class]) systemVersion = nil;
-    if(![data isKindOfClass:NSData.class] || !data.length || (!hasCoordinates && !systemVersion.length)) return data;
+    if(![data isKindOfClass:NSData.class] || !data.length || (!hasCoordinates && !systemVersion.length && !targetZone)) return data;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if(!source) return data;
 
+    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    NSDictionary *timeUpdates = shdw_photo_time_properties(properties, sourceZone, targetZone);
     CFStringRef type = CGImageSourceGetType(source);
     NSData *result = data;
     if(type && (CFEqual(type, CFSTR("public.jpeg")) || CFEqual(type, CFSTR("public.heic"))) &&
@@ -149,7 +239,8 @@ NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordin
         BOOL softwareWritten = !systemVersion.length || (metadata &&
             CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyTIFFDictionary,
                 kCGImagePropertyTIFFSoftware, (__bridge CFStringRef)systemVersion));
-        if(metadata && altitudeWritten && coordinatesWritten && softwareWritten) {
+        if(metadata && altitudeWritten && coordinatesWritten && softwareWritten &&
+           shdw_photo_write_times(metadata, properties, timeUpdates)) {
             NSDictionary *options = @{
                 (__bridge NSString *)kCGImageDestinationMetadata: (__bridge id)metadata,
                 (__bridge NSString *)kCGImageDestinationMergeMetadata: @(!heic),
@@ -159,7 +250,7 @@ NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordin
                 (__bridge CFMutableDataRef)output, type, 1, NULL);
             if(destination) {
                 if(CGImageDestinationCopyImageSource(destination, source, (__bridge CFDictionaryRef)options, NULL) &&
-                   shdw_gps_photo_verified(source, output, coordinate, altitude, systemVersion)) result = [output copy];
+                   shdw_gps_photo_verified(source, output, coordinate, altitude, systemVersion, timeUpdates)) result = [output copy];
                 CFRelease(destination);
             }
         }
@@ -167,6 +258,10 @@ NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordin
     }
     CFRelease(source);
     return result;
+}
+
+NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion) {
+    return SHDWFingerprintProjectPhotoWithTimeZone(data, coordinate, altitude, systemVersion, nil, nil);
 }
 
 NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude) {

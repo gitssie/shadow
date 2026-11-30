@@ -170,7 +170,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
   NSDictionary *system = @{@"Mode":@"native"};
   if ([productType hasPrefix:@"iPhone"] && [[productType substringFromIndex:6] integerValue] >= 13) {
     for (NSDictionary *profile in self.systemProfilesForCurrentDevice) {
-      if ([profile[@"Version"] isEqualToString:@"18.7.1"]) {
+      if ([profile[@"Version"] isEqualToString:@"18.7.8"]) {
         system = @{@"Mode":@"profile", @"ProfileID":profile[@"ID"]};
         break;
       }

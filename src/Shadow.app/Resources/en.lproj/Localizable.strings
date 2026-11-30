@@ -329,9 +329,7 @@
 "GPS fingerprint" = "GPS fingerprint";
 "Could not prepare the GPS fingerprint." = "Could not prepare the GPS fingerprint.";
 "Could not get the location of the current public IP." = "Could not get the location of the current public IP.";
-"Reset the backed-up fingerprint before enabling GPS." = "Reset the backed-up fingerprint before enabling GPS.";
 "Refresh GPS" = "Refresh GPS";
 "Refreshing GPS…" = "Refreshing GPS…";
 "GPS fingerprint is disabled." = "GPS fingerprint is disabled.";
-"Reset the backed-up fingerprint before refreshing GPS." = "Reset the backed-up fingerprint before refreshing GPS.";
 "Fingerprint changed. Please try again." = "Fingerprint changed. Please try again.";

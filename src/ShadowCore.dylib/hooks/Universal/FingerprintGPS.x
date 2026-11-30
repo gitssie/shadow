@@ -3,11 +3,13 @@
 #import "../../policy/FingerprintGPSProjection.h"
 #import "../../policy/FingerprintStorage.h"
 #import <Shadow/FingerprintGPS.h>
+#import <Shadow/FingerprintConfiguration.h>
 #include <errno.h>
 
 static CLLocationCoordinate2D shdw_gps_coordinate = {NAN, NAN};
 static double shdw_gps_altitude = NAN;
 static NSString *shdw_photo_system_version;
+static NSTimeZone *shdw_photo_target_zone;
 static SHDWHookSession *shdw_gps_hooks;
 
 static CLLocation *shdw_gps_location(CLLocation *location) {
@@ -143,7 +145,8 @@ static NSData *shdw_gps_photo_data(id photo, SEL selector) {
     int nativeErrno = errno;
     if(![Shadow shdwIsInternalRead]) {
         SHADOW_INTERNAL_SCOPE {
-            data = SHDWFingerprintProjectPhoto(data, shdw_gps_coordinate, shdw_gps_altitude, shdw_photo_system_version);
+            data = SHDWFingerprintProjectPhotoWithTimeZone(data, shdw_gps_coordinate, shdw_gps_altitude,
+                shdw_photo_system_version, NSTimeZone.systemTimeZone, shdw_photo_target_zone);
         }
     }
     errno = nativeErrno;
@@ -167,6 +170,10 @@ void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID) 
     BOOL wantsGPS = NO;
     SHADOW_INTERNAL_SCOPE {
         NSDictionary *configuration = SHDWFingerprintConfig(bundleID);
+        NSDictionary *localization = [SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:configuration];
+        if(localization) {
+            shdw_photo_target_zone = [NSTimeZone timeZoneWithName:localization[@"TimeZone"]];
+        }
         id gps = SHDWFingerprintData(bundleID)[@"GPS"];
         wantsGPS = SHDWGPSConfigEnabled(configuration) && [gps isKindOfClass:NSDictionary.class] &&
             SHDWGPSCoordinatesValid(gps[@"Latitude"], gps[@"Longitude"]);
@@ -175,7 +182,7 @@ void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID) 
             if([version isKindOfClass:NSString.class] && [version length]) shdw_photo_system_version = [version copy];
         }
     }
-    if(shdw_photo_system_version.length || wantsGPS)
+    if(shdw_photo_system_version.length || shdw_photo_target_zone || wantsGPS)
         shdw_gps_hook_getter(hooks, "AVCapturePhoto", sel_registerName("fileDataRepresentation"),
             (void *)shdw_gps_photo_data, (void **)&shdw_native_gps_photo_data);
     SHADOW_INTERNAL_SCOPE {

@@ -15,6 +15,7 @@ fixture = r'''
 #import "FingerprintGPSProjection.h"
 #import "SHDWHookSession.h"
 #import <Shadow/Core.h>
+#import <Shadow/FingerprintConfiguration.h>
 #import <ImageIO/ImageIO.h>
 #include <errno.h>
 #include <assert.h>
@@ -26,6 +27,12 @@ static _Thread_local NSUInteger internalDepth;
 static NSDictionary *configuration;
 static NSDictionary *fingerprintData;
 static NSData *photoData;
+static NSTimeZone *nativeZone;
+static NSTimeZone *readNativeZone(id receiver, SEL selector) {
+    (void)receiver; (void)selector;
+    assert(internalDepth);
+    return nativeZone;
+}
 static CLLocation *managerLocation;
 static id __weak nativeDelegate;
 static NSUInteger installs;
@@ -97,6 +104,16 @@ NSDictionary *SHDWFingerprintSystem(NSString *bundle) {
     return @{@"Version":@"18.7.8"};
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wincomplete-implementation"
+@implementation SHDWFingerprintConfiguration
++ (NSDictionary *)resolvedLocalizationForConfiguration:(NSDictionary *)value {
+    assert(internalDepth);
+    return value[@"Localization"];
+}
+@end
+#pragma clang diagnostic pop
+
 @interface GPSFixtureDelegate : NSObject<CLLocationManagerDelegate>
 @property(nonatomic, copy) NSArray<CLLocation *> *latest;
 @property(nonatomic, strong) CLLocation *legacyLocation;
@@ -115,7 +132,7 @@ NSDictionary *SHDWFingerprintSystem(NSString *bundle) {
 }
 @end
 
-static NSData *nativePhoto(CFStringRef type, BOOL hasGPS) {
+static NSData *nativePhotoDetails(CFStringRef type, BOOL hasGPS, NSString *stamp, NSString *offset) {
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     CGContextRef context = CGBitmapContextCreate(NULL, 16, 16, 8, 0, colorSpace,
                                                   (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
@@ -135,16 +152,25 @@ static NSData *nativePhoto(CFStringRef type, BOOL hasGPS) {
         NSMutableDictionary *properties = [@{
             (__bridge NSString *)kCGImagePropertyTIFFDictionary: @{
                 (__bridge NSString *)kCGImagePropertyTIFFSoftware: @"16.3",
+                @"DateTime": stamp,
                 (__bridge NSString *)kCGImagePropertyTIFFMake: @"Apple",
                 (__bridge NSString *)kCGImagePropertyTIFFModel: @"iPhone 13",
                 (__bridge NSString *)kCGImagePropertyTIFFHostComputer: @"iPhone 13",
             },
             (__bridge NSString *)kCGImagePropertyOrientation: @6,
             (__bridge NSString *)kCGImagePropertyExifDictionary: @{
-                (__bridge NSString *)kCGImagePropertyExifDateTimeOriginal: @"2020:01:02 03:04:05",
+                (__bridge NSString *)kCGImagePropertyExifDateTimeOriginal: stamp,
+                @"DateTimeDigitized": stamp,
+                @"SubsecTimeOriginal": @"281",
+                @"SubsecTimeDigitized": @"281",
                 (__bridge NSString *)kCGImagePropertyExifUserComment: @"retain this",
             },
         } mutableCopy];
+        if(offset) {
+            NSMutableDictionary *exif = [properties[@"{Exif}"] mutableCopy];
+            for(NSString *key in @[@"OffsetTime", @"OffsetTimeOriginal", @"OffsetTimeDigitized"]) exif[key] = offset;
+            properties[@"{Exif}"] = exif;
+        }
         if(hasGPS) properties[(__bridge NSString *)kCGImagePropertyGPSDictionary] = @{
                 (__bridge NSString *)kCGImagePropertyGPSLatitude: @10,
                 (__bridge NSString *)kCGImagePropertyGPSLatitudeRef: @"S",
@@ -159,6 +185,10 @@ static NSData *nativePhoto(CFStringRef type, BOOL hasGPS) {
     }
     CGImageRelease(image);
     return encoded ? data : nil;
+}
+
+static NSData *nativePhoto(CFStringRef type, BOOL hasGPS) {
+    return nativePhotoDetails(type, hasGPS, @"2020:01:02 03:04:05", nil);
 }
 
 static NSDictionary *properties(NSData *data, CFStringRef type) {
@@ -256,6 +286,44 @@ static void assertSystemPhoto(NSData *native, CFStringRef type, BOOL gpsEnabled)
     if(!gpsEnabled) assert([before[gpsKey] isEqual:after[gpsKey]] || (!before[gpsKey] && !after[gpsKey]));
     if(CFEqual(type, CFSTR("public.jpeg"))) assert([jpegCodingData(native) isEqual:jpegCodingData(data)]);
 }
+static void assertTimePhoto(CFStringRef type) {
+    for(NSArray *sample in @[
+        @[@"2026:11:29 08:30:13", @"", @"Europe/London", @"Europe/Paris", @"2026:11:29 09:30:13", @"+01:00"],
+        @[@"2026:11:29 09:30:13", @"+01:00", @"America/New_York", @"Europe/Paris", @"2026:11:29 09:30:13", @"+01:00"],
+        @[@"2026:11:29 09:30:13", @"+01:00", @"Europe/Paris", @"Europe/London", @"2026:11:29 08:30:13", @"+00:00"],
+        @[@"2026:07:01 00:30:13", @"+02:00", @"Europe/Paris", @"Europe/London", @"2026:06:30 23:30:13", @"+01:00"],
+        @[@"2026:11:29 08:30:13", @"+00:00", @"Europe/London", @"America/New_York", @"2026:11:29 03:30:13", @"-05:00"],
+        @[@"2026:07:01 00:30:13", @"+00:00", @"Europe/London", @"America/New_York", @"2026:06:30 20:30:13", @"-04:00"],
+        @[@"2026:03:08 06:59:59", @"+00:00", @"Europe/London", @"America/New_York", @"2026:03:08 01:59:59", @"-05:00"],
+        @[@"2026:03:08 07:00:00", @"+00:00", @"Europe/London", @"America/New_York", @"2026:03:08 03:00:00", @"-04:00"],
+        @[@"2026:11:01 05:30:00", @"+00:00", @"Europe/London", @"America/New_York", @"2026:11:01 01:30:00", @"-04:00"],
+        @[@"2026:11:01 06:30:00", @"+00:00", @"Europe/London", @"America/New_York", @"2026:11:01 01:30:00", @"-05:00"],
+        @[@"2026:03:29 00:59:59", @"+00:00", @"Europe/London", @"Europe/Paris", @"2026:03:29 01:59:59", @"+01:00"],
+        @[@"2026:03:29 01:00:00", @"+00:00", @"Europe/London", @"Europe/Paris", @"2026:03:29 03:00:00", @"+02:00"],
+        @[@"2026:10:25 01:30:00", @"+01:00", @"Europe/London", @"Europe/Paris", @"2026:10:25 02:30:00", @"+02:00"],
+        @[@"2026:10:25 01:30:00", @"+00:00", @"Europe/London", @"Europe/Paris", @"2026:10:25 02:30:00", @"+01:00"],
+    ]) {
+        NSData *native = nativePhotoDetails(type, YES, sample[0], [sample[1] length] ? sample[1] : nil);
+        assert(native);
+        NSTimeZone *source = [NSTimeZone timeZoneWithName:sample[2]];
+        NSTimeZone *target = [NSTimeZone timeZoneWithName:sample[3]];
+        NSData *written = SHDWFingerprintProjectPhotoWithTimeZone(native, CLLocationCoordinate2DMake(NAN, NAN), NAN, nil, source, target);
+        assert(written != native);
+        NSDictionary *before = properties(native, type);
+        NSDictionary *after = properties(written, type);
+        assert([after[@"{TIFF}"][@"DateTime"] isEqual:sample[4]]);
+        for(NSString *key in @[@"DateTimeOriginal", @"DateTimeDigitized"]) assert([after[@"{Exif}"][key] isEqual:sample[4]]);
+        for(NSString *key in @[@"OffsetTime", @"OffsetTimeOriginal", @"OffsetTimeDigitized"]) assert([after[@"{Exif}"][key] isEqual:sample[5]]);
+        for(NSString *key in @[@"SubsecTimeOriginal", @"SubsecTimeDigitized", @"UserComment"])
+            assert([after[@"{Exif}"][key] isEqual:before[@"{Exif}"][key]]);
+        assert([before[@"{GPS}"] isEqual:after[@"{GPS}"]]);
+        assert([before[@"{TIFF}"][@"Software"] isEqual:after[@"{TIFF}"][@"Software"]]);
+        if(CFEqual(type, CFSTR("public.jpeg"))) assert([jpegCodingData(native) isEqual:jpegCodingData(written)]);
+        NSData *again = SHDWFingerprintProjectPhotoWithTimeZone(written, CLLocationCoordinate2DMake(NAN, NAN), NAN, nil, source, target);
+        assert([properties(again, type)[@"{Exif}"] isEqual:after[@"{Exif}"]]);
+    }
+}
+
 static void assertHooks(CLLocation *location, CLLocation *invalid, NSData *jpeg,
                         CLLocationCoordinate2D coordinate) {
     SHDWHookSession *session = [SHDWHookSession new];
@@ -320,6 +388,39 @@ static void assertHooks(CLLocation *location, CLLocation *invalid, NSData *jpeg,
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
+        if(argc > 1 && !strcmp(argv[1], "timezone-only")) {
+            nativeZone = [NSTimeZone timeZoneWithName:@"America/New_York"];
+            Method zoneGetter = class_getClassMethod(NSTimeZone.class, @selector(systemTimeZone));
+            IMP originalZoneGetter = method_setImplementation(zoneGetter, (IMP)readNativeZone);
+            configuration = @{@"Localization": @{@"TimeZone": @"Europe/Paris"}, @"GPS": @{@"Enabled": @NO}};
+            pending = [NSMutableArray new];
+            photoData = nativePhotoDetails(CFSTR("public.jpeg"), NO, @"2026:11:29 08:30:13", @"+00:00");
+            Class photoClass = objc_allocateClassPair(NSObject.class, "AVCapturePhoto", 0);
+            SEL selector = sel_registerName("fileDataRepresentation");
+            assert(class_addMethod(photoClass, selector, (IMP)readNativePhoto, "@@:"));
+            objc_registerClassPair(photoClass);
+            shdw_universal_fingerprint_gps([SHDWHookSession new], @"app.fixture");
+            assert(installs == 1);
+            id photo = [photoClass new];
+            NSData *(*representation)(id, SEL) = (void *)[photo methodForSelector:selector];
+            NSData *patched = representation(photo, selector);
+            assert(patched != photoData && errno == EDOM);
+            NSDictionary *actual = properties(patched, CFSTR("public.jpeg"));
+            assert([actual[@"{Exif}"][@"DateTimeOriginal"] isEqual:@"2026:11:29 09:30:13"]);
+            assert([actual[@"{Exif}"][@"OffsetTimeOriginal"] isEqual:@"+01:00"]);
+            assert([actual[@"{TIFF}"][@"Software"] isEqual:@"16.3"]);
+            assert(!actual[@"{GPS}"]);
+            nativeZone = [NSTimeZone timeZoneWithName:@"Europe/London"];
+            photoData = nativePhotoDetails(CFSTR("public.jpeg"), NO, @"2026:11:29 08:30:13", nil);
+            patched = representation(photo, selector);
+            actual = properties(patched, CFSTR("public.jpeg"));
+            assert([actual[@"{Exif}"][@"DateTimeOriginal"] isEqual:@"2026:11:29 09:30:13"]);
+            assert([actual[@"{Exif}"][@"OffsetTimeOriginal"] isEqual:@"+01:00"]);
+            method_setImplementation(zoneGetter, originalZoneGetter);
+            SHADOW_INTERNAL_SCOPE { assert(representation(photo, selector) == photoData); }
+            puts("photo timezone: GPS and system profile disabled, timestamps and offsets aligned");
+            return 0;
+        }
         if(argc > 1 && !strcmp(argv[1], "system-only")) {
             configuration = @{@"System":@{@"Mode":@"profile"}, @"GPS":@{@"Enabled":@NO}};
             pending = [NSMutableArray new];
@@ -374,6 +475,7 @@ int main(int argc, const char **argv) {
         assert(SHDWGPSProjectPhoto(unsupported, coordinate, NAN) == unsupported);
         NSData *jpeg = nativePhoto(CFSTR("public.jpeg"), YES);
         assert(jpeg);
+        assertTimePhoto(CFSTR("public.jpeg"));
         assertPhoto(jpeg, CFSTR("public.jpeg"), coordinate);
         assertSystemPhoto(jpeg, CFSTR("public.jpeg"), YES);
         assertSystemPhoto(jpeg, CFSTR("public.jpeg"), NO);
@@ -382,6 +484,7 @@ int main(int argc, const char **argv) {
         assertPhoto(nativePhoto(CFSTR("public.jpeg"), NO), CFSTR("public.jpeg"), coordinate);
         NSData *heic = nativePhoto(CFSTR("public.heic"), YES);
         if(heic) {
+            assertTimePhoto(CFSTR("public.heic"));
             assertSystemPhoto(heic, CFSTR("public.heic"), YES);
             assertSystemPhoto(heic, CFSTR("public.heic"), NO);
             assertPhoto(heic, CFSTR("public.heic"), coordinate);
@@ -408,3 +511,4 @@ with tempfile.TemporaryDirectory() as tempdir:
     )
     subprocess.run([str(binary)], check=True)
     subprocess.run([str(binary), "system-only"], check=True)
+    subprocess.run([str(binary), "timezone-only"], check=True)

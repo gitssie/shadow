@@ -329,9 +329,7 @@
 "GPS fingerprint" = "GPS 指纹";
 "Could not prepare the GPS fingerprint." = "无法准备 GPS 指纹。";
 "Could not get the location of the current public IP." = "无法获取当前公网 IP 的位置。";
-"Reset the backed-up fingerprint before enabling GPS." = "请先重置已备份的指纹，再开启 GPS。";
 "Refresh GPS" = "刷新 GPS";
 "Refreshing GPS…" = "正在刷新 GPS…";
 "GPS fingerprint is disabled." = "GPS 指纹未开启。";
-"Reset the backed-up fingerprint before refreshing GPS." = "请先重置已备份的指纹，再刷新 GPS。";
 "Fingerprint changed. Please try again." = "指纹已发生变化，请重试。";

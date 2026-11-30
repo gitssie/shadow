@@ -17,7 +17,10 @@ static inline NSSet<NSNumber *> *SHDWFingerprintBypassLockConfig(void) {
     static NSSet<NSNumber *> *bypassLockConfig;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        bypassLockConfig = [NSSet setWithObject:@(SHDWFingerprintLockOperationRefreshGPS)];
+        bypassLockConfig = [NSSet setWithArray:@[
+            @(SHDWFingerprintLockOperationGPSEnabled),
+            @(SHDWFingerprintLockOperationRefreshGPS),
+        ]];
     });
     return bypassLockConfig;
 }
