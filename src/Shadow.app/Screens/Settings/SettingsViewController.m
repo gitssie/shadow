@@ -2,6 +2,7 @@
 #import "Services/Language.h"
 #import "Services/IPSwitchConfiguration.h"
 #import "Appearance/Theme.h"
+#import "Services/CleanupService.h"
 static NSArray<NSString *> *SHDWLanguages(void) { return @[@"system", @"zh-Hans", @"en"]; }
 static NSString *SHDWLanguageTitle(NSString *language) {
     if ([language isEqualToString:@"zh-Hans"]) return @"简体中文";
@@ -12,7 +13,7 @@ static NSString *SHDWLanguageTitle(NSString *language) {
 @implementation SHDWLanguageViewController
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.title = SHDWText(@"Language"); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.accessibilityIdentifier = @"settings.languages";
+    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.title = SHDWText(@"Language"); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.accessibilityIdentifier = @"settings.languages";
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return SHDWLanguages().count; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -27,7 +28,7 @@ static NSString *SHDWLanguageTitle(NSString *language) {
 @implementation SHDWIPSwitchSettingsViewController
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.title = SHDWText(@"IP switching"); self.view.backgroundColor = SHDWBackground();
+    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.title = SHDWText(@"IP switching"); self.view.backgroundColor = SHDWBackground();
     self.tableView.rowHeight = UITableViewAutomaticDimension; self.tableView.estimatedRowHeight = 52; self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag; self.tableView.accessibilityIdentifier = @"settings.ip-switch.list";
     self.entries = [NSMutableArray new];
     for (NSDictionary *item in SHDWIPSwitchConfiguration.configurations) [self.entries addObject:[item mutableCopy]];
@@ -79,18 +80,56 @@ static NSString *SHDWLanguageTitle(NSString *language) {
 }
 @end
 
+@interface SHDWSettingsViewController ()
+@property(nonatomic) BOOL updating;
+@end
 @implementation SHDWSettingsViewController
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.title = SHDWText(@"Settings"); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.accessibilityIdentifier = @"settings.list";
+    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.title = SHDWText(@"Settings"); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.accessibilityIdentifier = @"settings.list";
 }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.tableView reloadData]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 2; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; cell.textLabel.textColor = SHDWInk(); cell.imageView.tintColor = SHDWAccent(); cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    if (!indexPath.row) { cell.textLabel.text = SHDWText(@"Language"); cell.detailTextLabel.text = SHDWLanguageTitle(SHDWLanguage()); cell.imageView.image = SHDWSymbol(@"character.bubble", 17); cell.accessibilityIdentifier = @"settings.language"; }
-    else { cell.textLabel.text = SHDWText(@"IP switching"); NSUInteger count = SHDWIPSwitchConfiguration.configurations.count; cell.detailTextLabel.text = count ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : SHDWText(@"Not configured"); cell.imageView.image = SHDWIPSwitchSymbol(17); cell.accessibilityIdentifier = @"settings.ip-switch"; }
+    if (indexPath.section == 0 && indexPath.row == 0) { cell.textLabel.text = SHDWText(@"Language"); cell.detailTextLabel.text = SHDWLanguageTitle(SHDWLanguage()); cell.imageView.image = SHDWSymbol(@"character.bubble", 17); cell.accessibilityIdentifier = @"settings.language"; }
+    else if (indexPath.section == 0 && indexPath.row == 1) { cell.textLabel.text = SHDWText(@"IP switching"); NSUInteger count = SHDWIPSwitchConfiguration.configurations.count; cell.detailTextLabel.text = count ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : SHDWText(@"Not configured"); cell.imageView.image = SHDWIPSwitchSymbol(17); cell.accessibilityIdentifier = @"settings.ip-switch"; }
+    if (indexPath.section == 1) {
+        BOOL ota = indexPath.row == 0;
+        NSString *key = ota ? @"DisableOTAUpdates" : @"DisableAppStoreUpdates";
+        cell.textLabel.text = SHDWText(ota ? @"Disable system updates" : @"Disable App Store updates");
+        cell.imageView.image = SHDWSymbol(ota ? @"gearshape" : @"arrow.down.app", 17);
+        cell.accessoryType = UITableViewCellAccessoryNone; cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent();
+        toggle.on = [NSUserDefaults.standardUserDefaults boolForKey:key]; toggle.tag = indexPath.row + 2;
+        toggle.enabled = !self.updating;
+        toggle.accessibilityIdentifier = ota ? @"settings.disable-ota" : @"settings.disable-app-updates";
+        [toggle addTarget:self action:@selector(updatesChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
+    UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
+    content.text = cell.textLabel.text; content.secondaryText = cell.detailTextLabel.text;
+    content.textProperties.font = cell.textLabel.font; content.textProperties.color = SHDWInk();
+    content.secondaryTextProperties.font = cell.detailTextLabel.font;
+    content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+    content.image = cell.imageView.image; content.imageProperties.tintColor = SHDWAccent();
+    content.imageProperties.reservedLayoutSize = CGSizeMake(20, 20);
+    content.imageToTextPadding = 12;
+    cell.contentConfiguration = content;
     return cell;
 }
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath { [tableView deselectRowAtIndexPath:indexPath animated:YES]; [self.navigationController pushViewController:indexPath.row ? [SHDWIPSwitchSettingsViewController new] : [SHDWLanguageViewController new] animated:YES]; }
+- (void)updatesChanged:(UISwitch *)toggle {
+    BOOL ota = toggle.tag == 2;
+    NSString *key = ota ? @"DisableOTAUpdates" : @"DisableAppStoreUpdates";
+    if (!toggle.on) { [NSUserDefaults.standardUserDefaults setBool:NO forKey:key]; return; }
+    self.updating = YES; [self.tableView reloadData];
+    [SHDWCleanupService disableUpdates:ota ? @"ota" : @"appstore" completion:^(BOOL success, NSError *error) {
+        self.updating = NO;
+        if (success) [NSUserDefaults.standardUserDefaults setBool:YES forKey:key];
+        [self.tableView reloadData];
+        if (!success) SHDWShowError(self, error);
+    }];
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath { [tableView deselectRowAtIndexPath:indexPath animated:YES]; if (indexPath.section == 1) return; [self.navigationController pushViewController:indexPath.row ? [SHDWIPSwitchSettingsViewController new] : [SHDWLanguageViewController new] animated:YES]; }
 @end

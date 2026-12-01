@@ -24,6 +24,7 @@ def method(signature):
 HARNESS = r'''
 #import <Foundation/Foundation.h>
 #import <Shadow/FingerprintConfiguration.h>
+#import <Shadow/FingerprintLock.h>
 #include <assert.h>
 static NSString *SHDWText(NSString *value) { return value; }
 static void SHDWShowError(id controller, NSError *error) { (void)controller; (void)error; }

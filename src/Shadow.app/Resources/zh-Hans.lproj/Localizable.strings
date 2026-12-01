@@ -333,3 +333,14 @@
 "Refreshing GPS…" = "正在刷新 GPS…";
 "GPS fingerprint is disabled." = "GPS 指纹未开启。";
 "Fingerprint changed. Please try again." = "指纹已发生变化，请重试。";
+"Disable system updates" = "关闭 iOS 升级";
+"Disable App Store updates" = "关闭 App Store 自动更新";
+"Invalid update setting." = "更新设置无效。";
+"Unable to disable system updates." = "无法关闭系统升级。";
+"Unable to verify system update settings." = "无法验证系统升级设置。";
+"App Store update settings are unavailable." = "App Store 更新设置不可用。";
+"Cannot enter the App Store preferences context." = "无法进入 App Store 偏好设置环境。";
+"Unable to save App Store update settings." = "无法保存 App Store 更新设置。";
+"Unable to verify App Store update settings." = "无法验证 App Store 更新设置。";
+"Unexpected update setting arguments." = "更新设置参数无效。";
+"Cannot enter the system update context." = "无法进入系统升级设置环境。";

@@ -67,7 +67,9 @@ static void (^gpsFetchMutation)(void);
 static NSDictionary *managerFetchFingerprintGPS(void) {
   gpsLookups++;
   if(gpsFetchMutation) { void (^mutation)(void) = gpsFetchMutation; gpsFetchMutation = nil; mutation(); }
-  return gpsFixture;
+  NSMutableDictionary *gps = [gpsFixture mutableCopy];
+  [gps removeObjectForKey:@"Altitude"];
+  return SHDWFingerprintGPSWithAltitude(gps);
 }
 #define SHDWFetchFingerprintGPS managerFetchFingerprintGPS
 #define SHDW_FINGERPRINT_BACKUP_ROOT backupFixtureRoot.fileSystemRepresentation
@@ -266,8 +268,11 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   assert(boundary);
   for (NSDictionary *anchor in @[boundary, GPSFromFixture(
        @"{\"success\":true,\"ip\":\"2001:db8::2\",\"latitude\":0,\"longitude\":180}", checkedAt)]) {
+    NSMutableDictionary *savedSample = [anchor mutableCopy];
+    savedSample[@"Altitude"] = @175.5;
+    NSUInteger preparedLookups = elevationLookups;
     NSDictionary *app = @{@"Fingerprint_Config":@{@"GPS":@{@"Enabled":@YES}},
-                          @"Fingerprint_Data":@{@"GPSAnchor":anchor, @"GPS":anchor}};
+                          @"Fingerprint_Data":@{@"GPSAnchor":anchor, @"GPS":savedSample}};
     CLLocation *center = [[CLLocation alloc] initWithLatitude:[anchor[@"Latitude"] doubleValue]
                                                    longitude:[anchor[@"Longitude"] doubleValue]];
     BOOL positiveLongitude = NO, negativeLongitude = NO;
@@ -275,6 +280,7 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
       NSDictionary *prepared = SHDWPrepareFingerprintGPS(app);
       assert(SHDWPreparedFingerprintGPSValid(app, prepared));
       NSDictionary *sample = prepared[@"GPS"];
+      assert([sample[@"Altitude"] isEqual:@175.5] && elevationLookups == preparedLookups);
       double longitude = [sample[@"Longitude"] doubleValue];
       positiveLongitude |= longitude > 0;
       negativeLongitude |= longitude < 0;
@@ -322,11 +328,13 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   assert([[settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"] isEqual:paris]);
   assert([store profileForBundleIdentifier:identifier] && gpsLookups == 2);
 
-  // An elevation failure cannot replace the stored fingerprint or lock it.
-  NSDictionary *beforeFailure = [settings.userDefaults dictionaryForKey:identifier];
+  // Ordinary refresh reuses altitude even when the elevation service is unavailable.
+  NSUInteger refreshElevationLookups = elevationLookups;
   failElevation = YES;
-  assert(![store refreshApplication:identifier error:&error] && error.code == 8);
-  assert([[settings.userDefaults dictionaryForKey:identifier] isEqual:beforeFailure]);
+  assert([store refreshApplication:identifier error:&error]);
+  assert(elevationLookups == refreshElevationLookups);
+  assert([[settings.userDefaults dictionaryForKey:identifier][@"Fingerprint_Data"][@"GPS"][@"Altitude"] isEqual:@-5.25]);
+  assert([store setLocked:NO forApplication:identifier error:&error]);
   failElevation = NO;
 
   // Enabling a legacy record fills altitude without changing its coordinates or IP anchor.
@@ -347,6 +355,7 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   assert([reloaded[@"Fingerprint_Data"][@"GPS"][@"Altitude"] isEqual:@-5.25]);
 
   gpsFixture = nil;
+  NSUInteger ordinaryElevationLookups = elevationLookups;
   CLLocation *origin = [[CLLocation alloc] initWithLatitude:48.86 longitude:2.35];
   NSDictionary *projected = nil;
   for (int iteration = 0; iteration < 50; iteration++) {
@@ -355,8 +364,7 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
     assert(![store refreshApplication:identifier error:&error] && error.code == 6);
     projected = [settings runtimeFingerprintDataForIdentifier:identifier][@"GPS"];
     assert([projected[@"Altitude"] isEqual:@-5.25]);
-    assert(fabs([lastElevationQuery[@"latitude"] doubleValue] - [projected[@"Latitude"] doubleValue]) < 1e-10);
-    assert(fabs([lastElevationQuery[@"longitude"] doubleValue] - [projected[@"Longitude"] doubleValue]) < 1e-10);
+    assert(elevationLookups == ordinaryElevationLookups);
     assert(projected && ![projected isEqual:last]);
     CLLocation *location = [[CLLocation alloc] initWithLatitude:[projected[@"Latitude"] doubleValue]
                                                       longitude:[projected[@"Longitude"] doubleValue]];
@@ -424,7 +432,9 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
   assert(![store refreshGPSForApplication:identifier error:&error] && error.code == 8);
   assert([[settings.userDefaults dictionaryForKey:identifier] isEqual:beforeGPS]);
   failElevation = NO;
+  NSUInteger manualElevationLookups = elevationLookups;
   assert([store refreshGPSForApplication:identifier error:&error]);
+  assert(elevationLookups == manualElevationLookups + 1);
   NSDictionary *afterGPS = [settings.userDefaults dictionaryForKey:identifier];
   assert([store lockedForApplication:identifier]);
   assert([afterGPS[@"Fingerprint_Data"][@"GPSAnchor"] isEqual:boundary]);

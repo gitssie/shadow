@@ -1,5 +1,6 @@
 #import "FingerprintDetailViewController.h"
 #import "Appearance/Theme.h"
+#import "Services/OperationCoordinator.h"
 #import <Shadow/Fingerprint.h>
 #import <Shadow/FingerprintConfiguration.h>
 #import <Shadow/FingerprintGPS.h>
@@ -16,7 +17,7 @@
 @end
 @implementation SHDWConfigurationSelectionController
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46;
+    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:SHDWText(@"Done") style:UIBarButtonItemStyleDone target:self action:@selector(done)];
     self.filteredOptions = self.options;
     if (self.searchable) {
@@ -61,11 +62,13 @@
     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) { _bundleIdentifier = [bundleIdentifier copy]; self.title = name; } return self;
 }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.estimatedRowHeight = 46; self.tableView.sectionHeaderHeight = 16; self.tableView.sectionFooterHeight = 0.01; self.tableView.accessibilityIdentifier = @"fingerprint.details";
-    if (@available(iOS 15.0, *)) self.tableView.sectionHeaderTopPadding = 0;
+    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.estimatedRowHeight = 46; self.tableView.sectionFooterHeight = 0.01; self.tableView.accessibilityIdentifier = @"fingerprint.details";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:nil style:UIBarButtonItemStylePlain target:self action:@selector(lockFingerprint)];
+    self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"fingerprint.locked";
+    [self updateLockButton];
 }
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.tableView reloadData]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self updateLockButton]; [self.tableView reloadData]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 9 : 2; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; cell.selectionStyle = UITableViewCellSelectionStyleNone; cell.textLabel.textColor = SHDWInk(); cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; cell.detailTextLabel.font = cell.textLabel.font; cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
@@ -120,14 +123,12 @@
             cell.accessoryType = locked ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
             cell.selectionStyle = locked ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
         }
-    } else if (indexPath.section == 1) {
-        BOOL enabledRow = indexPath.row == 0;
-        cell.textLabel.text = SHDWText(enabledRow ? @"Enable fingerprint" : @"Lock fingerprint");
-        UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent();
-        toggle.on = enabledRow ? [[SHDWFingerprintStore sharedStore] enabledForApplication:self.bundleIdentifier] : [[SHDWFingerprintStore sharedStore] lockedForApplication:self.bundleIdentifier];
-        [toggle addTarget:self action:(enabledRow ? @selector(enabledChanged:) : @selector(lockedChanged:)) forControlEvents:UIControlEventValueChanged]; toggle.accessibilityIdentifier = enabledRow ? @"fingerprint.enabled" : @"fingerprint.locked"; cell.accessoryView = toggle;
     } else if (indexPath.row == 0) {
-        cell.textLabel.text = SHDWText(@"Aggressive mode"); UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent(); toggle.on = [[SHDWFingerprintStore sharedStore] aggressiveForApplication:self.bundleIdentifier]; [toggle addTarget:self action:@selector(aggressiveChanged:) forControlEvents:UIControlEventValueChanged]; toggle.accessibilityIdentifier = @"fingerprint.aggressive"; cell.accessoryView = toggle;
+        cell.textLabel.text = SHDWText(@"Enable fingerprint");
+        UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent();
+        toggle.on = [[SHDWFingerprintStore sharedStore] enabledForApplication:self.bundleIdentifier];
+        [toggle addTarget:self action:@selector(enabledChanged:) forControlEvents:UIControlEventValueChanged];
+        toggle.accessibilityIdentifier = @"fingerprint.enabled"; cell.accessoryView = toggle;
     } else {
         BOOL enabled = [[SHDWFingerprintStore sharedStore] shadowEnabledForApplication:self.bundleIdentifier];
         cell.textLabel.text = SHDWText(@"Shadow status");
@@ -136,9 +137,23 @@
     } return cell;
 }
 - (void)enabledChanged:(UISwitch *)toggle { NSError *error = nil; if (![[SHDWFingerprintStore sharedStore] setEnabled:toggle.on forApplication:self.bundleIdentifier error:&error]) { toggle.on = !toggle.on; SHDWShowError(self, error); } }
-- (void)lockedChanged:(UISwitch *)toggle { NSError *error = nil; if (![[SHDWFingerprintStore sharedStore] setLocked:toggle.on forApplication:self.bundleIdentifier error:&error]) { toggle.on = !toggle.on; SHDWShowError(self, error); } [self.tableView reloadData]; }
+- (void)updateLockButton {
+    BOOL locked = [[SHDWFingerprintStore sharedStore] lockedForApplication:self.bundleIdentifier];
+    self.navigationItem.rightBarButtonItem.image = SHDWSymbol(locked ? @"lock.fill" : @"lock.open", 17);
+    self.navigationItem.rightBarButtonItem.accessibilityLabel = SHDWText(locked ? @"Unlock fingerprint" : @"Lock fingerprint");
+    self.navigationItem.rightBarButtonItem.enabled = !self.savingGPS && ![SHDWOperationCoordinator isRunning];
+}
+- (void)lockFingerprint {
+    if (self.savingGPS || [SHDWOperationCoordinator isRunning]) return;
+    NSError *error = nil;
+    if (![SHDWOperationCoordinator beginOperation:&error]) { SHDWShowError(self, error); return; }
+    SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
+    if (![store setLocked:![store lockedForApplication:self.bundleIdentifier] forApplication:self.bundleIdentifier error:&error]) SHDWShowError(self, error);
+    [SHDWOperationCoordinator endOperation];
+    [self updateLockButton];
+    [self.tableView reloadData];
+}
 - (void)shadowChanged:(UISwitch *)toggle { NSError *error = nil; if (![[SHDWFingerprintStore sharedStore] setShadowEnabled:toggle.on forApplication:self.bundleIdentifier error:&error]) { toggle.on = !toggle.on; SHDWShowError(self, error); } }
-- (void)aggressiveChanged:(UISwitch *)toggle { NSError *error = nil; if (![[SHDWFingerprintStore sharedStore] setAggressive:toggle.on forApplication:self.bundleIdentifier error:&error]) { toggle.on = !toggle.on; SHDWShowError(self, error); } }
 - (BOOL)saveConfiguration:(NSDictionary *)configuration {
     if ([configuration isEqual:[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier]]) return YES;
     NSError *error = nil;
@@ -157,12 +172,14 @@
     BOOL enabled = toggle.on;
     NSString *identifier = self.bundleIdentifier;
     self.savingGPS = YES;
+    [self updateLockButton];
     toggle.enabled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         BOOL saved = [[SHDWFingerprintStore sharedStore] setGPSEnabled:enabled forApplication:identifier error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.savingGPS = NO;
+            [self updateLockButton];
             [self.tableView reloadData];
             if (!saved && self.viewIfLoaded.window) {
                 NSString *message = SHDWText(error.localizedDescription ?: @"Could not prepare the GPS fingerprint.");

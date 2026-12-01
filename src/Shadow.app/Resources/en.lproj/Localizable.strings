@@ -333,3 +333,14 @@
 "Refreshing GPS…" = "Refreshing GPS…";
 "GPS fingerprint is disabled." = "GPS fingerprint is disabled.";
 "Fingerprint changed. Please try again." = "Fingerprint changed. Please try again.";
+"Disable system updates" = "Disable iOS updates";
+"Disable App Store updates" = "Disable App Store updates";
+"Invalid update setting." = "Invalid update setting.";
+"Unable to disable system updates." = "Unable to disable system updates.";
+"Unable to verify system update settings." = "Unable to verify system update settings.";
+"App Store update settings are unavailable." = "App Store update settings are unavailable.";
+"Cannot enter the App Store preferences context." = "Cannot enter the App Store preferences context.";
+"Unable to save App Store update settings." = "Unable to save App Store update settings.";
+"Unable to verify App Store update settings." = "Unable to verify App Store update settings.";
+"Unexpected update setting arguments." = "Unexpected update setting arguments.";
+"Cannot enter the system update context." = "Cannot enter the system update context.";

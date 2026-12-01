@@ -29,6 +29,22 @@ static NSError *SHDWCleanupError(NSInteger code, NSString *message, NSString *st
 @end
 
 @implementation SHDWCleanupService
++ (void)disableUpdates:(NSString *)kind completion:(void (^)(BOOL, NSError *))completion {
+    NSError *error = nil;
+    if (![@[@"ota", @"appstore"] containsObject:kind]) {
+        completion(NO, SHDWCleanupError(14, @"Invalid update setting.", nil, NO)); return;
+    }
+    if (![SHDWOperationCoordinator beginOperation:&error]) { completion(NO, error); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        SHDWCleanupService *service = [[self alloc] initWithBundleIdentifier:@""];
+        NSError *failure = nil;
+        NSDictionary *result = [service invokeHelper:@[@"disable-updates", kind] error:&failure];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [SHDWOperationCoordinator endOperation];
+            completion(result != nil, failure);
+        });
+    });
+}
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier {
     if ((self = [super init])) _bundleIdentifier = [bundleIdentifier copy];
     return self;

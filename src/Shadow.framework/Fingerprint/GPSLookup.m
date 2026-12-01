@@ -87,6 +87,10 @@ NSDictionary *SHDWPrepareFingerprintGPS(NSDictionary *app) {
   id data = app[@"Fingerprint_Data"];
   id anchor = [data isKindOfClass:NSDictionary.class] ? data[@"GPSAnchor"] : nil;
   if (!SHDWGPSDataValid(anchor)) return nil;
+  id sample = data[@"GPS"];
+  id altitude = [sample isKindOfClass:NSDictionary.class] ? sample[@"Altitude"] : nil;
+  if (!altitude) altitude = anchor[@"Altitude"];
+  if (!SHDWGPSAltitudeValid(altitude)) return nil;
 
   double latitude = [anchor[@"Latitude"] doubleValue] * M_PI / 180;
   double longitude = [anchor[@"Longitude"] doubleValue] * M_PI / 180;
@@ -103,9 +107,9 @@ NSDictionary *SHDWPrepareFingerprintGPS(NSDictionary *app) {
   NSDictionary *gps = @{
     @"Latitude": @(newLatitude * 180 / M_PI), @"Longitude": @(newLongitude * 180 / M_PI),
     @"SourceIP": anchor[@"SourceIP"], @"CheckedAt": anchor[@"CheckedAt"],
+    @"Altitude": altitude,
   };
-  gps = SHDWFingerprintGPSWithAltitude(gps);
-  return gps ? @{@"Anchor":anchor, @"GPS":gps} : nil;
+  return @{@"Anchor":anchor, @"GPS":gps};
 }
 
 BOOL SHDWPreparedFingerprintGPSValid(NSDictionary *app, NSDictionary *prepared) {

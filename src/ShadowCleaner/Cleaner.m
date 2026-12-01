@@ -1,5 +1,6 @@
 #import "Cleaner.h"
 #import "StateLimits.h"
+#import <Shadow/JBPath.h>
 #import <Security/Security.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -921,11 +922,16 @@ static NSDictionary *CleanupVerify(NSDictionary *target, NSArray *steps, NSArray
 #ifdef SHADOW_STATE_SUPPORT
 #import "StateBackend.inc"
 #endif
+#import "SystemUpdates.inc"
 static NSDictionary *Execute(int argc, const char *argv[]) {
     Require(argc >= 3, @"Expected inspect, prepare, or run and an application identifier");
     NSString *command = [NSString stringWithUTF8String:argv[1]], *identifier = [NSString stringWithUTF8String:argv[2]];
     Require(geteuid() == 0 && (getuid() == 0 || getuid() == 501), @"Cleanup requires the installed privileged helper");
     Require(!setegid(0) && geteuid() == 0, @"Cannot enter the privileged filesystem context");
+    if ([command isEqual:@"disable-updates"]) {
+        Require(argc == 3, @"Unexpected update setting arguments.");
+        return DisableUpdates(identifier);
+    }
     if ([command isEqual:@"keychain-worker"]) {
         Require(argc == 5, @"Invalid private worker arguments");
         NSString *own = OwnExecutable();
