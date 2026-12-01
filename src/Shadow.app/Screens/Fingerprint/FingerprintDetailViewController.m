@@ -62,7 +62,7 @@
     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) { _bundleIdentifier = [bundleIdentifier copy]; self.title = name; } return self;
 }
 - (void)viewDidLoad {
-    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.estimatedRowHeight = 46; self.tableView.sectionFooterHeight = 0.01; self.tableView.accessibilityIdentifier = @"fingerprint.details";
+    [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.estimatedRowHeight = 46; self.tableView.accessibilityIdentifier = @"fingerprint.details";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:nil style:UIBarButtonItemStylePlain target:self action:@selector(lockFingerprint)];
     self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"fingerprint.locked";
     [self updateLockButton];
@@ -127,6 +127,8 @@
         cell.textLabel.text = SHDWText(@"Enable fingerprint");
         UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent();
         toggle.on = [[SHDWFingerprintStore sharedStore] enabledForApplication:self.bundleIdentifier];
+        toggle.enabled = ![[SHDWFingerprintStore sharedStore] lockedForApplication:self.bundleIdentifier];
+        cell.textLabel.textColor = toggle.enabled ? SHDWInk() : UIColor.secondaryLabelColor;
         [toggle addTarget:self action:@selector(enabledChanged:) forControlEvents:UIControlEventValueChanged];
         toggle.accessibilityIdentifier = @"fingerprint.enabled"; cell.accessoryView = toggle;
     } else {
