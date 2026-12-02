@@ -15,26 +15,33 @@ def without_imports(path):
                      if not line.startswith("#import"))
 
 ui = (root / "src/Shadow.app/Screens/Fingerprint/FingerprintDetailViewController.m").read_text()
-assert "return section == 0 ? 9 : 2;" in ui
+assert "return section == 0 ? 10 : 2;" in ui
 row_count = int(re.search(r"return section == 0 \? (\d+) : 2;", ui).group(1))
 label_expression = re.search(r"NSArray \*labels = (@\[.*?\]);", ui).group(1)
 identifier_expression = re.search(r"cell.accessibilityIdentifier = (@\[.*?\])\[indexPath.row\];", ui).group(1)
 assert 'SHDWText(@"TLS fingerprint")' in label_expression
 assert 'SHDWText(@"GPS fingerprint")' in label_expression
+assert 'SHDWText(@"Network privacy")' in label_expression
 
 assert "webUserAgentChanged:" not in ui
 assert "indexPath.row > 6) return;" in ui
 assert "titleForFooterInSection" not in ui
-tls_row = ui.split("else if (indexPath.row == 7) {", 1)[1].split("} else if", 1)[0]
+tls_row = ui.split("else if (indexPath.row == 8) {", 1)[1].split("} else if", 1)[0]
 assert "usesCurlTransportForConfiguration:configuration" in tls_row
 assert "toggle.enabled = !locked" in tls_row
 assert '@"fingerprint.tls"' in tls_row and "@selector(tlsChanged:)" in tls_row
 tls_handler = re.search(r"- \(void\)tlsChanged:\(UISwitch \*\)toggle \{.*?\n\}", ui, re.S)
 assert tls_handler
-gps_row = ui.split("else if (indexPath.row == 8) {", 1)[1].split("} else", 1)[0]
+gps_row = ui.split("else if (indexPath.row == 9) {", 1)[1].split("} else", 1)[0]
 assert '@"fingerprint.gps"' in gps_row and "@selector(gpsChanged:)" in gps_row
 gps_handler = re.search(r"- \(void\)gpsChanged:\(UISwitch \*\)toggle \{.*?\n\}", ui, re.S)
 assert gps_handler and "setGPSEnabled:" in gps_handler.group(0)
+privacy_row=ui.split("else if (indexPath.row == 7) {",1)[1].split("} else",1)[0]
+assert "usesNetworkPrivacyForConfiguration:configuration" in privacy_row
+assert "toggle.enabled = !locked" in privacy_row
+assert '@"fingerprint.network-privacy"' in privacy_row and "@selector(networkPrivacyChanged:)" in privacy_row
+privacy_handler=re.search(r"- \(void\)networkPrivacyChanged:\(UISwitch \*\)toggle \{.*?\n\}",ui,re.S)
+assert privacy_handler
 
 home = (root / "src/Shadow.app/Screens/Home/HomeViewController.m").read_text()
 refresh = home[home.index("NSDictionary *before ="):home.index("- (void)activityChanged")]
@@ -55,6 +62,7 @@ source = r'''
 #import <Shadow/FingerprintState.h>
 #import <Shadow/FingerprintOwner.h>
 #import <Shadow/FingerprintAdvertising.h>
+#import <Shadow/FingerprintBattery.h>
 #import <Shadow/FingerprintVolumeTime.h>
 #import "GPSLookup.h"
 #import <objc/runtime.h>
@@ -136,7 +144,7 @@ source += "NSArray *labels = " + label_expression.replace("SHDWText(", "(") + ";
 source += "NSArray *identifiers = " + identifier_expression + ";\n"
 source += f"assert(labels.count == {row_count} && identifiers.count == {row_count});\n"
 source += "for (NSUInteger row=0; row<labels.count; row++) { assert([labels[row] length]); assert([identifiers[row] length]); }\n"
-source += 'assert([labels[7] isEqual:@"TLS fingerprint"]); assert([identifiers[7] isEqual:@"fingerprint.tls-row"]);\n}\n'
+source += 'assert([labels[7] isEqual:@"Network privacy"]); assert([identifiers[7] isEqual:@"fingerprint.network-privacy-row"]);\nassert([labels[8] isEqual:@"TLS fingerprint"]); assert([identifiers[8] isEqual:@"fingerprint.tls-row"]);\nassert([labels[9] isEqual:@"GPS fingerprint"]); assert([identifiers[9] isEqual:@"fingerprint.gps-row"]);\n}\n'
 source += r'''
 @interface UISwitch : NSObject
 @property(nonatomic) BOOL on;
@@ -157,6 +165,7 @@ source += r'''
 @property(nonatomic) BOOL saveFails;
 - (BOOL)saveConfiguration:(NSDictionary *)configuration;
 - (void)tlsChanged:(UISwitch *)toggle;
+- (void)networkPrivacyChanged:(UISwitch *)toggle;
 @end
 @implementation TLSControllerDouble
 - (BOOL)saveConfiguration:(NSDictionary *)configuration {
@@ -165,6 +174,7 @@ source += r'''
 }
 '''
 source += tls_handler.group(0).replace("[SHDWFingerprintStore sharedStore]", "[TLSStoreDouble sharedStore]")
+source += "\n" + privacy_handler.group(0).replace("[SHDWFingerprintStore sharedStore]", "[TLSStoreDouble sharedStore]")
 source += r'''
 @end
 static void verifyTLSManager(void) {
@@ -184,7 +194,18 @@ static void verifyTLSManager(void) {
     controller.saveFails = NO; toggle.on = NO; [controller tlsChanged:toggle];
     assert([store.configuration[@"Network"][@"Transport"] isEqual:@"native"]);
     assert([store.configuration[@"System"] isEqual:networkOriginal[@"System"]]);
-    puts("fingerprint manager TLS: field preservation and rollback passed");
+    NSDictionary *privacyOriginal=store.configuration;
+    toggle.on=YES;[controller networkPrivacyChanged:toggle];
+    assert([store.configuration[@"Network"][@"Privacy"] isEqual:@YES]);
+    for(NSString *key in privacyOriginal[@"Network"])
+        assert([store.configuration[@"Network"][key] isEqual:privacyOriginal[@"Network"][key]]);
+    assert([store.configuration[@"System"] isEqual:privacyOriginal[@"System"]]);
+    NSDictionary *privacyBeforeFailure=store.configuration;controller.saveFails=YES;
+    toggle.on=NO;[controller networkPrivacyChanged:toggle];
+    assert(toggle.on && store.configuration==privacyBeforeFailure);
+    controller.saveFails=NO;toggle.on=NO;[controller networkPrivacyChanged:toggle];
+    assert([store.configuration[@"Network"][@"Privacy"] isEqual:@NO]);
+    puts("fingerprint manager TLS/privacy: field preservation and rollback passed");
 }
 @interface FailingDefaults : NSObject
 @property(nonatomic, strong) NSMutableDictionary *values;
@@ -574,6 +595,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(![[settings getPreferencesForIdentifier:@"enabled.only"][SHDWUniversalFingerprintID] boolValue]);
   [defaults setObject:@{SHDWAppDisabledID:@YES, SHDWDetectorAggressiveID:@YES, @"Other":@42} forKey:@"b.app"];
   assert([store registerApplication:@"b.app" error:&error]);
+  assert([defaults dictionaryForKey:@"b.app"][@"Fingerprint_Config"][@"Network"][@"Privacy"]==(__bridge id)kCFBooleanTrue);
   assert([store enabledForApplication:@"b.app"]);
   assert(![store lockedForApplication:@"b.app"]);
   assert([[defaults dictionaryForKey:@"b.app"][@"Fingerprint_Enabled"] boolValue]);
@@ -746,6 +768,38 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(![store setConfiguration:SHDWFingerprintConfiguration.defaultConfiguration forApplication:@"failed.existing" error:&error] && error.code == 3);
   assert([failure.values[@"failed.existing"] isEqual:before]);
   [settings setValue:defaults forKey:@"userDefaults"];
+  NSMutableDictionary *legacyConfig=[SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
+  NSMutableDictionary *legacyNetwork=[legacyConfig[@"Network"] mutableCopy];
+  [legacyNetwork removeObjectForKey:@"Privacy"];legacyConfig[@"Network"]=legacyNetwork;
+  NSDictionary *legacyRecord=@{@"Fingerprint_Managed":@YES,@"Fingerprint_Enabled":@YES,
+      @"Fingerprint_Config":legacyConfig,@"Fingerprint_Data":a,@"Other":@42};
+  [defaults setObject:legacyRecord forKey:@"privacy.legacy"];
+  assert(![SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:[store configurationForApplication:@"privacy.legacy"]]);
+  assert([[defaults dictionaryForKey:@"privacy.legacy"] isEqual:legacyRecord]);
+  assert([store registerApplication:@"privacy.legacy" error:&error]);
+  assert(![defaults dictionaryForKey:@"privacy.legacy"][@"Fingerprint_Config"][@"Network"][@"Privacy"]);
+  NSMutableDictionary *ordinarySave=[[store configurationForApplication:@"privacy.legacy"] mutableCopy];
+  ordinarySave[@"Advertising"]=@{@"Mode":@"system"};
+  assert([store setConfiguration:ordinarySave forApplication:@"privacy.legacy" error:&error]);
+  assert(![defaults dictionaryForKey:@"privacy.legacy"][@"Fingerprint_Config"][@"Network"][@"Privacy"]);
+  assert(![SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:[store configurationForApplication:@"privacy.legacy"]]);
+  assert([[defaults dictionaryForKey:@"privacy.legacy"][@"Fingerprint_Data"] isEqual:a]);
+  NSMutableDictionary *enablePrivacy=[[store configurationForApplication:@"privacy.legacy"] mutableCopy];
+  NSMutableDictionary *enableNetwork=[enablePrivacy[@"Network"] mutableCopy];
+  enableNetwork[@"Privacy"]=@YES;enablePrivacy[@"Network"]=enableNetwork;
+  assert([store setConfiguration:enablePrivacy forApplication:@"privacy.legacy" error:&error]);
+  assert([SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:[store configurationForApplication:@"privacy.legacy"]]);
+  assert([store setLocked:YES forApplication:@"privacy.legacy" error:&error]);
+  assert(![store setConfiguration:ordinarySave forApplication:@"privacy.legacy" error:&error] && error.code==6);
+  assert([SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:[store configurationForApplication:@"privacy.legacy"]]);
+  for(id stored in @[NSNull.null,@{@"Version":@999},@{@"Network":@{@"Privacy":@YES}}]) {
+    NSMutableDictionary *record=[@{@"Fingerprint_Managed":@YES,@"Fingerprint_Enabled":@YES} mutableCopy];
+    if(stored!=NSNull.null)record[@"Fingerprint_Config"]=stored;
+    [defaults setObject:record forKey:@"privacy.fallback"];
+    NSDictionary *before=[defaults dictionaryForKey:@"privacy.fallback"];
+    assert(![SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:[store configurationForApplication:@"privacy.fallback"]]);
+    assert([[defaults dictionaryForKey:@"privacy.fallback"] isEqual:before]);
+  }
   NSDictionary *resetProtected = @{@"Fingerprint_Data":a, @"Fingerprint_Managed":@YES,
       @"Fingerprint_Enabled":@NO, @"Fingerprint_Locked":@YES, @"Fingerprint_Future":@"keep", @"UnrelatedPayload":@[@1,@2]};
   NSMutableDictionary *resetConfigured=[resetProtected mutableCopy];
@@ -873,11 +927,15 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(([configuration[@"Network"][@"RadioTechnologies"] isEqual:@[@"4g",@"5g"]]));
   [defaults setObject:@{@"Fingerprint_Managed":@YES, @"Fingerprint_Data":a} forKey:@"config.legacy"];
   NSDictionary *legacyConfigurationBefore = [defaults dictionaryForKey:@"config.legacy"];
-  assert([[store configurationForApplication:@"config.legacy"] isEqual:SHDWFingerprintConfiguration.defaultConfiguration]);
+  NSMutableDictionary *legacyDefault=[SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
+  NSMutableDictionary *legacyDefaultNetwork=[legacyDefault[@"Network"] mutableCopy];
+  legacyDefaultNetwork[@"Privacy"]=@NO;legacyDefault[@"Network"]=legacyDefaultNetwork;
+  assert([[store configurationForApplication:@"config.legacy"] isEqual:legacyDefault]);
   assert([[defaults dictionaryForKey:@"config.legacy"] isEqual:legacyConfigurationBefore]);
   assert([store registerApplication:@"config.new" error:&error]);
   NSDictionary *registeredConfig = [defaults dictionaryForKey:@"config.new"][@"Fingerprint_Config"];
   assert([registeredConfig[@"UpdatedAt"] doubleValue] > 0);
+  assert([registeredConfig[@"Network"][@"Privacy"] isEqual:@YES]);
   assert(![store profileForBundleIdentifier:@"config.new"]);
   NSMutableDictionary *chosen = [configuration mutableCopy];
   chosen[@"Network"] = @{@"RadioTechnologies":@[], @"Transport":@"auto"};

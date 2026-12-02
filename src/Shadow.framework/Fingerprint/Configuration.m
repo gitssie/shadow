@@ -177,7 +177,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
     }
   }
   return @{@"Version":@1, @"System":system,
-    @"Network":@{@"RadioTechnologies":self.supportedRadioTechnologies, @"Transport":@"auto"},
+    @"Network":@{@"RadioTechnologies":self.supportedRadioTechnologies, @"Transport":@"auto", @"Privacy":@YES},
     @"Receipts":@{@"InterceptEnabled":@YES}, @"Advertising":@{@"Mode":@"zero"},
     @"GPS":@{@"Enabled":@NO},
     @"Localization":[self localizationForRegion:@"native"]};
@@ -185,6 +185,14 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
 + (BOOL)usesCurlTransportForConfiguration:(NSDictionary *)configuration {
   id transport = configuration[@"Network"][@"Transport"];
   return !transport || [transport isEqual:@"auto"] || [transport isEqual:@"safari184_ios"];
+}
++ (BOOL)usesNetworkPrivacyForConfiguration:(NSDictionary *)configuration {
+  if (![configuration isKindOfClass:NSDictionary.class]) return NO;
+  id network = configuration[@"Network"];
+  if (![network isKindOfClass:NSDictionary.class]) return NO;
+  id value = network[@"Privacy"];
+  return [value isKindOfClass:NSNumber.class] &&
+    CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() && [value boolValue];
 }
 + (NSString *)curlTransportProfileForConfiguration:(NSDictionary *)configuration systemVersion:(NSString *)systemVersion {
   NSUInteger numbers[3] = {0};
@@ -370,7 +378,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
     return SHDWConfigurationInvalid(error);
   NSDictionary *system=value[@"System"], *network=value[@"Network"], *receipts=value[@"Receipts"];
   if (!SHDWConfigurationKeys(system,@[@"Mode"],@[@"ProfileID"]) ||
-      !SHDWConfigurationKeys(network,@[@"RadioTechnologies"],@[@"Transport"]) ||
+      !SHDWConfigurationKeys(network,@[@"RadioTechnologies"],@[@"Transport",@"Privacy"]) ||
       !SHDWConfigurationKeys(receipts,@[@"InterceptEnabled"],@[])) return SHDWConfigurationInvalid(error);
   if (network[@"Transport"] && ![@[@"native", @"auto", @"safari184_ios"] containsObject:network[@"Transport"]])
     return SHDWConfigurationInvalid(error);
@@ -403,6 +411,8 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
   [normalized removeObjectForKey:@"WebKit"];
   NSMutableDictionary *normalizedNetwork = [network mutableCopy];
   if (!normalizedNetwork[@"Transport"]) normalizedNetwork[@"Transport"] = @"auto";
+  if (network[@"Privacy"])
+    normalizedNetwork[@"Privacy"] = @([self usesNetworkPrivacyForConfiguration:value]);
   normalized[@"Network"] = normalizedNetwork;
   normalized[@"Localization"] = localization;
   normalized[@"GPS"] = gps ?: @{@"Enabled":@NO};

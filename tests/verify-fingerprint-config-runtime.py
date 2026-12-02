@@ -68,10 +68,28 @@ source += r'''
 int main(void) { @autoreleasepool {
   assert([SHDWFingerprintConfiguration.defaultConfiguration[@"Advertising"][@"Mode"] isEqual:@"zero"]);
   assert([SHDWFingerprintConfiguration.defaultConfiguration[@"Network"][@"Transport"] isEqual:@"auto"]);
+  assert([SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:SHDWFingerprintConfiguration.defaultConfiguration]);
+  for(id config in @[@{},@{@"Network":@{}},@{@"Network":@"bad"},@{@"Network":@{@"Privacy":@NO}},
+      @{@"Network":@{@"Privacy":@1}},@{@"Network":@{@"Privacy":@"true"}},@{@"Network":@{@"Privacy":NSNull.null}}])
+    assert(![SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:config]);
+  assert(![SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:nil]);
+  assert([SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:@{@"Network":@{@"Privacy":@YES}}]);
+  for(id value in @[@NO,@YES,@1,@"true",NSNull.null]) {
+    NSMutableDictionary *candidate=[SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
+    candidate[@"Network"]=@{@"RadioTechnologies":@[@"4g"],@"Privacy":value};
+    NSDictionary *before=[candidate copy];
+    NSDictionary *normalized=[SHDWFingerprintConfiguration configurationByValidating:candidate error:NULL];
+    assert(normalized && [candidate isEqual:before]);
+    assert([normalized[@"Network"][@"Privacy"] isEqual:@(value==(__bridge id)kCFBooleanTrue)]);
+    assert([[SHDWFingerprintConfiguration configurationByValidating:normalized error:NULL] isEqual:normalized]);
+  }
   NSMutableDictionary *withoutTransport = [SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
   withoutTransport[@"Network"] = @{@"RadioTechnologies":@[@"5g"]};
   NSDictionary *normalizedDefault = [SHDWFingerprintConfiguration configurationByValidating:withoutTransport error:NULL];
   assert([normalizedDefault[@"Network"][@"Transport"] isEqual:@"auto"]);
+  assert(!normalizedDefault[@"Network"][@"Privacy"]);
+  assert(![SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:normalizedDefault]);
+  assert(!withoutTransport[@"Network"][@"Privacy"]);
   NSDictionary *transportAuto = @{@"Network":@{@"Transport":@"auto"}};
   NSDictionary *transportLegacy = @{@"Network":@{@"Transport":@"safari184_ios"}};
   for (NSDictionary *off in @[@{@"Network":@{@"Transport":@"native"}}]) {

@@ -4,6 +4,7 @@
 #import <Shadow/FingerprintOwner.h>
 #import <Shadow/FingerprintVolumeTime.h>
 #import <Shadow/FingerprintAdvertising.h>
+#import <Shadow/FingerprintBattery.h>
 #import "Fingerprint/GPSLookup.h"
 #import "Fingerprint/SettingsRefresh.h"
 
@@ -155,11 +156,13 @@ static NSDictionary *SHDWNewFingerprintData(void) {
   if (arc4random_uniform(2)) {
     delta = -delta;
   }
+  NSData *interfaceSeed = [NSData dataWithBytes:seed length:sizeof(seed)];
   return @{
     @"Version" : @1,
     @"UpdatedAt" : @(now),
     @"MemoryDelta" : @(delta),
-    @"InterfaceSeed" : [NSData dataWithBytes:seed length:sizeof(seed)],
+    @"InterfaceSeed" : interfaceSeed,
+    @"BatteryCurveCoefficient" : @(SHDWFingerprintBatteryCoefficientForSeed(interfaceSeed)),
     @"BootTimeOffset" : @(bootOffset),
     @"NativeBootTimestamp" : @(nativeBoot),
     @"NativeBootSessionUUID" : nativeBootUUID,

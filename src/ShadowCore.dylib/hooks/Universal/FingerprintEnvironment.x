@@ -1,10 +1,13 @@
 #import "UniversalHooks.h"
 #import "../../policy/FingerprintEnvironment.h"
+#import "../../policy/FingerprintStorage.h"
+#import <Shadow/FingerprintBattery.h>
 #import <UIKit/UIKit.h>
 #include <stdlib.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <string.h>
+#include <pthread.h>
 
 static unsigned shdw_environment_scheduled;
 static unsigned shdw_environment_requested;
@@ -23,9 +26,44 @@ static SHDWFingerprintEnvironment shdw_environment_snapshot(void) {
     static SHDWFingerprintEnvironment value;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        value = SHDWFingerprintEnvironmentSample(arc4random_uniform(450001), arc4random_uniform(81));
+        value = SHDWFingerprintEnvironmentSample(arc4random_uniform(450001));
     });
     return value;
+}
+
+static double shdw_environment_battery_coefficient(void) {
+    static double coefficient;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SHADOW_INTERNAL_SCOPE {
+            coefficient = SHDWFingerprintBatteryCoefficientForData(
+                SHDWFingerprintData(NSBundle.mainBundle.bundleIdentifier));
+        }
+    });
+    return coefficient;
+}
+
+static float shdw_environment_battery_value(id device) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static SHDWFingerprintBattery battery;
+    double coefficient = shdw_environment_battery_coefficient();
+    pthread_mutex_lock(&lock);
+    float current = -1.0f;
+    if(__atomic_load_n(&shdw_environment_batteryLevel_state, __ATOMIC_ACQUIRE) >= 2)
+        current = shdw_environment_native_batteryLevel(device, @selector(batteryLevel));
+    float value = SHDWFingerprintBatteryUpdate(&battery, coefficient, current);
+    pthread_mutex_unlock(&lock);
+    return value;
+}
+
+static void shdw_environment_battery_prepare(void) {
+    static dispatch_once_t once;
+    if(__atomic_load_n(&shdw_environment_batteryLevel_state, __ATOMIC_ACQUIRE) < 2) return;
+    dispatch_once(&once, ^{
+        UIDevice *device = [UIDevice currentDevice];
+        [device setBatteryMonitoringEnabled:YES];
+        (void)shdw_environment_battery_value(device);
+    });
 }
 
 static BOOL shdw_environment_has_getter(Class cls, SEL selector, const char *type) {
@@ -44,19 +82,20 @@ static CGFloat shdw_environment_brightness(id self, SEL selector) {
 
 static float shdw_environment_batteryLevel(id self, SEL selector) {
     const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-    if(shdw_fingerprint_app_caller(caller)) return shdw_environment_snapshot().batteryPercent / 100.0f;
+    if(shdw_fingerprint_app_caller(caller)) return shdw_environment_battery_value(self);
     return shdw_environment_native_batteryLevel(self, selector);
 }
 
 static UIDeviceBatteryState shdw_environment_batteryState(id self, SEL selector) {
-    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-    if(shdw_fingerprint_app_caller(caller)) return UIDeviceBatteryStateUnplugged;
     return shdw_environment_native_batteryState(self, selector);
 }
 
 static BOOL shdw_environment_isLowPowerModeEnabled(id self, SEL selector) {
     const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-    if(shdw_fingerprint_app_caller(caller)) return SHDWFingerprintEnvironmentLowPower(shdw_environment_snapshot());
+    if(shdw_fingerprint_app_caller(caller)) {
+        float level = shdw_environment_battery_value([UIDevice currentDevice]);
+        if(level >= 0.0f) return level < 0.30f;
+    }
     return shdw_environment_native_isLowPowerModeEnabled(self, selector);
 }
 
@@ -89,6 +128,7 @@ static void shdw_environment_install_ready(SHDWHookSession *hooks) {
         shdw_environment_install(hooks, deviceClass, @selector(batteryLevel), @encode(float),
             (IMP)shdw_environment_batteryLevel, (IMP *)&shdw_environment_native_batteryLevel,
             &shdw_environment_batteryLevel_state);
+        shdw_environment_battery_prepare();
         shdw_environment_install(hooks, deviceClass, @selector(batteryState), @encode(UIDeviceBatteryState),
             (IMP)shdw_environment_batteryState, (IMP *)&shdw_environment_native_batteryState,
             &shdw_environment_batteryState_state);

@@ -2,6 +2,8 @@
 from pathlib import Path
 import subprocess
 import struct
+import hashlib
+import hmac
 import sys
 import tempfile
 
@@ -39,6 +41,8 @@ production = environment[environment.index("static unsigned"):]
 production = production.replace("backtrace(", "test_backtrace(").replace("dladdr(", "test_dladdr(")
 production = production.replace('objc_getClass("UIScreen")', 'fixture_get_class("FixtureScreen")')
 production = production.replace('objc_getClass("UIDevice")', 'fixture_get_class("FixtureDevice")')
+production = production.replace("[UIDevice currentDevice]", "fixture_device()")
+production = production.replace("UIDevice *device", "id device")
 production = production.replace("object_getClass(NSProcessInfo.processInfo)", 'fixture_get_class("FixtureProcessInfo")')
 assert "%hook" not in environment and "%init" not in environment
 assert "[hooks hookMessageInClass:cls withSelector:selector" in environment
@@ -49,9 +53,11 @@ source = r'''
 #import <objc/message.h>
 #include <dlfcn.h>
 #import "FingerprintEnvironment.h"
+#import <Shadow/FingerprintBattery.h>
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
+#include <pthread.h>
 typedef NS_ENUM(NSInteger, UIDeviceBatteryState) {
     UIDeviceBatteryStateUnknown, UIDeviceBatteryStateUnplugged,
     UIDeviceBatteryStateCharging, UIDeviceBatteryStateFull
@@ -73,13 +79,19 @@ static int test_dladdr(const void *address, Dl_info *info) {
 }
 static unsigned internalDepth, installations, nativeCalls;
 static const void *fakeCaller=(void *)1;
-static uint32_t brightnessDraw, batteryDraw;
+static uint32_t brightnessDraw;
+static NSDictionary *profile;
+static unsigned profileReads;
+static void leave_internal(BOOL *active) { (void)active;internalDepth--; }
+#define SHADOW_INTERNAL_SCOPE for(BOOL active __attribute__((cleanup(leave_internal)))=(internalDepth++,YES);active;active=NO)
+static NSDictionary *SHDWFingerprintData(NSString *bundle) {
+    (void)bundle; assert(internalDepth);profileReads++;return profile;
+}
 static unsigned randomCalls;
 static uint32_t test_random_uniform(uint32_t bound) {
     unsigned call=__atomic_fetch_add(&randomCalls,1,__ATOMIC_RELAXED);
-    assert(call<2);
-    assert(bound == (call==0 ? 450001 : 81));
-    return call==0 ? brightnessDraw : batteryDraw;
+    assert(call==0 && bound==450001);
+    return brightnessDraw;
 }
 #define arc4random_uniform test_random_uniform
 #define __builtin_return_address(n) fakeCaller
@@ -94,8 +106,23 @@ static SHDWHookSession *SHDWHookSessionSetCurrent(SHDWHookSession *session) {
     SHDWHookSession *previous=currentSession; currentSession=session; return previous;
 }
 static CGFloat value_brightness(id self,SEL cmd) { (void)self;(void)cmd; nativeCalls++;return 0.99; }
-static float value_batteryLevel(id self,SEL cmd) { (void)self;(void)cmd; nativeCalls++;return -1; }
-static UIDeviceBatteryState value_batteryState(id self,SEL cmd) { (void)self;(void)cmd; nativeCalls++;return UIDeviceBatteryStateFull; }
+static float nativeBattery=0.60f;
+static BOOL monitoring;
+@interface NSObject (FixtureMonitoring)
+- (void)setBatteryMonitoringEnabled:(BOOL)value;
+@end
+@implementation NSObject (FixtureMonitoring)
+- (void)setBatteryMonitoringEnabled:(BOOL)value { monitoring=value; }
+@end
+static id fixture_device(void) { return [objc_getClass("FixtureDevice") new]; }
+static float value_batteryLevel(id self,SEL cmd) {
+    (void)self;(void)cmd;__atomic_fetch_add(&nativeCalls,1,__ATOMIC_RELAXED);
+    return monitoring ? nativeBattery : -1.0f;
+}
+static UIDeviceBatteryState nativeState=UIDeviceBatteryStateFull;
+static UIDeviceBatteryState value_batteryState(id self,SEL cmd) {
+    (void)self;(void)cmd;__atomic_fetch_add(&nativeCalls,1,__ATOMIC_RELAXED);return nativeState;
+}
 static BOOL value_isLowPowerModeEnabled(id self,SEL cmd) { (void)self;(void)cmd; nativeCalls++;return YES; }
 static NSProcessInfoThermalState value_thermalState(id self,SEL cmd) { (void)self;(void)cmd; nativeCalls++;return NSProcessInfoThermalStateCritical; }
 static Class register_class(const char *name) {
@@ -158,12 +185,36 @@ static NSInteger thermal(id object) {return ((NSInteger(*)(id,SEL))objc_msgSend)
 static void verify_native(id screen,id device,id process) {
     unsigned before=nativeCalls;
     assert(fabs(brightness(screen)-0.99)<1e-8);
-    assert(battery(device)==-1 && state(device)==UIDeviceBatteryStateFull);
+    assert(battery(device)==nativeBattery && state(device)==nativeState);
     assert(lowPower(process)==YES && thermal(process)==NSProcessInfoThermalStateCritical);
     assert(nativeCalls==before+5);
 }
 int main(int argc,char **argv) {@autoreleasepool {
-    assert(argc==3 || argc==4);brightnessDraw=(uint32_t)strtoul(argv[1],NULL,10);batteryDraw=(uint32_t)strtoul(argv[2],NULL,10);
+    assert(argc==3 || argc==4);brightnessDraw=(uint32_t)strtoul(argv[1],NULL,10);
+    unsigned char seed[32];for(unsigned i=0;i<32;i++)seed[i]=(unsigned char)i;
+    NSData *seedData=[NSData dataWithBytes:seed length:sizeof(seed)];
+    NSDictionary *legacyProfile=@{@"InterfaceSeed":seedData};
+    double fallback=SHDWFingerprintBatteryCoefficientForData(legacyProfile);
+    assert(isfinite(fallback) && fallback>=-0.6 && fallback<=0.6);
+    for(id invalid in @[@"0.4",NSNull.null,@YES,@NO,@(-0.600001),@0.600001,@(-0.8),@0.8,@(NAN),@(INFINITY)]) {
+        assert(SHDWFingerprintBatteryCoefficientForData(@{@"InterfaceSeed":seedData,
+            @"BatteryCurveCoefficient":invalid})==fallback);
+    }
+    for(NSNumber *valid in @[@(-0.6),@0,@0.4,@0.6]) {
+        assert(SHDWFingerprintBatteryCoefficientForData(@{@"InterfaceSeed":seedData,
+            @"BatteryCurveCoefficient":valid})==valid.doubleValue);
+    }
+    assert(SHDWFingerprintBatteryCoefficientForData(nil)==0);
+    assert(SHDWFingerprintBatteryCoefficientForData(@"bad")==0);
+    assert(SHDWFingerprintBatteryCoefficientForData(@{})==0);
+    assert(SHDWFingerprintBatteryCoefficientForData(@{@"InterfaceSeed":@"bad"})==0);
+    assert(SHDWFingerprintBatteryCoefficientForSeed([NSData data])==0);
+    assert(SHDWFingerprintBatteryCoefficientForData(@{@"BatteryCurveCoefficient":@0.4})==0.4);
+    BOOL unknown=!strcmp(argv[2],"unknown");
+    profile=!strcmp(argv[2],"legacy") ? @{@"InterfaceSeed":seedData} :
+        @{@"InterfaceSeed":seedData,@"BatteryCurveCoefficient":@(unknown ? 0 : strtod(argv[2],NULL))};
+    double coefficient=SHDWFingerprintBatteryCoefficientForData(profile);
+    if(unknown) nativeBattery=-1;
     if(argc==4) {
         Class screenClass=register_class("FixtureScreen");
         add_getter(screenClass,@selector(brightness),(IMP)value_brightness,@encode(CGFloat));
@@ -178,27 +229,51 @@ int main(int argc,char **argv) {@autoreleasepool {
         appMainFrame=YES;
         shdw_universal_fingerprint_environment_dlopen_completed(session);
         directInstallation=NO;
-        SHDWFingerprintEnvironment expected=SHDWFingerprintEnvironmentSample(brightnessDraw,batteryDraw);
-        assert(brightness(screen)==(CGFloat)expected.brightness && randomCalls==2);
+        SHDWFingerprintEnvironment expected=SHDWFingerprintEnvironmentSample(brightnessDraw);
+        assert(brightness(screen)==(CGFloat)expected.brightness && randomCalls==1);
         deliver_pending();
         for(unsigned i=0;i<100;i++) assert(brightness(screen)==(CGFloat)expected.brightness);
-        assert(randomCalls==2 && installations==1);
+        assert(randomCalls==1 && installations==1);
         return 0;
     }
     for(unsigned b=0;b<450001;b++) {
-        unsigned p=b%81;
-        SHDWFingerprintEnvironment sample=SHDWFingerprintEnvironmentSample(b,p);
-        assert(sample.brightness==(350000u+b)/1000000.0f && sample.batteryPercent==10+p);
+        SHDWFingerprintEnvironment sample=SHDWFingerprintEnvironmentSample(b);
+        assert(sample.brightness==(350000u+b)/1000000.0f);
         assert(sample.brightness>=0.35f && sample.brightness<=0.80f);
-        assert(SHDWFingerprintEnvironmentLowPower(sample)==(p<20));
     }
-    SHDWFingerprintEnvironment precise=SHDWFingerprintEnvironmentSample(271947,19);
+    for(int step=-6;step<=6;step++) {
+        double k=step/10.0;
+        SHDWFingerprintBattery tracking={0};
+        float previous=-1;
+        for(unsigned now=0;now<=1000;now++) {
+            float real=now/1000.0f;
+            double reference=(double)real+k*real*(1.0-real);
+            float actual=SHDWFingerprintBatteryUpdate(&tracking,k,real);
+            assert(fabs(actual-reference)<1e-6 && actual>=0 && actual<=1);
+            assert(fabs(actual-real)<=0.150001 && actual>previous);
+            if(now==0 || now==1000) assert(actual==real);
+            else assert(actual>0 && actual<1);
+            previous=actual;
+        }
+    }
+    SHDWFingerprintBattery delayed={0};
+    assert(SHDWFingerprintBatteryUpdate(&delayed,0.4,-1)==-1 && !delayed.hasLevel);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,0.4,NAN)==-1 && !delayed.hasLevel);
+    assert(fabsf(SHDWFingerprintBatteryUpdate(&delayed,0.4,0.50f)-0.60f)<1e-6f);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,0.4,-1)==0.60f);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,0.4,INFINITY)==0.60f);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,-0.6,0.50f)==0.35f);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,0.6,0.50f)==0.65f);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,-5.0/12.0,0.40f)==0.30f);
+    for(NSNumber *invalid in @[@(-0.600001),@0.600001,@(-0.8),@0.8,@(NAN),@(INFINITY)])
+        assert(SHDWFingerprintBatteryUpdate(&delayed,invalid.doubleValue,0.50f)==0.50f);
+    assert(SHDWFingerprintBatteryUpdate(&delayed,0,0.29f)<0.30f);
+    assert(!(SHDWFingerprintBatteryUpdate(&delayed,0,0.30f)<0.30f));
+    SHDWFingerprintEnvironment precise=SHDWFingerprintEnvironmentSample(271947);
     assert(precise.brightness==0.621947f);
     assert(fabs((double)precise.brightness*100-round((double)precise.brightness*100))>0.001);
     char wireBrightness[16];snprintf(wireBrightness,sizeof wireBrightness,"%.2f",(double)precise.brightness);
     assert(!strcmp(wireBrightness,"0.62") && fabs((double)precise.brightness-0.62)>0.001);
-    assert(SHDWFingerprintEnvironmentLowPower((SHDWFingerprintEnvironment){0.5f,29}));
-    assert(!SHDWFingerprintEnvironmentLowPower((SHDWFingerprintEnvironment){0.5f,30}));
     Class processBase=register_class("FixtureProcessInfoBase");
     Class processClass=objc_allocateClassPair(processBase,"FixtureProcessInfo",0);assert(processClass);
     objc_registerClassPair(processClass);
@@ -241,7 +316,7 @@ int main(int argc,char **argv) {@autoreleasepool {
     unsigned completeEnqueues=enqueues;
     shdw_universal_fingerprint_environment_prepare(session);
     assert(installations==5 && currentSession==previous && !pendingBlock && enqueues==completeEnqueues);
-    assert(randomCalls==0 && registryWrites==5);
+    assert(randomCalls==0 && registryWrites==5 && monitoring && profileReads==1);
     assert(shdw_environment_brightness_state==2 && shdw_environment_batteryLevel_state==2);
     assert(shdw_environment_batteryState_state==2 && shdw_environment_isLowPowerModeEnabled_state==2);
     assert(shdw_environment_thermalState_state==2);
@@ -266,23 +341,54 @@ int main(int argc,char **argv) {@autoreleasepool {
     nativeCalls=0;
     assert(!shdw_environment_has_getter(screenClass,@selector(brightness),@encode(float)));
     id screen=[screenClass new],device=[deviceClass new],process=[processClass new];
-    SHDWFingerprintEnvironment expected=SHDWFingerprintEnvironmentSample(brightnessDraw,batteryDraw);
+    SHDWFingerprintEnvironment expected=SHDWFingerprintEnvironmentSample(brightnessDraw);
+    if(unknown) {
+        assert(battery(device)==-1 && lowPower(process)==YES);
+    }
+    nativeBattery=0.65f;
+    float startupLevel=(float)(0.65+coefficient*0.65*0.35);
+    assert(fabsf(battery(device)-startupLevel)<1e-6f);
+    assert(state(device)==nativeState);
+    assert(lowPower(process)==(startupLevel<0.30f));
+    // A running process pins its coefficient even if the source later changes.
+    profile=@{@"BatteryCurveCoefficient":@0.123};
+    nativeBattery=0.60f;
+    float initialLevel=(float)(0.60+coefficient*0.60*0.40);
+    nativeCalls=0;
     dispatch_apply(256,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^(size_t index){
         (void)index;
         @autoreleasepool {
             assert(brightness(screen)==(CGFloat)expected.brightness);
-            assert(fabsf(battery(device)-expected.batteryPercent/100.0f)<1e-6f);
-            assert(state(device)==UIDeviceBatteryStateUnplugged);
-            assert(lowPower(process)==(expected.batteryPercent<30));
+            assert(fabsf(battery(device)-initialLevel)<1e-6f);
+            assert(state(device)==nativeState);
+            assert(lowPower(process)==(initialLevel<0.30f));
             assert(thermal(process)==NSProcessInfoThermalStateNominal);
         }
     });
-    assert(randomCalls==2 && nativeCalls==0);
+    assert(randomCalls==1 && nativeCalls==256*3 && profileReads==1);
+    const float readings[]={0.65f,0.55f,0.30f,0.29f,0.50f,0.0f,1.0f,0.65f,-1.0f,NAN,INFINITY,0.60f};
+    float last=0.60f;
+    for(unsigned i=0;i<sizeof(readings)/sizeof(readings[0]);i++) {
+        nativeBattery=readings[i];
+        if(nativeBattery>=0 && nativeBattery<=1) last=nativeBattery;
+        double reference=(double)last+coefficient*last*(1.0-last);
+        float level=(float)(round(reference*1000000.0)/1000000.0);
+        for(unsigned repeat=0;repeat<10;repeat++) {
+            assert(fabsf(battery(device)-level)<1e-6f);
+            assert(lowPower(process)==(level<0.30f));
+            for(NSInteger value=UIDeviceBatteryStateUnknown;value<=UIDeviceBatteryStateFull;value++) {
+                nativeState=(UIDeviceBatteryState)value;
+                assert(state(device)==value);
+            }
+        }
+    }
+    nativeBattery=0.60f;
     appCaller=NO;verify_native(screen,device,process);appCaller=YES;
     internalDepth=1;verify_native(screen,device,process);internalDepth=0;
     enabled=NO;verify_native(screen,device,process);enabled=YES;
-    assert(randomCalls==2);
-    printf("%.9g %u\n",(double)expected.brightness,expected.batteryPercent);
+    assert(randomCalls==1);
+    assert(profileReads==1);
+    printf("%.9g %.17g\n",(double)expected.brightness,coefficient);
 }}
 '''
 
@@ -293,13 +399,26 @@ with tempfile.TemporaryDirectory(prefix="shadow-environment-") as tmp:
     subprocess.run([
         "xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-framework", "Foundation",
+        "-I", str(root / "src/Shadow.framework/Headers"),
         "-I", str(root / "src/ShadowCore.dylib/policy"), str(src), "-o", str(binary),
     ], check=True)
-    for draws in [(0, 0), (450000, 80), (271947, 19), (271948, 20), (0xFFFFFFFF, 0xFFFFFFFF)]:
-        result = subprocess.check_output([str(binary), *(str(value) for value in draws)], text=True)
-        brightness = struct.unpack("f", struct.pack("f", (350000 + draws[0] % 450001) / 1000000))[0]
-        expected = f"{brightness:.9g} {10 + draws[1] % 81}"
-        assert result.strip() == expected
-        subprocess.run([str(binary), *(str(value) for value in draws), "completion"], check=True)
+    legacy_digest = hmac.new(bytes(range(32)), b"shadow.battery-curve.v1", hashlib.sha256).digest()
+    legacy_k = int.from_bytes(legacy_digest[:4], "big") / 0xFFFFFFFF * 1.2 - 0.6
+    for brightness_draw, saved in [(0, "-0.6"), (450000, "0.6"), (0, "-0.8"),
+                                   (450000, "0.8"), (271947, "0"),
+                                   (271948, "0.4"), (0xFFFFFFFF, "legacy"), (0, "unknown")]:
+        args = [str(binary), str(brightness_draw), saved]
+        result = subprocess.check_output(args, text=True).split()
+        brightness = struct.unpack("f", struct.pack("f", (350000 + brightness_draw % 450001) / 1000000))[0]
+        if saved == "unknown":
+            coefficient = 0
+        elif saved == "legacy" or abs(float(saved)) > 0.6:
+            coefficient = legacy_k
+        else:
+            coefficient = float(saved)
+        assert abs(float(result[0]) - brightness) < 1e-8
+        assert abs(float(result[1]) - coefficient) < 1e-15
+        assert subprocess.check_output(args, text=True).split() == result
+        subprocess.run(args + ["completion"], check=True)
 
-print("fingerprint environment: float32 brightness precision/ranges, 29/30 threshold, concurrent process snapshot, native scope, inherited methods, clean refusal retry, retained-failure terminal state, deferred coalescing, dirty reentrant availability, disabled delivery and late classes passed")
+print("fingerprint environment: bounded monotone curve, 15-point maximum deviation, endpoints, low-power threshold, live real charging states, legacy/restart coefficient, immutable read-only snapshot, concurrent reads, unavailable readings, native scope and installation lifecycle passed")

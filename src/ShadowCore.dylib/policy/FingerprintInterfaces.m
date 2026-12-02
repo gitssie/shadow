@@ -1,74 +1,84 @@
 #import "FingerprintInterfaces.h"
 #import "FingerprintStorage.h"
 #include <CommonCrypto/CommonHMAC.h>
+#include <errno.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
 static NSData *shdw_interface_seed(NSString *bundleID) {
-    return SHDWFingerprintData(bundleID)[@"InterfaceSeed"];
+    id seed = SHDWFingerprintData(bundleID)[@"InterfaceSeed"];
+    return [seed isKindOfClass:NSData.class] && [seed length] == 32 ? seed : nil;
 }
 
-static void shdw_interface_digest(NSData *seed, unsigned char domain,
+static void shdw_interface_digest(NSData *seed, unsigned char family,
     const void *bytes, size_t length, unsigned char output[32]) {
+    static const char label[] = "network-address-v1";
     CCHmacContext context;
     CCHmacInit(&context, kCCHmacAlgSHA256, seed.bytes, seed.length);
-    CCHmacUpdate(&context, &domain, sizeof(domain));
+    CCHmacUpdate(&context, label, sizeof(label) - 1);
+    CCHmacUpdate(&context, &family, sizeof(family));
     CCHmacUpdate(&context, bytes, length);
     CCHmacFinal(&context, output);
 }
 
-static uint32_t shdw_interface_v4(NSData *seed, uint32_t address, uint32_t mask) {
-    uint32_t fixed, fixedMask;
-    if((address & 0xff000000) == 0x0a000000) { fixed = 0x0a000000; fixedMask = 0xff000000; }
-    else if((address & 0xfff00000) == 0xac100000) { fixed = 0xac100000; fixedMask = 0xfff00000; }
-    else if((address & 0xffff0000) == 0xc0a80000) { fixed = 0xc0a80000; fixedMask = 0xffff0000; }
-    else if((address & 0xffff0000) == 0xa9fe0000) { fixed = 0xa9fe0000; fixedMask = 0xffff0000; }
-    else { fixed = 0x64400000; fixedMask = 0xffc00000; }
-    unsigned char digest[32];
-    uint32_t network = htonl(address & mask), input = htonl(address);
-    shdw_interface_digest(seed, 4, &network, sizeof(network), digest);
-    uint32_t networkBits;
-    memcpy(&networkBits, digest, sizeof(networkBits));
-    networkBits = ntohl(networkBits);
-    shdw_interface_digest(seed, 5, &input, sizeof(input), digest);
-    uint32_t hostBits;
-    memcpy(&hostBits, digest, sizeof(hostBits));
-    hostBits = ntohl(hostBits);
-    uint32_t hostMask = ~mask & ~fixedMask;
-    hostBits &= hostMask;
-    if(hostMask > 1 && (hostBits == 0 || hostBits == hostMask)) hostBits ^= 1;
-    uint32_t result = fixed | (networkBits & mask & ~fixedMask) | hostBits;
-    if(fixed == 0xa9fe0000 && ((result & 0xff00) == 0 || (result & 0xff00) == 0xff00))
-        result = (result & ~0xff00U) | 0x0100;
-    return result;
-}
-
-static BOOL shdw_interface_v4_visible(uint32_t address) {
-    return address == 0 || address == UINT32_MAX || (address & 0xff000000) == 0x7f000000 ||
-        (address & 0xff000000) == 0x0a000000 || (address & 0xfff00000) == 0xac100000 ||
-        (address & 0xffff0000) == 0xc0a80000 || (address & 0xffff0000) == 0xa9fe0000 ||
-        (address & 0xffc00000) == 0x64400000 || (address & 0xf0000000) == 0xe0000000;
-}
-
-static BOOL shdw_interface_v4_private(uint32_t address) {
+static BOOL shdw_interface_v4_unicast(uint32_t address) {
     return address && address != UINT32_MAX && (address & 0xff000000) != 0x7f000000 &&
-        (address & 0xf0000000) != 0xe0000000 && shdw_interface_v4_visible(address);
+        (address & 0xf0000000) != 0xe0000000;
 }
 
-static BOOL shdw_interface_visible(const struct sockaddr *address) {
-    if(!address) return YES;
-    if(address->sa_family == AF_INET && address->sa_len >= sizeof(struct sockaddr_in))
-        return shdw_interface_v4_visible(ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr));
-    if(address->sa_family == AF_INET6 && address->sa_len >= sizeof(struct sockaddr_in6)) {
-        const struct in6_addr *a = &((const struct sockaddr_in6 *)address)->sin6_addr;
-        return IN6_IS_ADDR_UNSPECIFIED(a) || IN6_IS_ADDR_LOOPBACK(a) || IN6_IS_ADDR_LINKLOCAL(a) ||
-            IN6_IS_ADDR_MULTICAST(a) || (a->s6_addr[0] & 0xfe) == 0xfc;
+static uint32_t shdw_interface_v4(NSData *seed, uint32_t address, uint32_t mask) {
+    unsigned char digest[32];
+    uint32_t input = htonl(address);
+    shdw_interface_digest(seed, 4, &input, sizeof(input), digest);
+    if((address & 0xffff0000) == 0xa9fe0000) {
+        uint32_t mapped = 0xa9fe0000 | ((1u + digest[0] % 254u) << 8) | digest[1];
+        if(mapped == address) mapped = (mapped & ~0xffu) | ((mapped + 1u) & 0xffu);
+        return mapped;
     }
-    return YES;
+    uint32_t prefixMask = 0xff000000;
+    if((address & 0xfff00000) == 0xac100000) prefixMask = 0xfff00000;
+    else if((address & 0xffff0000) == 0xc0a80000) prefixMask = 0xffff0000;
+    else if((address & 0xffc00000) == 0x64400000) prefixMask = 0xffc00000;
+    uint32_t hostMask = ~mask & ~prefixMask;
+    if(!hostMask) hostMask = ~prefixMask;
+    uint32_t bits = ((uint32_t)digest[0] << 24) | ((uint32_t)digest[1] << 16) |
+        ((uint32_t)digest[2] << 8) | digest[3];
+    uint32_t host = bits & hostMask;
+    if(hostMask > 1 && (host == 0 || host == hostMask)) host ^= 1;
+    if(host == (address & hostMask)) {
+        host = (host + 1u) & hostMask;
+        if(hostMask > 1 && (host == 0 || host == hostMask)) host = 1;
+        if(host == (address & hostMask)) host = hostMask > 2 ? 2 : 0;
+    }
+    return (address & ~hostMask) | host;
+}
+
+static void shdw_interface_v6(NSData *seed, struct in6_addr *address) {
+    if(IN6_IS_ADDR_LOOPBACK(address) || IN6_IS_ADDR_UNSPECIFIED(address) ||
+       IN6_IS_ADDR_MULTICAST(address)) return;
+    struct in6_addr original = *address, input = original;
+    BOOL linkLocal = IN6_IS_ADDR_LINKLOCAL(&original);
+    if(linkLocal) input.s6_addr[2] = input.s6_addr[3] = 0;
+    unsigned char digest[32];
+    shdw_interface_digest(seed, 6, input.s6_addr, sizeof(input.s6_addr), digest);
+    if(linkLocal) {
+        memset(address->s6_addr, 0, 8);
+        address->s6_addr[0] = 0xfe; address->s6_addr[1] = 0x80;
+        address->s6_addr[2] = original.s6_addr[2];
+        address->s6_addr[3] = original.s6_addr[3];
+    }
+    memcpy(address->s6_addr + 8, digest, 8);
+    static const unsigned char zero[8] = {0};
+    if(!memcmp(address->s6_addr + 8, zero, 8)) address->s6_addr[15] = 1;
+    if(!memcmp(address->s6_addr + 8, original.s6_addr + 8, 8)) {
+        for(int i = 15; i >= 8; i--) if(++address->s6_addr[i]) break;
+        if(!memcmp(address->s6_addr + 8, zero, 8)) address->s6_addr[15] = 1;
+    }
 }
 
 static struct sockaddr *shdw_interface_address_copy(const struct sockaddr *source) {
@@ -89,56 +99,51 @@ static void shdw_interface_list_free(struct ifaddrs *head) {
     }
 }
 
-static void shdw_interface_transform(NSData *seed, struct ifaddrs *node) {
-    struct sockaddr *address = node->ifa_addr;
-    if(!address) return;
-    if(node->ifa_flags & IFF_LOOPBACK) return;
-    if(node->ifa_dstaddr && !shdw_interface_visible(node->ifa_dstaddr)) {
-        free(node->ifa_dstaddr); node->ifa_dstaddr = NULL;
+static uint32_t shdw_interface_v4_mask(const struct sockaddr *netmask) {
+    if(!netmask || (netmask->sa_family != AF_INET && netmask->sa_family != AF_UNSPEC))
+        return 0xffffff00;
+    uint32_t value = 0;
+    size_t offset = offsetof(struct sockaddr_in, sin_addr);
+    if(netmask->sa_len > offset) {
+        size_t length = netmask->sa_len - offset;
+        if(length > sizeof(value)) length = sizeof(value);
+        memcpy(&value, (const unsigned char *)netmask + offset, length);
     }
+    return ntohl(value);
+}
+
+static BOOL shdw_interface_transform(NSData *seed, struct ifaddrs *node) {
+    struct sockaddr *address = node->ifa_addr;
+    if(!address || (node->ifa_flags & IFF_LOOPBACK)) return YES;
     if(address->sa_family == AF_INET && address->sa_len >= sizeof(struct sockaddr_in)) {
+        if(node->ifa_name && !strcmp(node->ifa_name, "en0")) return YES;
         struct sockaddr_in *a = (struct sockaddr_in *)address;
         uint32_t original = ntohl(a->sin_addr.s_addr);
-        if(!shdw_interface_v4_private(original)) return;
-        uint32_t mask = 0xffffff00;
-        if(node->ifa_netmask && node->ifa_netmask->sa_len >= sizeof(struct sockaddr_in))
-            mask = ntohl(((struct sockaddr_in *)node->ifa_netmask)->sin_addr.s_addr);
-        uint32_t mapped = shdw_interface_v4(seed, original, mask);
-        a->sin_addr.s_addr = htonl(mapped);
+        if(!shdw_interface_v4_unicast(original)) return YES;
+        uint32_t mask = shdw_interface_v4_mask(node->ifa_netmask);
+        a->sin_addr.s_addr = htonl(shdw_interface_v4(seed, original, mask));
         if(node->ifa_dstaddr && node->ifa_dstaddr->sa_family == AF_INET &&
            node->ifa_dstaddr->sa_len >= sizeof(struct sockaddr_in)) {
             struct sockaddr_in *peer = (struct sockaddr_in *)node->ifa_dstaddr;
-            if(node->ifa_flags & IFF_BROADCAST) peer->sin_addr.s_addr = htonl((mapped & mask) | ~mask);
-            else if(shdw_interface_v4_private(ntohl(peer->sin_addr.s_addr)))
-                peer->sin_addr.s_addr = htonl(shdw_interface_v4(seed, ntohl(peer->sin_addr.s_addr), mask));
+            if(node->ifa_flags & IFF_BROADCAST)
+                peer->sin_addr.s_addr = htonl((ntohl(a->sin_addr.s_addr) & mask) | ~mask);
+            else if(shdw_interface_v4_unicast(ntohl(peer->sin_addr.s_addr))) {
+                uint32_t peerOriginal = ntohl(peer->sin_addr.s_addr);
+                uint32_t mapped = shdw_interface_v4(seed, peerOriginal, mask);
+                if(peerOriginal != original && mapped == ntohl(a->sin_addr.s_addr)) {
+                    errno = EADDRINUSE;
+                    return NO;
+                }
+                peer->sin_addr.s_addr = htonl(mapped);
+            }
         }
     } else if(address->sa_family == AF_INET6 && address->sa_len >= sizeof(struct sockaddr_in6)) {
-        struct sockaddr_in6 *a = (struct sockaddr_in6 *)address;
-        if(IN6_IS_ADDR_LOOPBACK(&a->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&a->sin6_addr) ||
-           IN6_IS_ADDR_MULTICAST(&a->sin6_addr)) return;
-        unsigned char digest[32], original[16], mask[16], network[16];
-        BOOL linkLocal = IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr);
-        memcpy(original, a->sin6_addr.s6_addr, sizeof(original));
-        memset(mask, 0, sizeof(mask)); memset(mask, 0xff, 8);
-        if(node->ifa_netmask && node->ifa_netmask->sa_len >= sizeof(struct sockaddr_in6))
-            memcpy(mask, ((struct sockaddr_in6 *)node->ifa_netmask)->sin6_addr.s6_addr, sizeof(mask));
-        for(unsigned i = 0; i < 16; i++) network[i] = original[i] & mask[i];
-        shdw_interface_digest(seed, 6, network, sizeof(network), digest);
-        for(unsigned i = 0; i < 16; i++) a->sin6_addr.s6_addr[i] = digest[i] & mask[i];
-        shdw_interface_digest(seed, 7, original, sizeof(original), digest);
-        for(unsigned i = 0; i < 16; i++) a->sin6_addr.s6_addr[i] |= digest[i] & ~mask[i];
-        if(linkLocal) {
-            memset(a->sin6_addr.s6_addr, 0, 8);
-            a->sin6_addr.s6_addr[0] = 0xfe; a->sin6_addr.s6_addr[1] = 0x80;
-            a->sin6_addr.s6_addr[2] = original[2]; a->sin6_addr.s6_addr[3] = original[3];
-            if(!memcmp(a->sin6_addr.s6_addr + 8, "\0\0\0\0\0\0\0\0", 8)) a->sin6_addr.s6_addr[15] = 1;
-        } else a->sin6_addr.s6_addr[0] = 0xfd;
+        shdw_interface_v6(seed, &((struct sockaddr_in6 *)address)->sin6_addr);
         if(node->ifa_dstaddr && node->ifa_dstaddr->sa_family == AF_INET6 &&
-           node->ifa_dstaddr->sa_len >= sizeof(struct sockaddr_in6)) {
-            struct ifaddrs peer = {.ifa_addr = node->ifa_dstaddr, .ifa_netmask = node->ifa_netmask};
-            shdw_interface_transform(seed, &peer);
-        }
+           node->ifa_dstaddr->sa_len >= sizeof(struct sockaddr_in6))
+            shdw_interface_v6(seed, &((struct sockaddr_in6 *)node->ifa_dstaddr)->sin6_addr);
     }
+    return YES;
 }
 
 typedef struct shdw_interface_owned {
@@ -148,14 +153,31 @@ typedef struct shdw_interface_owned {
 static shdw_interface_owned *shdw_interface_owned_lists;
 static pthread_mutex_t shdw_interface_owned_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static BOOL shdw_interface_link_local_v4(const struct sockaddr *address) {
+    if(!address || address->sa_family != AF_INET ||
+       address->sa_len < offsetof(struct sockaddr_in, sin_addr) + sizeof(struct in_addr)) return NO;
+    return (ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr) & 0xffff0000) == 0xa9fe0000;
+}
+
+static BOOL shdw_interface_hidden(const struct ifaddrs *source, const struct ifaddrs *item) {
+    if(shdw_interface_link_local_v4(item->ifa_addr)) return YES;
+    if(!item->ifa_name) return NO;
+    for(const struct ifaddrs *other = source; other; other = other->ifa_next) {
+        if(other->ifa_name && !strcmp(item->ifa_name, other->ifa_name) &&
+           shdw_interface_link_local_v4(other->ifa_addr)) return YES;
+    }
+    return NO;
+}
+
 BOOL SHDWFingerprintCopyInterfaces(NSString *bundleID, const struct ifaddrs *source,
                                   struct ifaddrs **result) {
-    if(!bundleID.length || !result) return NO;
+    if(!bundleID.length || !result) { errno = EINVAL; return NO; }
     NSData *seed = shdw_interface_seed(bundleID);
-    if(seed.length != 32) return NO;
+    if(seed.length != 32) { errno = ENOENT; return NO; }
+    int error = ENOMEM;
     struct ifaddrs *head = NULL, **tail = &head;
     for(const struct ifaddrs *item = source; item; item = item->ifa_next) {
-        if(!(item->ifa_flags & IFF_LOOPBACK) && !shdw_interface_visible(item->ifa_addr)) continue;
+        if(shdw_interface_hidden(source, item)) continue;
         struct ifaddrs *copy = calloc(1, sizeof(*copy));
         if(!copy) goto failure;
         *tail = copy; tail = &copy->ifa_next;
@@ -165,12 +187,18 @@ BOOL SHDWFingerprintCopyInterfaces(NSString *bundleID, const struct ifaddrs *sou
         if(item->ifa_netmask && !(copy->ifa_netmask = shdw_interface_address_copy(item->ifa_netmask))) goto failure;
         if(item->ifa_dstaddr && !(copy->ifa_dstaddr = shdw_interface_address_copy(item->ifa_dstaddr))) goto failure;
         if(item->ifa_data) {
-            if(!item->ifa_addr || item->ifa_addr->sa_family != AF_LINK) goto failure;
+            if(!item->ifa_addr || item->ifa_addr->sa_family != AF_LINK) {
+                error = EPROTO;
+                goto failure;
+            }
             copy->ifa_data = malloc(sizeof(struct if_data));
             if(!copy->ifa_data) goto failure;
             memcpy(copy->ifa_data, item->ifa_data, sizeof(struct if_data));
         }
-        shdw_interface_transform(seed, copy);
+        if(!shdw_interface_transform(seed, copy)) {
+            error = errno;
+            goto failure;
+        }
     }
     if(head) {
         shdw_interface_owned *owned = malloc(sizeof(*owned));
@@ -184,6 +212,7 @@ BOOL SHDWFingerprintCopyInterfaces(NSString *bundleID, const struct ifaddrs *sou
     return YES;
 failure:
     shdw_interface_list_free(head);
+    errno = error;
     return NO;
 }
 

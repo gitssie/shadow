@@ -188,8 +188,13 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
 
 - (NSDictionary *)configurationForApplication:(NSString *)bundleID {
   id configuration = [self application:bundleID][@"Fingerprint_Config"];
-  return [SHDWFingerprintConfiguration configurationByValidating:configuration error:nil] ?:
-         SHDWFingerprintConfiguration.defaultConfiguration;
+  NSDictionary *validated = [SHDWFingerprintConfiguration configurationByValidating:configuration error:nil];
+  if (validated) return validated;
+  NSMutableDictionary *fallback = [SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
+  NSMutableDictionary *network = [fallback[@"Network"] mutableCopy];
+  network[@"Privacy"] = @NO;
+  fallback[@"Network"] = [network copy];
+  return [fallback copy];
 }
 
 - (BOOL)setConfiguration:(NSDictionary *)configuration forApplication:(NSString *)bundleID error:(NSError **)error {

@@ -6,6 +6,7 @@ __attribute__((visibility("default")))
 + (NSArray<NSString *> *)supportedAdvertisingModes;
 + (NSArray<NSString *> *)supportedRadioTechnologies;
 + (BOOL)usesCurlTransportForConfiguration:(NSDictionary *)configuration;
++ (BOOL)usesNetworkPrivacyForConfiguration:(nullable NSDictionary *)configuration;
 + (nullable NSString *)curlTransportProfileForConfiguration:(NSDictionary *)configuration systemVersion:(nullable NSString *)systemVersion;
 // Region determines language and time zone, including native pass-through.
 + (NSArray<NSString *> *)supportedLocalizationRegions;

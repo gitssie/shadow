@@ -43,6 +43,7 @@
 "Unlock fingerprint before removing application" = "请先解锁指纹，再移除应用";
 
 "Time zone" = "时区";
+"Network privacy" = "网络隐私";
 "Network" = "网络";
 "Receipt interception" = "收据拦截";
 "Use device system" = "使用本机系统";

@@ -1,10 +1,12 @@
 #import "UniversalHooks.h"
 #import "../../policy/FingerprintInterfaces.h"
+#import "../../policy/FingerprintStorage.h"
+#import <Shadow/FingerprintConfiguration.h>
 
 int (*original_getifaddrs)(struct ifaddrs **);
 static void (*original_fingerprint_freeifaddrs)(struct ifaddrs *);
 static BOOL shdw_fingerprint_interfaces_ready;
-static const BOOL shdw_fingerprint_interface_mapping_enabled = NO;
+static BOOL shdw_fingerprint_interface_mapping_enabled;
 static int (*shdw_fingerprint_native_getifaddrs)(struct ifaddrs **);
 static void (*shdw_fingerprint_native_freeifaddrs)(struct ifaddrs *);
 
@@ -22,6 +24,11 @@ int replaced_getifaddrs(struct ifaddrs **interfaces) {
                     if(SHDWFingerprintCopyInterfaces(bundle, *interfaces, &copy)) {
                         if(*interfaces) (original_fingerprint_freeifaddrs ?: shdw_fingerprint_native_freeifaddrs)(*interfaces);
                         *interfaces = copy;
+                    } else {
+                        saved = errno;
+                        if(*interfaces) (original_fingerprint_freeifaddrs ?: shdw_fingerprint_native_freeifaddrs)(*interfaces);
+                        *interfaces = NULL;
+                        status = -1;
                     }
                 }
             }
@@ -51,6 +58,14 @@ void shdw_universal_fingerprint_interfaces(SHDWHookSession *hooks) {
     if(!original_getifaddrs || !original_fingerprint_freeifaddrs) return;
     shdw_fingerprint_native_getifaddrs = original_getifaddrs;
     shdw_fingerprint_native_freeifaddrs = original_fingerprint_freeifaddrs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SHADOW_INTERNAL_SCOPE {
+            shdw_fingerprint_interface_mapping_enabled =
+                [SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:
+                    SHDWFingerprintConfig(NSBundle.mainBundle.bundleIdentifier)];
+        }
+    });
     if(!shdw_fingerprint_interface_mapping_enabled) return;
     BOOL release = [hooks hookRebindSymbol:@"freeifaddrs" withReplacement:shdw_fingerprint_freeifaddrs
         outOldPtr:(void **)&original_fingerprint_freeifaddrs];

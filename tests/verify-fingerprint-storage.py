@@ -48,6 +48,7 @@ source = r'''
 #import <Shadow/FingerprintState.h>
 #import <Shadow/FingerprintVolumeTime.h>
 #import <Shadow/FingerprintAdvertising.h>
+#import <Shadow/FingerprintBattery.h>
 #import <Shadow/FingerprintOwner.h>
 #import "GPSLookup.h"
 #include <assert.h>
@@ -163,6 +164,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
             maximumEntropy = i;
             NSDictionary *edge = SHDWNewFingerprintData();
             assert(SHDWValidFingerprintData(edge));
+            assert([edge[@"BatteryCurveCoefficient"] isKindOfClass:NSNumber.class]);
+            assert([edge[@"BatteryCurveCoefficient"] doubleValue] ==
+                   SHDWFingerprintBatteryCoefficientForSeed(edge[@"InterfaceSeed"]));
+            assert([edge[@"BatteryCurveCoefficient"] doubleValue] >= -0.6 &&
+                   [edge[@"BatteryCurveCoefficient"] doubleValue] <= 0.6);
             assert([edge[@"BootTimeOffset"] longLongValue] == (i ? 86400 : -86400));
         }
         maximumEntropy = NO;
@@ -176,6 +182,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
         NSDictionary *a = SHDWFingerprintData(@"a.app");
         NSDictionary *b = SHDWFingerprintData(@"b.app");
         assert(SHDWValidFingerprintData(a) && SHDWValidFingerprintData(b) && ![a isEqual:b]);
+        assert([a[@"BatteryCurveCoefficient"] isKindOfClass:NSNumber.class]);
+        assert([a[@"BatteryCurveCoefficient"] doubleValue]==SHDWFingerprintBatteryCoefficientForData(a));
+        assert([b[@"BatteryCurveCoefficient"] doubleValue]==SHDWFingerprintBatteryCoefficientForSeed(b[@"InterfaceSeed"]));
         assert(!a[@"ActivationTimestamp"] && !b[@"ActivationTimestamp"]);
         assert([a[@"VendorIdentifier"] isEqual:[[NSUUID alloc] initWithUUIDString:a[@"VendorIdentifier"]].UUIDString]);
         assert(![a[@"VendorIdentifier"] isEqual:b[@"VendorIdentifier"]]);
@@ -250,6 +259,24 @@ int main(int argc, const char **argv) { @autoreleasepool {
         assert(SHDWValidFingerprintData([sharedSettings fingerprintDataForIdentifier:@"bad.app"]));
         assert([store.values[@"bad.app"][@"App_Disabled"] boolValue]);
         assert([store synchronize]);
+    } else if([phase isEqual:@"battery-legacy"]) {
+        NSMutableDictionary *legacy=[store.values[@"b.app"][@"Fingerprint_Data"] mutableCopy];
+        [legacy removeObjectForKey:@"BatteryCurveCoefficient"];
+        double coefficient=SHDWFingerprintBatteryCoefficientForSeed(legacy[@"InterfaceSeed"]);
+        assert(SHDWValidFingerprintData(legacy));
+        NSDictionary *guarded=@{@"Fingerprint_Data":legacy,@"Fingerprint_Locked":@YES};
+        store.values[@"battery.legacy"] = guarded;
+        assert([store synchronize]);
+        NSData *before=[NSData dataWithContentsOfFile:path];
+        NSDictionary *snapshot=SHDWFingerprintData(@"battery.legacy");
+        assert(snapshot && !snapshot[@"BatteryCurveCoefficient"]);
+        assert(SHDWFingerprintBatteryCoefficientForData(snapshot)==coefficient);
+        assert([store.values[@"battery.legacy"] isEqual:guarded]);
+        assert([[NSData dataWithContentsOfFile:path] isEqual:before]);
+        // Materializing the derived value later must preserve behavior.
+        NSMutableDictionary *materialized=[legacy mutableCopy];
+        materialized[@"BatteryCurveCoefficient"]=@(coefficient);
+        assert(SHDWFingerprintBatteryCoefficientForData(materialized)==coefficient);
     } else if([phase isEqual:@"vendor-migrate"]) {
         NSDictionary *otherApp = [store.values[@"b.app"] copy];
         NSMutableDictionary *legacy = [store.values[@"a.app"][@"Fingerprint_Data"] mutableCopy];
@@ -373,7 +400,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         NSDictionary *corrected = [sharedSettings fingerprintDataForIdentifier:@"a.app"];
         assert(SHDWValidFingerprintData(corrected));
         assert([corrected[@"NativeBootTimestamp"] doubleValue] == nativeBoot);
-        for(NSString *key in @[@"MemoryDelta", @"InterfaceSeed", @"BootTimeOffset", @"BootSessionUUID", @"NativeBootSessionUUID", @"VendorIdentifier"])
+        for(NSString *key in @[@"MemoryDelta", @"InterfaceSeed", @"BatteryCurveCoefficient", @"BootTimeOffset", @"BootSessionUUID", @"NativeBootSessionUUID", @"VendorIdentifier"])
             assert([corrected[key] isEqual:previous[key]]);
         assert([untouched isEqual:store.values[@"b.app"]]);
     } else if([phase isEqual:@"backed-reboot"]) {
@@ -409,7 +436,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         assert([rebooted[@"NativeBootTimestamp"] doubleValue] == nativeBoot);
         assert([rebooted[@"NativeBootSessionUUID"] isEqual:nativeBootUUID]);
         assert(![rebooted[@"BootSessionUUID"] isEqual:previous[@"BootSessionUUID"]]);
-        for(NSString *key in @[@"MemoryDelta", @"InterfaceSeed", @"VendorIdentifier"])
+        for(NSString *key in @[@"MemoryDelta", @"InterfaceSeed", @"BatteryCurveCoefficient", @"VendorIdentifier"])
             assert([rebooted[key] isEqual:previous[key]]);
         double offset = [rebooted[@"BootTimeOffset"] doubleValue];
         assert(offset >= -86400 && offset <= 86400);
@@ -435,5 +462,5 @@ with tempfile.TemporaryDirectory(prefix="shadow-fingerprint-storage-") as tmp:
         "-fsanitize=address,undefined", "-framework", "Foundation", "-I", str(root / "src/Shadow.framework/Headers"), "-I",
         str(root / "src/ShadowCore.dylib/policy"), "-I", str(root / "src/Shadow.framework/Fingerprint"),
         str(root / "src/Shadow.framework/Fingerprint/GPSLookup.m"), str(src), "-o", str(binary)], check=True)
-    for phase in ["seed", "restart", "restart", "vendor-migrate", "vendor-restart", "bounds", "clock", "backed-reboot", "reboot", "fresh"]:
+    for phase in ["seed", "restart", "restart", "battery-legacy", "vendor-migrate", "vendor-restart", "bounds", "clock", "backed-reboot", "reboot", "fresh"]:
         subprocess.run([str(binary), str(prefs), phase], check=True)
