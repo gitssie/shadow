@@ -87,6 +87,41 @@ int main(int argc,const char **argv) {@autoreleasepool {
     firstStore.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return backend.fingerprint[@"data"][@"VendorIdentifier"];};
     Check([firstStore backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;NSMutableDictionary *fresh=[IndexedFP(B,@"GB")mutableCopy];fresh[@"locked"]=@YES;backend.fingerprint=fresh;return @{@"verified":@YES};} error:&error]!=nil,error.localizedDescription);
     page=Page(firstStore,@{});Check([page[@"items"]count]==1&&[page[@"items"][0][@"status"]isEqual:SHDWBackupStatusResetCompleted],@"first backup/reset before any query lost lifecycle status");
+    NSString *businessRoot=[base stringByAppendingPathComponent:@"business-backups"];
+    SHDWAppStateStore *businessStore=[[SHDWAppStateStore alloc]initWithRoot:businessRoot backend:backend error:&error];Check(businessStore!=nil,error.localizedDescription);
+    __block NSString *businessCurrent=A;businessStore.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return businessCurrent;};
+    backend.fingerprint=IndexedFP(A,@"GB");Reset(backend);
+    Check([businessStore backupBundle:BID metadata:@{@"title":@"Business fixture",@"note":@"Snapshot note"} error:&error]!=nil,error.localizedDescription);
+    NSMutableDictionary *businessFiles=[NSMutableDictionary new];for(NSString *name in @[@"manifest.plist",@"data.tar.zst",@"state.tar.zst"])businessFiles[name]=[NSData dataWithContentsOfFile:SnapshotPath(businessRoot,A,name)];
+    NSDictionary *business=@{@"businessStatus":@"ordered",@"orderedAt":@1796364000.5,@"businessNote":@"Business note: waiting for shipment"};
+    Check([businessStore editBusinessBundle:BID idfv:A business:business error:&error],error.localizedDescription);
+    for(NSString *name in businessFiles)Check([businessFiles[name]isEqual:[NSData dataWithContentsOfFile:SnapshotPath(businessRoot,A,name)]],@"business edit changed snapshot bytes");
+    page=Page(businessStore,@{@"businessStatus":@"ordered",@"search":@"waiting for shipment",@"orderedFrom":@1796364000,@"orderedTo":@1796364001,@"sortBy":@"orderedAt"});
+    Check([page[@"total"]isEqual:@1],@"business query did not match state/note/order date");
+    NSDictionary *businessRow=page[@"items"][0];
+    Check([businessRow[@"businessNote"]isEqual:business[@"businessNote"]]&&[businessRow[@"note"]isEqual:@"Snapshot note"],@"business note mixed with snapshot note");
+    Check([businessRow[@"orderedAt"]timeIntervalSince1970]==1796364000.5&&[businessRow[@"businessUpdatedAt"]isKindOfClass:NSDate.class],@"business dates not persisted");
+    NSDate *businessUpdated=businessRow[@"businessUpdatedAt"];
+    Check([businessStore editBundle:BID idfv:A metadata:@{@"title":@"Business renamed",@"note":@"Renamed snapshot note"} error:&error],error.localizedDescription);
+    backend.fingerprint=IndexedFP(A,@"GB");Reset(backend);
+    Check([businessStore backupBundle:BID metadata:nil error:&error]!=nil,error.localizedDescription);
+    page=Page(businessStore,@{});businessRow=page[@"currentSnapshot"];
+    Check([businessRow[@"businessStatus"]isEqual:@"ordered"]&&[businessRow[@"businessNote"]isEqual:business[@"businessNote"]]&&[businessRow[@"orderedAt"]timeIntervalSince1970]==1796364000.5&&[businessRow[@"businessUpdatedAt"]isEqual:businessUpdated],@"replacement backup or rename reset business information");
+    Check([businessRow[@"title"]isEqual:@"Business renamed"]&&[businessRow[@"note"]isEqual:@"Renamed snapshot note"],@"business preservation stopped normal backup metadata update");
+    SHDWAppStateIndex *businessIndex=[[SHDWAppStateIndex alloc]initWithRoot:businessRoot ownerUID:geteuid() ownerGID:getegid() error:&error];Check(businessIndex&&[businessIndex markMigrationRequired:&error],@"mark business index dirty");[businessIndex close];
+    businessRow=Page(businessStore,@{})[@"currentSnapshot"];
+    Check([businessRow[@"businessNote"]isEqual:business[@"businessNote"]]&&[businessRow[@"businessStatus"]isEqual:@"ordered"],@"index reconciliation reset business information");
+    Check([businessStore editBusinessBundle:BID idfv:A business:@{@"businessStatus":@"dead",@"orderedAt":@1796364000.5,@"businessNote":@"Account no longer available"} error:&error],error.localizedDescription);
+    businessRow=Page(businessStore,@{})[@"currentSnapshot"];Check([businessRow[@"businessStatus"]isEqual:@"dead"]&&[businessRow[@"orderedAt"]timeIntervalSince1970]==1796364000.5,@"dead status lost order date");
+    for(NSDictionary *invalid in @[@{},@{@"businessStatus":@"bad",@"businessNote":@""},@{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@YES},@{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@(-1)},@{@"businessStatus":@"ordered",@"businessNote":@"",@"businessUpdatedAt":@1}]){
+        error=nil;Check(![businessStore editBusinessBundle:BID idfv:A business:invalid error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"invalid_request"],@"invalid business payload accepted");
+    }
+    error=nil;Check(![businessStore editBusinessBundle:BID idfv:B business:business error:&error],@"business edit created a phantom snapshot");
+    businessCurrent=B;backend.fingerprint=IndexedFP(B,@"GB");Check([businessStore claimBundle:BID idfv:A error:&error]!=nil,error.localizedDescription);
+    error=nil;Check(![businessStore editBusinessBundle:BID idfv:A business:business error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"ownership_conflict"],@"phone edited RV-controlled business information");
+    Check([businessStore releaseBundle:BID idfv:A error:&error]!=nil,error.localizedDescription);businessCurrent=A;
+    Check([businessStore editBusinessBundle:BID idfv:A business:@{@"businessStatus":@"unset",@"businessNote":@""} error:&error],error.localizedDescription);
+    businessRow=Page(businessStore,@{})[@"currentSnapshot"];Check(!businessRow[@"orderedAt"]&&[businessRow[@"businessNote"]isEqual:@""],@"explicit business clear retained an old date/note");
     method_setImplementation(method,originalPayloadRead);
     puts("app-state index integration: immutable existing backups, one-time identity extraction, paging/search/JSON region, active lookup, validation, edit/claim/delete/restore and missing-source checks, busy gates and unified interrupted/corrupt migration recovery passed");
 }return 0;}

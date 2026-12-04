@@ -9,6 +9,7 @@ HARNESS=r'''
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sqlite3.h>
+#include <math.h>
 // Older iOS JSON1 functions are deterministic but lack SQLITE_INNOCUOUS.
 static void LegacyJSONValid(sqlite3_context *context,int argc,sqlite3_value **values) {
  (void)argc;const void *bytes=sqlite3_value_text(values[0]);int length=sqlite3_value_bytes(values[0]);
@@ -26,6 +27,21 @@ static NSDictionary *Entry(NSString *bundle,NSString *identifier,NSString *title
 }
 int main(int argc,char **argv){@autoreleasepool{
  assert(argc==2);NSString *root=@(argv[1]);assert(!mkdir(root.fileSystemRepresentation,0700));NSError *error=nil;
+ // Additive schema upgrades preserve an existing index without changing its consistency marker.
+ NSString *oldRoot=[root stringByAppendingString:@"-old-schema"];
+ assert(!mkdir(oldRoot.fileSystemRepresentation,0700));NSString *oldIndex=[oldRoot stringByAppendingPathComponent:@".index"];
+ assert(!mkdir(oldIndex.fileSystemRepresentation,0700));NSString *oldPath=[oldIndex stringByAppendingPathComponent:@"backup-index.sqlite"];
+ sqlite3 *oldDatabase=NULL;assert(sqlite3_open(oldPath.fileSystemRepresentation,&oldDatabase)==SQLITE_OK);
+ assert(sqlite3_exec(oldDatabase,"CREATE TABLE backup_entries(bundleID TEXT NOT NULL,idfv TEXT NOT NULL,title TEXT NOT NULL,note TEXT NOT NULL,date REAL NOT NULL,version TEXT NOT NULL,build TEXT NOT NULL,digest TEXT,owner TEXT NOT NULL,size INTEGER NOT NULL,Fingerprint_Data BLOB,Fingerprint_Config TEXT,status TEXT NOT NULL,deleteLocked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(bundleID,idfv)); INSERT INTO backup_entries(bundleID,idfv,title,note,date,version,build,owner,size,status) VALUES('legacy.app','L','legacy name','backup note',12.25,'1','1','phone',42,'backed_up'); PRAGMA user_version=1",NULL,NULL,NULL)==SQLITE_OK);
+ sqlite3_close(oldDatabase);assert(!chmod(oldPath.fileSystemRepresentation,0600));
+ SHDWAppStateIndex *upgraded=[[SHDWAppStateIndex alloc]initWithRoot:oldRoot ownerUID:getuid() ownerGID:getgid() error:&error];assert(upgraded&&!upgraded.requiresMigration);
+ NSDictionary *legacy=[upgraded entryForBundle:@"legacy.app" idfv:@"L" error:&error];
+ assert([legacy[@"title"]isEqual:@"legacy name"]&&[legacy[@"note"]isEqual:@"backup note"]&&[legacy[@"date"]timeIntervalSince1970]==12.25);
+ assert([legacy[@"businessStatus"]isEqual:@"unset"]&&[legacy[@"businessNote"]isEqual:@""]&&!legacy[@"orderedAt"]&&!legacy[@"businessUpdatedAt"]);
+ assert(([upgraded setBusiness:@{@"businessStatus":@"ordered",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:100.125],@"businessNote":@"legacy business"} bundle:@"legacy.app" idfv:@"L" error:&error]));
+ [upgraded close];upgraded=[[SHDWAppStateIndex alloc]initWithRoot:oldRoot ownerUID:getuid() ownerGID:getgid() error:&error];assert(upgraded&&!upgraded.requiresMigration);
+ legacy=[upgraded entryForBundle:@"legacy.app" idfv:@"L" error:&error];assert([legacy[@"businessNote"]isEqual:@"legacy business"]&&[legacy[@"orderedAt"]timeIntervalSince1970]==100.125);[upgraded close];
+
  SHDWAppStateIndex *index=[[SHDWAppStateIndex alloc]initWithRoot:root ownerUID:getuid() ownerGID:getgid() error:&error];if(!index)fprintf(stderr,"%s\n",error.description.UTF8String);assert(index&&!error);
  assert(index.requiresMigration);assert([index beginMigration:&error]);
  NSDictionary *migrationEntry=Entry(@"migration.app",@"M",@"old",@"FR",1);
@@ -40,7 +56,7 @@ int main(int argc,char **argv){@autoreleasepool{
  assert([index beginMigration:&error]);assert(![index markMigrationRequired:NULL]);assert(![index markConsistent:NULL]);[index cancelMigration];
  NSDictionary *a=Entry(@"app.one",@"A",@"été",@"FR",1.25),*b=Entry(@"app.one",@"B",@"Paris",@"FR",2),*c=Entry(@"app.one",@"C",@"London",@"GB",3),*foreign=Entry(@"app.two",@"A",@"other",@"US",4);
  assert(([index replaceEntries:@[a,b,c] forBundle:@"app.one" error:&error]));assert([index upsertEntry:foreign error:&error]);
- NSDictionary *row=[index entryForBundle:@"app.one" idfv:@"A" error:&error];NSMutableDictionary *expected=[a mutableCopy];expected[@"deleteLocked"]=@NO;assert([row isEqual:expected]);
+ NSDictionary *row=[index entryForBundle:@"app.one" idfv:@"A" error:&error];NSMutableDictionary *expected=[a mutableCopy];expected[@"deleteLocked"]=@NO;expected[@"businessStatus"]=@"unset";expected[@"businessNote"]=@"";assert([row isEqual:expected]);
  assert(CFGetTypeID((__bridge CFTypeRef)row[@"deleteLocked"])==CFBooleanGetTypeID());
  NSMutableDictionary *locked=[a mutableCopy];locked[@"deleteLocked"]=@YES;
  assert([index upsertEntry:locked error:NULL]);
@@ -51,6 +67,56 @@ int main(int argc,char **argv){@autoreleasepool{
  for(id invalid in @[@1,@0,@"true",NSNull.null]){locked[@"deleteLocked"]=invalid;assert(![index upsertEntry:locked error:NULL]);}
  locked[@"deleteLocked"]=@NO;assert([index upsertEntry:locked error:NULL]);
  assert([index entryForBundle:@"app.one" idfv:@"A" error:NULL][@"deleteLocked"]==(__bridge id)kCFBooleanFalse);
+ // Business fields are SQLite-only and never supplied by a normal backup upsert.
+ NSDictionary *business=@{@"businessStatus":@"ordered",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:100.125],@"businessNote":@"Dispatch only: waiting for shipment"};
+ assert([index setBusiness:business bundle:@"app.one" idfv:@"A" error:&error]);
+ NSDictionary *businessRow=[index entryForBundle:@"app.one" idfv:@"A" error:&error];
+ assert([businessRow[@"businessStatus"]isEqual:@"ordered"]&&[businessRow[@"orderedAt"]timeIntervalSince1970]==100.125);
+ assert([businessRow[@"businessNote"]isEqual:business[@"businessNote"]]&&[businessRow[@"note"]isEqual:a[@"note"]]);
+ assert([businessRow[@"businessUpdatedAt"]isKindOfClass:NSDate.class]);
+ NSMutableDictionary *rebacked=[a mutableCopy];rebacked[@"businessStatus"]=@"dead";rebacked[@"businessNote"]=@"must not replace";rebacked[@"orderedAt"]=[NSDate dateWithTimeIntervalSince1970:999];
+ rebacked[@"title"]=@"Updated backup";rebacked[@"date"]=[NSDate dateWithTimeIntervalSince1970:50.5];
+ assert([index upsertEntry:rebacked error:&error]);
+ NSMutableDictionary *updatedBackup=[businessRow mutableCopy];updatedBackup[@"title"]=rebacked[@"title"];updatedBackup[@"date"]=rebacked[@"date"];
+ assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:updatedBackup]);
+ assert([index upsertEntry:a error:&error]);
+ assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:businessRow]);
+ assert(([index replaceEntries:@[a,b,c] forBundle:@"app.one" error:&error]));
+ assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:businessRow]);
+ assert([index beginMigration:&error]);assert([index upsertEntry:a error:&error]);assert([index completeMigration:&error]);
+ assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:businessRow]);
+ [index close];index=[[SHDWAppStateIndex alloc]initWithRoot:root ownerUID:getuid() ownerGID:getgid() error:NULL];assert(index);
+ assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:businessRow]);
+ for(id invalid in @[@{},@{@"businessStatus":@"invalid",@"businessNote":@""},@{@"businessStatus":@"ordered",@"businessNote":@1},@{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@100},@{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:0]},@{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:NAN]},@{@"businessStatus":@"ordered",@"businessNote":@"",@"businessUpdatedAt":NSDate.date}])assert(![index setBusiness:invalid bundle:@"app.one" idfv:@"A" error:NULL]);
+ NSString *longNote=[@"x" stringByPaddingToLength:1001 withString:@"x" startingAtIndex:0];
+ assert((![index setBusiness:@{@"businessStatus":@"ordered",@"businessNote":longNote} bundle:@"app.one" idfv:@"A" error:NULL]));
+ assert(![index setBusiness:business bundle:@"app.one" idfv:@"missing" error:NULL]);
+ assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:businessRow]);
+ for(NSString *status in @[@"unset",@"listing",@"listed",@"ordered",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"dead"]){
+  assert(([index setBusiness:@{@"businessStatus":status,@"businessNote":@"",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:200.75]} bundle:@"app.one" idfv:@"B" error:NULL]));
+  assert([[index entryForBundle:@"app.one" idfv:@"B" error:NULL][@"businessStatus"]isEqual:status]);
+ }
+ assert(([index setBusiness:@{@"businessStatus":@"shipped",@"businessNote":@""} bundle:@"app.one" idfv:@"B" error:NULL]));
+ assert(![index entryForBundle:@"app.one" idfv:@"B" error:NULL][@"orderedAt"]);
+ assert(([index setBusiness:@{@"businessStatus":@"shipped",@"businessNote":@"",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:200.75]} bundle:@"app.one" idfv:@"B" error:NULL]));
+ NSDictionary *salePage=[index queryBundle:@"app.one" query:@{@"businessStatus":@"ordered"} currentIDFV:nil error:&error];
+ assert([salePage[@"total"]intValue]==1&&[salePage[@"items"][0][@"idfv"]isEqual:@"A"]);
+ salePage=[index queryBundle:@"app.one" query:@{@"search":@"Dispatch only"} currentIDFV:nil error:&error];assert([salePage[@"total"]intValue]==1);
+ salePage=[index queryBundle:@"app.one" query:@{@"orderedFrom":@100.125,@"orderedTo":@200.75} currentIDFV:nil error:&error];assert([salePage[@"total"]intValue]==1&&[salePage[@"items"][0][@"idfv"]isEqual:@"A"]);
+ for(NSString *order in @[@"asc",@"desc"]){
+  salePage=[index queryBundle:@"app.one" query:@{@"sortBy":@"orderedAt",@"dateOrder":order} currentIDFV:nil error:&error];
+  assert(([[salePage[@"items"]valueForKey:@"idfv"]isEqual:([order isEqual:@"asc"]?@[@"A",@"B",@"C"]:@[@"B",@"A",@"C"])]));
+ }
+ salePage=[index queryBundle:@"app.one" query:@{@"sortBy":@"orderedAt",@"dateOrder":@"desc",@"limit":@1} currentIDFV:@"C" error:&error];assert([salePage[@"items"][0][@"idfv"]isEqual:@"C"]&&[salePage[@"hasMore"]boolValue]);
+ NSDictionary *batchA=Entry(@"business.batch",@"D",@"kept",@"GB",1),*batchB=Entry(@"business.batch",@"E",@"removed",@"GB",2);
+ assert(([index replaceEntries:@[batchA,batchB] forBundle:@"business.batch" error:NULL]));
+ assert([index setBusiness:business bundle:@"business.batch" idfv:@"D" error:NULL]);
+ NSDictionary *kept=[index entryForBundle:@"business.batch" idfv:@"D" error:NULL];
+ assert([index replaceEntries:@[batchA] forBundle:@"business.batch" error:NULL]);
+ assert([[index entryForBundle:@"business.batch" idfv:@"D" error:NULL]isEqual:kept]);
+ assert([index identifiersForBundle:@"business.batch" error:NULL].count==1&&[index entryForBundle:@"business.batch" idfv:@"E" error:NULL].count==0);
+
+
  NSDictionary *page=[index queryBundle:@"app.one" query:@{@"limit":@1} currentIDFV:@"A" error:&error];assert([page[@"total"]intValue]==3&&[page[@"hasMore"]boolValue]);assert([page[@"items"][0][@"idfv"]isEqual:@"A"]);assert(!page[@"items"][0][@"Fingerprint_Data"]);assert(page[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanFalse);
  page=[index queryBundle:@"app.one" query:@{@"limit":@1,@"offset":@1} currentIDFV:@"A" error:&error];assert([page[@"items"][0][@"idfv"]isEqual:@"C"]);
  page=[index queryBundle:@"app.one" query:@{@"dateOrder":@"asc"} currentIDFV:@"C" error:&error];assert(([[page[@"items"]valueForKey:@"idfv"]isEqual:@[@"C",@"A",@"B"]]));
@@ -99,7 +165,7 @@ int main(int argc,char **argv){@autoreleasepool{
  assert(sqlite3_open(path.fileSystemRepresentation,&db)==SQLITE_OK);assert(sqlite3_exec(db,"PRAGMA user_version=999",NULL,NULL,NULL)==SQLITE_OK);sqlite3_close(db);
  assert(![[SHDWAppStateIndex alloc]initWithRoot:root ownerUID:getuid() ownerGID:getgid() rebuildIfCorrupt:YES error:NULL]);
  assert(sqlite3_open(path.fileSystemRepresentation,&db)==SQLITE_OK);assert(sqlite3_prepare_v2(db,"PRAGMA user_version",-1,&s,NULL)==SQLITE_OK);assert(sqlite3_step(s)==SQLITE_ROW&&sqlite3_column_int(s,0)==999);sqlite3_finalize(s);sqlite3_close(db);
- puts("app-state index: plist/JSON roundtrip, region, Unicode/literal search, active-first pagination, isolated CRUD, rollback, status, locks, corruption and symlink checks passed");
+ puts("app-state index: plist/JSON roundtrip, region, Unicode/literal search, active-first pagination, isolated CRUD, rollback, business migration/preservation/filtering, status, locks, corruption and symlink checks passed");
 }}
 '''
 with tempfile.TemporaryDirectory(prefix='shadow-app-state-index-') as directory:

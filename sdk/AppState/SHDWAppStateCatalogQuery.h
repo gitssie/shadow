@@ -2,12 +2,16 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <math.h>
+#import "SHDWAppStateBusiness.h"
 
 static const NSUInteger SHDWAppStateCatalogPageSize = 100;
 static const NSUInteger SHDWAppStateCatalogMaximumPageSize = 200;
 
 static inline NSArray<NSString *> *SHDWAppStateCatalogQueryKeys(void) {
-  return @[ @"search", @"region", @"offset", @"limit", @"refresh", @"dateOrder" ];
+  return @[
+    @"search", @"region", @"offset", @"limit", @"refresh", @"dateOrder",
+    @"businessStatus", @"orderedFrom", @"orderedTo", @"sortBy"
+  ];
 }
 
 // Wire keys and boolean encoding are shared by Manager, SDK and storage.
@@ -55,6 +59,23 @@ static inline NSString *SHDWAppStateCatalogQueryError(id query) {
   id dateOrder = query[@"dateOrder"];
   if (dateOrder && ![@[@"asc", @"desc"] containsObject:dateOrder])
     return @"Invalid backup date order.";
+  id businessStatus = query[@"businessStatus"];
+  if (businessStatus && ![SHDWAppStateBusinessStatuses() containsObject:businessStatus])
+    return @"Invalid backup business status.";
+  id sortBy = query[@"sortBy"];
+  if (sortBy && ![@[@"date", @"orderedAt"] containsObject:sortBy])
+    return @"Invalid backup sort field.";
+  for (NSString *key in @[@"orderedFrom", @"orderedTo"]) {
+    id value = query[key];
+    if (value &&
+        (![value isKindOfClass:NSNumber.class] ||
+         CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+         !isfinite([value doubleValue]) || [value doubleValue] <= 0))
+      return @"Invalid order date filter.";
+  }
+  if (query[@"orderedFrom"] && query[@"orderedTo"] &&
+      [query[@"orderedFrom"] doubleValue] >= [query[@"orderedTo"] doubleValue])
+    return @"Invalid order date range.";
   id refresh = query[@"refresh"];
   if (refresh &&
       (![refresh isKindOfClass:NSNumber.class] ||

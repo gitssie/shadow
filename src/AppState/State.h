@@ -63,6 +63,8 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
 - (nullable NSDictionary *)restoreBundle:(NSString *)bundleID idfv:(NSString *)idfv
                             saveCurrent:(BOOL)saveCurrent error:(NSError **)error;
 - (BOOL)editBundle:(NSString *)bundleID idfv:(NSString *)idfv metadata:(NSDictionary *)metadata error:(NSError **)error;
+// Business fields live only in SQLite; order dates use Unix seconds on input.
+- (BOOL)editBusinessBundle:(NSString *)bundleID idfv:(NSString *)idfv business:(NSDictionary *)business error:(NSError **)error;
 - (BOOL)setDeleteLockedBundle:(NSString *)bundleID idfv:(NSString *)idfv locked:(BOOL)locked error:(NSError **)error;
 - (BOOL)deleteBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error;
 @end

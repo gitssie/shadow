@@ -345,3 +345,34 @@
 "Unable to verify App Store update settings." = "无法验证 App Store 更新设置。";
 "Unexpected update setting arguments." = "更新设置参数无效。";
 "Cannot enter the system update context." = "无法进入系统升级设置环境。";
+
+"Edit business status" = "编辑业务状态";
+"Business status" = "业务状态";
+"Listing" = "上架中";
+"Listed" = "已上架";
+"Order received" = "已出单";
+"Shipped" = "已发货";
+"Awaiting inspection" = "待验货";
+"Withdrawing" = "提款中";
+"Dead account" = "已死号";
+"Order date" = "出单时间";
+"Business note" = "业务备注";
+"Changing status keeps the order date. Turn off the date to clear it." = "切换状态不会覆盖出单时间，关闭开关可清空时间。";
+"Filter backups" = "筛选备份";
+"All statuses" = "全部状态";
+"Orders today" = "今天出单";
+"Orders in the last 7 days" = "近 7 天出单";
+"All order dates" = "全部出单日期";
+"Sort by order date" = "按出单时间排序";
+"Sort by backup date" = "按备份时间排序";
+"Sort backups" = "备份排序";
+
+"Invalid backup business information." = "无效的备份业务信息。";
+"Unknown backup business field." = "未知的备份业务字段。";
+"Invalid backup business status." = "无效的备份业务状态。";
+"Business notes must be 1000 characters or fewer." = "业务备注不能超过 1000 个字符。";
+"Invalid order date." = "无效的出单时间。";
+"Unknown backup business option." = "未知的备份业务选项。";
+"Invalid backup sort field." = "无效的备份排序字段。";
+"Invalid order date filter." = "无效的出单时间筛选。";
+"Invalid order date range." = "无效的出单时间范围。";

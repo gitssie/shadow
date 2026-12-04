@@ -9,6 +9,10 @@ typedef void (^SHDWBackupCompletion)(id _Nullable result, NSError * _Nullable er
 - (void)loadCatalogWithIdentity:(void (^)(NSDictionary * _Nullable catalog, NSError * _Nullable error))completion;
 - (void)loadCatalogForSearch:(NSString *)search region:(nullable NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending
                   completion:(void (^)(NSDictionary * _Nullable page, NSError * _Nullable error))completion;
+- (void)loadCatalogForSearch:(NSString *)search region:(nullable NSString *)region businessStatus:(nullable NSString *)status
+                  orderedFrom:(nullable NSNumber *)from orderedTo:(nullable NSNumber *)to sortByOrderDate:(BOOL)byOrder
+                       offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending
+                   completion:(void (^)(NSDictionary * _Nullable page, NSError * _Nullable error))completion;
 - (void)setDeleteLocked:(BOOL)locked forIDFV:(NSString *)idfv completion:(SHDWBackupCompletion)completion;
 - (void)performAction:(NSString *)action request:(NSDictionary *)request
              progress:(nullable SHDWBackupProgress)progress completion:(SHDWBackupCompletion)completion;

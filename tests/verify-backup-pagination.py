@@ -81,16 +81,19 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @property(copy) void (^operationCompletion)(id, NSError *);
 @property(copy) void (^operationProgress)(NSDictionary *);
 @property NSUInteger offset, requests;
-@property(copy) NSString *search, *region;
+@property(copy) NSString *search, *region, *businessStatus;
+@property(strong) NSNumber *orderedFrom, *orderedTo;
+@property BOOL byOrder;
 @property BOOL refresh, ascending;
 @property BOOL running;
-- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion;
+- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion;
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(void (^)(NSDictionary *))progress completion:(void (^)(id, NSError *))completion;
 - (void)finishPage:(NSDictionary *)page error:(NSError *)error;
 @end
 @implementation Service
-- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion {
+- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion {
     NSCAssert(!self.pageCompletion, @"overlapping requests");
+    self.businessStatus=status; self.orderedFrom=from; self.orderedTo=to; self.byOrder=byOrder;
     self.ascending=ascending; self.region=region; self.search=search; self.offset=offset; self.refresh=refresh; self.requests++; self.pageCompletion=completion;
 }
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(void (^)(NSDictionary *))progress completion:(void (^)(id, NSError *))completion {
@@ -103,10 +106,12 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @end
 @interface Controller : NSObject
 @property(strong) Service *service;
-@property(strong) UIView *regionButton, *searchField, *status, *table, *tableHeight, *selector, *action, *pagingSpinner, *listBackground, *listSpinner, *selected, *emptyIcon, *sortButton;
+@property(strong) UIView *regionButton, *searchField, *status, *table, *tableHeight, *selector, *action, *pagingSpinner, *listBackground, *listSpinner, *selected, *emptyIcon, *sortButton, *businessFilterButton;
 @property(nonatomic,copy) NSArray *catalog, *visibleCatalog;
 @property(copy) NSDictionary *currentBackup;
-@property(copy) NSString *liveIDFV, *regionFilter;
+@property(copy) NSString *liveIDFV, *regionFilter, *businessFilter, *orderDateFilter;
+@property(strong) NSNumber *orderedFrom, *orderedTo;
+@property BOOL sortByOrderDate;
 @property BOOL loading, loadingMore, working, queryPending, catalogFailed, refreshCatalog, reloadPending, restorePending, hasMore, catalogErrorVisible, dateAscending;
 @property NSUInteger loadGeneration, nextOffset;
 - (void)loadCatalog;
@@ -117,6 +122,7 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView;
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView;
 - (void)loadPage:(BOOL)append;
+- (void)updateRelativeOrderDateFilter;
 - (void)updateControls;
 - (NSDictionary *)currentSnapshot;
 - (void)reloadApplications;
@@ -156,7 +162,7 @@ static NSDictionary *Page(NSArray *items, NSUInteger next, BOOL more) {
 }
 static Controller *Fixture(void) {
     Controller *c=[Controller new]; c.service=[Service new];
-    for(NSString *key in @[@"searchField",@"status",@"table",@"tableHeight",@"selector",@"action",@"pagingSpinner",@"listBackground",@"listSpinner",@"selected",@"emptyIcon",@"sortButton"])
+    for(NSString *key in @[@"searchField",@"status",@"table",@"tableHeight",@"selector",@"action",@"pagingSpinner",@"listBackground",@"listSpinner",@"selected",@"emptyIcon",@"sortButton",@"businessFilterButton"])
         [c setValue:[UIView new] forKey:key];
     c.sortButton.image=@"clock";
     c.searchField.text=@""; c.liveIDFV=@"active"; c.selected.bundleIdentifier=@"fixture.app"; c.refreshCatalog=YES;
@@ -262,6 +268,34 @@ int main(void) { @autoreleasepool {
     [s finishPage:Page(@[],0,NO) error:nil];
     [c toggleRegion]; [s finishPage:Page(@[first],1,NO) error:nil];
     Check(!s.region && [s.search isEqual:c.searchField.text] && s.ascending,@"clearing country preserves search and sort");
+    // Business filters and order-date sorting travel together across pages.
+    c.businessFilter=@"ordered"; c.orderedFrom=@1700000000; c.orderedTo=@1800000000; c.sortByOrderDate=YES;
+    [c loadCatalog];
+    Check([s.businessStatus isEqual:@"ordered"] && [s.orderedFrom isEqual:c.orderedFrom] && [s.orderedTo isEqual:c.orderedTo] && s.byOrder && s.offset==0,@"first page carries status, dates and order-date sort");
+    Check(!c.businessFilterButton.enabled,@"business filter is disabled while loading");
+    [s finishPage:Page(@[first],1,YES) error:nil]; [c loadMore];
+    Check([s.businessStatus isEqual:@"ordered"] && [s.orderedFrom isEqual:@1700000000] && [s.orderedTo isEqual:@1800000000] && s.byOrder && s.offset==1,@"next page retains business filters");
+    c.businessFilter=@"dead"; c.orderedFrom=@1750000000;
+    [s finishPage:Page(@[second],2,NO) error:nil];
+    Check(s.offset==0 && [s.businessStatus isEqual:@"dead"] && [s.orderedFrom isEqual:@1750000000] && [c.catalog isEqual:@[first]],@"changed business filter rejects a stale append and restarts at page zero");
+    [s finishPage:Page(@[second],1,NO) error:nil];
+    Check([c.catalog isEqual:@[second]] && c.businessFilterButton.enabled,@"new business query replaces stale results");
+    [c loadCatalog]; c.orderedTo=@1790000000; c.sortByOrderDate=NO;
+    [s finishPage:Page(@[first],1,NO) error:nil];
+    Check(!s.byOrder && [s.orderedTo isEqual:@1790000000] && s.offset==0,@"changed upper bound and date field reject a stale first page");
+    [s finishPage:Page(@[second],1,NO) error:nil];
+    c.businessFilter=nil; c.orderedFrom=nil; c.orderedTo=nil;
+    [c loadCatalog]; [s finishPage:Page(@[first],1,NO) error:nil];
+    Check(!s.businessStatus && !s.orderedFrom && !s.orderedTo && !s.byOrder,@"clearing business filters leaves backup date sorting");
+    c.orderDateFilter=@"today"; c.orderedFrom=@1; c.orderedTo=@2;
+    [c loadCatalog];
+    Check(![s.orderedFrom isEqual:@1] && ![s.orderedTo isEqual:@2] && s.orderedFrom.doubleValue<s.orderedTo.doubleValue,@"fresh query recomputes relative dates instead of reusing stale boundaries");
+    NSNumber *dayStart=s.orderedFrom, *dayEnd=s.orderedTo;
+    [s finishPage:Page(@[first],1,YES) error:nil]; [c loadMore];
+    Check([s.orderedFrom isEqual:dayStart] && [s.orderedTo isEqual:dayEnd],@"appended page keeps the original query date window");
+    [s finishPage:Page(@[second],2,NO) error:nil];
+    c.orderDateFilter=@"all"; [c loadCatalog]; Check(!s.orderedFrom && !s.orderedTo,@"all dates clears relative bounds");
+    [s finishPage:Page(@[first],1,NO) error:nil]; c.orderDateFilter=nil;
     // A restore can change identity after the controller sampled preferences.
     c.liveIDFV=@"previous";
     [c loadCatalog]; [s finishPage:Page(@[first],1,NO) error:nil];
@@ -312,10 +346,19 @@ def main():
         "- (void)setCatalog:", "- (void)toggleDateOrder {", "- (void)toggleRegion {", "- (void)loadCatalog {", "- (void)loadMore {",
         "- (void)loadMoreIfNeeded {", "- (void)scrollViewDidScroll:",
         "- (void)scrollViewWillBeginDragging:",
-        "- (void)loadPage:", "- (NSDictionary *)currentSnapshot",
+        "- (void)updateRelativeOrderDateFilter", "- (void)loadPage:", "- (NSDictionary *)currentSnapshot",
         "- (void)updateControls {", "- (void)perform:",
     ]
-    code = (PRELUDE + "\n".join(method(source, s) for s in signatures)
+    presentation = (ROOT / "src/Shadow.app/Services/BackupPresentation.m").read_text()
+    start = presentation.index("NSDictionary<NSString *, NSNumber *> *SHDWBackupOrderDateBounds(")
+    end = presentation.index("{", start) + 1
+    depth = 1
+    while depth:
+        depth += (presentation[end] == "{") - (presentation[end] == "}")
+        end += 1
+    bounds = presentation[start:end]
+    prelude = PRELUDE.replace("#include <stdlib.h>", "#include <stdlib.h>\n" + bounds)
+    code = (prelude + "\n".join(method(source, s) for s in signatures)
             + RESTORE + method(source, "- (void)notifyCompletion {")
             + method(source, "- (void)close {") + SCENARIOS)
     with tempfile.TemporaryDirectory(prefix="shadow-backup-pagination-") as directory:

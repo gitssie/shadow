@@ -9,13 +9,13 @@ module itself has no UIKit or device-service dependency.
 
 ## Manager search index
 
-Manager uses the helper's `queryCatalog` action for bounded pages, title/note
-substring search and optional configuration-region filtering. The original
+Manager uses the helper's `queryCatalog` action for bounded pages, title/note/business-note
+substring search and optional configuration-region, business-status and order-date filtering. The original
 `catalog` and `externalCatalog` responses remain available. Queries return
 `currentSnapshot` and `restorePending` separately from filtered page items, so
 searching or paging cannot change current-environment action guards.
 
-The derived database is `.index/backup-index.sqlite` under the backup root.
+The database is `.index/backup-index.sqlite` under the backup root.
 It contains one table, `backup_entries`, keyed by `(bundleID, idfv)`. Names and
 meanings follow the existing catalog: `title`, `note`, `date`, `version`, `build`,
 `digest`, `owner`, and `size`. `version`/`build` describe the app; `digest` is the
@@ -26,6 +26,17 @@ its shared constants live in `BackupStatus.h`. `deleteLocked` is a boolean
 projection of the authoritative manifest field, defaulting to false when absent.
 It blocks snapshot deletion only and is independent of `Fingerprint_Locked`;
 index rebuilds restore the projection from each manifest.
+
+`businessStatus`, nullable `orderedAt`, `businessNote`, and nullable
+`businessUpdatedAt` are local business metadata stored only in SQLite. They are
+independent of the backup workflow `status`, snapshot `date`, and snapshot `note`.
+Order and edit dates are Unix seconds in SQLite and `NSDate` values in indexed
+catalog responses. The `editBusiness` action updates the business fields together;
+omitting `orderedAt` clears it. Backup upserts and reconciliation preserve these
+fields on surviving `(bundleID, idfv)` rows. They are not written to manifests or
+transferred by snapshot export/import. Deleting a snapshot deletes its business
+metadata; rebuilding a missing or corrupt database cannot recover it from archives.
+Additive column upgrades are independent of the existing 0/1 consistency marker.
 
 An upgrade migration imports existing snapshots across all apps in one transaction.
 The database version is committed only when that migration completes, so an

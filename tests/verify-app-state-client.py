@@ -43,6 +43,9 @@ else:
     emit({"event":"progress", "progress":{"phase":"fixture"}})
     data = b"x" * (7 * 1024 * 1024) if mode == "large" else b"\x00\xff"
     result = {"data": data, "stdin": action == "importState"}
+    if action == "editBusiness":
+        assert request == {"idfv":"11111111-2222-3333-4444-555555555555", "business":{"businessStatus":"ordered", "businessNote":"Separate business note", "orderedAt":1796364000.5}}
+        result = {"edited": True}
     if action == "queryCatalog":
         assert request == {"search":"Été", "region":"FR", "offset":2, "limit":2, "refresh":True}
         item = {"idfv":"11111111-2222-3333-4444-555555555555", "title":"Été", "note":"voyage", "date":datetime.datetime(2026,1,2), "size":4096, "owner":"phone", "status":"backed_up", "Fingerprint_Config":{"Localization":{"Region":"FR"}}}
@@ -87,6 +90,8 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     value=[client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:SHDWAppStateCatalogQuery(@"Été", @"FR", 2, 2, YES) progress:nil error:&error];
     Check(value && !error && [value[@"items"]count]==1 && [value[@"total"]isEqual:@3] && ![value[@"hasMore"]boolValue],@"paged query response lost");
     Check([value[@"items"][0][@"date"]isKindOfClass:NSDate.class] && [value[@"currentSnapshot"][@"Fingerprint_Config"][@"Localization"][@"Region"]isEqual:@"FR"],@"query metadata types/configuration lost");
+    NSDictionary *businessRequest=@{@"idfv":@"11111111-2222-3333-4444-555555555555",@"business":@{@"businessStatus":@"ordered",@"businessNote":@"Separate business note",@"orderedAt":@1796364000.5}};
+    Check([client invokeAction:@"editBusiness" bundleIdentifier:@"local.fixture.app" request:businessRequest progress:nil error:&error]!=nil,@"business edit rejected by SDK");
     NSUInteger calls=Calls(path);
     for (NSString *action in @[@"unknown",@"state;touch"]) {
         Check(![client invokeAction:action bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error] && error.code==2,@"unsupported action rejected");
@@ -102,6 +107,12 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(![client invokeAction:@"importState" bundleIdentifier:@"local.fixture.app" request:@{@"unsupported":[NSObject new]} progress:nil error:&error] && error.code==2,@"non-plist request rejected without exception");
     for (NSDictionary *query in @[@{@"refresh":@1}, @{@"limit":@0}, @{@"unknown":@YES}]) {
         Check(![client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:query progress:nil error:&error] && error.code==2, @"malformed catalog query rejected by shared validator");
+    }
+    for (NSDictionary *business in @[@{}, @{@"businessStatus":@"invalid",@"businessNote":@""}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@YES}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@(NAN)}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@0}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"unknown":@1}]) {
+        Check(![client invokeAction:@"editBusiness" bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555",@"business":business} progress:nil error:&error] && error.code==2,@"malformed business edit reached helper");
+    }
+    for (NSDictionary *query in @[@{@"businessStatus":@"invalid"},@{@"orderedFrom":@YES},@{@"orderedTo":@(INFINITY)},@{@"orderedFrom":@20,@"orderedTo":@10},@{@"sortBy":@"businessNote"}]) {
+        Check(![client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:query progress:nil error:&error] && error.code==2,@"malformed business query reached helper");
     }
     Check(Calls(path)==calls,@"validation spawned no processes");
     SHDWAppStateClient *production=[[SHDWAppStateClient alloc]initWithHelperPath:path];
@@ -125,6 +136,11 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     calls=Calls(path);start=NSProcessInfo.processInfo.systemUptime;
     Check(![client invokeAction:@"importState" bundleIdentifier:@"local.fixture.app" request:Import(@"timeout") progress:nil error:&error] && error.code==4 && [error.userInfo[@"outcomeUnknown"]boolValue],@"import timeout preserves unknown outcome");
     Check(NSProcessInfo.processInfo.systemUptime-start<3 && Calls(path)==calls+1,@"timeout supervised with no automatic retry");
+    Check([@"timeout" writeToFile:[path stringByAppendingString:@".mode"] atomically:YES encoding:NSUTF8StringEncoding error:NULL], @"business timeout fixture");
+    calls=Calls(path);
+    Check(![client invokeAction:@"editBusiness" bundleIdentifier:@"local.fixture.app" request:businessRequest progress:nil error:&error] && error.code==4 && [error.userInfo[@"outcomeUnknown"]boolValue] && ![error.userInfo[@"stateMayBePartial"]boolValue],@"business edit interruption lost unknown outcome or claimed live-state mutation");
+    Check(Calls(path)==calls+1,@"business edit retried after lost response");
+    Check([NSFileManager.defaultManager removeItemAtPath:[path stringByAppendingString:@".mode"] error:NULL], @"business timeout fixture cleanup");
     puts("shared AppState SDK: bounded stdin, private unlinked input, >8MiB response, validation, caller-thread progress, malformed frames and timeout/no-retry passed");
 } return 0; }
 '''

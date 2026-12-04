@@ -844,6 +844,35 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         return success;
     } @finally { [self finishIndexDirectory:operationDirectory failure:(error ? *error : nil)]; }
 }
+- (BOOL)editBusinessBundle:(NSString *)bundleID idfv:(NSString *)idfv business:(NSDictionary *)business error:(NSError **)error {
+    if (error) *error = nil;
+    NSString *reason = SHDWAppStateBusinessError(business);
+    NSString *canonical = UUIDValue(idfv);
+    if (reason || !BundleValue(bundleID) || !canonical)
+        return FailCode(error, @"invalid_request", reason ?: @"Invalid snapshot identity.");
+    SHDWAppStateIndex *index = nil;
+    SHDWStateDirectory *directory = nil;
+    @try {
+        if (![self checkRoot:error]) return NO;
+        index = [[SHDWAppStateIndex alloc] initWithRoot:self.root ownerUID:self.ownerUID ownerGID:self.ownerGID error:error];
+        if (!index || ![self migrateIndex:index error:error]) return NO;
+        directory = [self directory:bundleID create:NO exclusive:NO missing:NULL error:error];
+        if (!directory) return NO;
+        NSDictionary *pending = [self pending:directory error:error];
+        if (!pending) return NO;
+        if (Same(pending[@"idfv"], canonical))
+            return FailCode(error, @"restore_pending", @"The pending restoration source cannot be edited.");
+        NSDictionary *manifest = [self manifest:bundleID idfv:canonical directory:directory verify:NO error:error];
+        if (!manifest || ![self accessManifest:manifest error:error] || ![self checkDirectory:directory error:error]) return NO;
+        NSMutableDictionary *values = [@{@"businessStatus":business[@"businessStatus"], @"businessNote":business[@"businessNote"]} mutableCopy];
+        if (business[@"orderedAt"])
+            values[@"orderedAt"] = [NSDate dateWithTimeIntervalSince1970:[business[@"orderedAt"] doubleValue]];
+        return [index setBusiness:values bundle:bundleID idfv:canonical error:error];
+    } @finally {
+        [directory releaseLock];
+        [index close];
+    }
+}
 - (BOOL)setDeleteLockedBundle:(NSString *)bundleID idfv:(NSString *)idfv locked:(BOOL)locked error:(NSError **)error {
     SHDWStateDirectory *directory = nil;
     @try {

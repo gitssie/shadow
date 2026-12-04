@@ -60,8 +60,18 @@ static BOOL ValidCurrentIDFV(id value) {
 }
 - (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending
                   completion:(void (^)(NSDictionary *, NSError *))completion {
+    [self loadCatalogForSearch:search region:region businessStatus:nil orderedFrom:nil orderedTo:nil sortByOrderDate:NO offset:offset refresh:refresh ascending:ascending completion:completion];
+}
+- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status
+                  orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder
+                       offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending
+                   completion:(void (^)(NSDictionary *, NSError *))completion {
     NSMutableDictionary *query = [SHDWAppStateCatalogQuery(search, region, offset, SHDWAppStateCatalogPageSize, refresh) mutableCopy];
     query[@"dateOrder"] = ascending ? @"asc" : @"desc";
+    if (status) query[@"businessStatus"] = status;
+    if (from) query[@"orderedFrom"] = from;
+    if (to) query[@"orderedTo"] = to;
+    if (byOrder) query[@"sortBy"] = @"orderedAt";
     [self queryCatalog:query completion:completion];
 }
 - (void)queryCatalog:(NSDictionary *)query completion:(void (^)(NSDictionary *, NSError *))completion {
@@ -88,7 +98,7 @@ static BOOL ValidCurrentIDFV(id value) {
 }
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(SHDWBackupProgress)progress completion:(SHDWBackupCompletion)completion {
     BOOL readOnly = [@[@"catalog", @"queryCatalog", @"recheck"] containsObject:action]; NSError *failure = nil;
-    NSSet *allowed = [NSSet setWithArray:@[@"catalog", @"queryCatalog", @"backup", @"restore", @"edit", @"setDeleteLocked", @"delete", @"recheck"]];
+    NSSet *allowed = [NSSet setWithArray:@[@"catalog", @"queryCatalog", @"backup", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck"]];
     if (![allowed containsObject:action] || !self.bundleIdentifier.length || ![request isKindOfClass:NSDictionary.class]) failure = BackupError(2, @"Invalid backup request.", NO);
     @synchronized(self) {
         if (!failure && self.running) failure = BackupError(7, @"An operation is already running.", NO);

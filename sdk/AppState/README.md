@@ -114,4 +114,17 @@ older installed helpers do not support it. Interrupted mutations are unknown,
 and failures after cleanup begins report possible partial live state. Do not
 replay the mutation after a lost response.
 
-Catalog queries accept optional `dateOrder: "asc" | "desc"` (default `"desc"`). The current IDFV remains first in either order; equal dates use IDFV ascending.
+Catalog queries accept optional `dateOrder: "asc" | "desc"` (default `"desc"`),
+`sortBy: "date" | "orderedAt"` (default `"date"`), `businessStatus`, and
+`orderedFrom`/`orderedTo` Unix seconds (inclusive start, exclusive end).
+The current IDFV remains first; missing order dates sort last after that pin,
+and equal dates use IDFV ascending. Search also matches `businessNote`.
+
+Manager's `editBusiness` action takes `idfv` and a `business` dictionary containing
+`businessStatus`, `businessNote` (at most 1000 characters), and optional positive,
+finite Unix seconds `orderedAt`. The edit replaces these business fields together;
+omitting `orderedAt` clears it. `businessUpdatedAt` is set by storage. Status codes
+are `unset`, `listing`, `listed`, `ordered`, `shipped`, `awaiting_inspection`,
+`withdrawing`, `completed`, and `dead`. The result is `{edited: true}`. These local
+SQLite fields appear in indexed queries; they do not alter snapshot manifests,
+the snapshot note, or the snapshot transfer format.

@@ -345,3 +345,34 @@
 "Unable to verify App Store update settings." = "Unable to verify App Store update settings.";
 "Unexpected update setting arguments." = "Unexpected update setting arguments.";
 "Cannot enter the system update context." = "Cannot enter the system update context.";
+
+"Edit business status" = "Edit business status";
+"Business status" = "Business status";
+"Listing" = "Listing";
+"Listed" = "Listed";
+"Order received" = "Order received";
+"Shipped" = "Shipped";
+"Awaiting inspection" = "Awaiting inspection";
+"Withdrawing" = "Withdrawing";
+"Dead account" = "Dead account";
+"Order date" = "Order date";
+"Business note" = "Business note";
+"Changing status keeps the order date. Turn off the date to clear it." = "Changing status keeps the order date. Turn off the date to clear it.";
+"Filter backups" = "Filter backups";
+"All statuses" = "All statuses";
+"Orders today" = "Orders today";
+"Orders in the last 7 days" = "Orders in the last 7 days";
+"All order dates" = "All order dates";
+"Sort by order date" = "Sort by order date";
+"Sort by backup date" = "Sort by backup date";
+"Sort backups" = "Sort backups";
+
+"Invalid backup business information." = "Invalid backup business information.";
+"Unknown backup business field." = "Unknown backup business field.";
+"Invalid backup business status." = "Invalid backup business status.";
+"Business notes must be 1000 characters or fewer." = "Business notes must be 1000 characters or fewer.";
+"Invalid order date." = "Invalid order date.";
+"Unknown backup business option." = "Unknown backup business option.";
+"Invalid backup sort field." = "Invalid backup sort field.";
+"Invalid order date filter." = "Invalid order date filter.";
+"Invalid order date range." = "Invalid order date range.";

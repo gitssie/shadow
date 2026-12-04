@@ -15,6 +15,19 @@ NSString *SHDWBackupRegionIndicator(NSDictionary *snapshot) {
     NSDictionary *config = Dictionary(snapshot[@"Fingerprint_Config"]);
     return SHDWRegionIndicator(String(Dictionary(config[@"Localization"])[@"Region"]));
 }
+NSString *SHDWBackupBusinessStatusTitle(NSString *status) {
+    NSDictionary *titles = @{@"unset":@"Not set", @"listing":@"Listing", @"listed":@"Listed", @"ordered":@"Order received",
+        @"shipped":@"Shipped", @"awaiting_inspection":@"Awaiting inspection", @"withdrawing":@"Withdrawing",
+        @"completed":@"Completed", @"dead":@"Dead account"};
+    return SHDWLocalizedText(titles[status ?: @"unset"] ?: @"Not set");
+}
+NSDictionary<NSString *, NSNumber *> *SHDWBackupOrderDateBounds(NSString *period, NSDate *date, NSCalendar *calendar) {
+    if (![@[@"today", @"week"] containsObject:period ?: @""]) return @{};
+    NSDate *today = [calendar startOfDayForDate:date];
+    NSDate *start = [period isEqual:@"week"] ? [calendar dateByAddingUnit:NSCalendarUnitDay value:-6 toDate:today options:0] : today;
+    NSDate *end = [calendar dateByAddingUnit:NSCalendarUnitDay value:1 toDate:today options:0];
+    return @{@"orderedFrom":@([start timeIntervalSince1970]), @"orderedTo":@([end timeIntervalSince1970])};
+}
 NSString *SHDWBackupStatusTitle(NSString *status) {
     if (!String(status)) return nil;
     NSDictionary *titles = @{

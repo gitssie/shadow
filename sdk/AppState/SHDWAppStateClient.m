@@ -38,7 +38,7 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
 - (id)invokeAction:(NSString *)action bundleIdentifier:(NSString *)bundleIdentifier request:(NSDictionary *)request progress:(SHDWAppStateClientProgress)progress error:(NSError **)error {
     if (error) *error = nil;
     BOOL external = [@[@"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership"] containsObject:action];
-    NSArray *allowed = @[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"setDeleteLocked", @"delete", @"recheck", @"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership"];
+    NSArray *allowed = @[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck", @"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership"];
     if (![allowed containsObject:action] || ![bundleIdentifier isKindOfClass:NSString.class] || !bundleIdentifier.length ||
         [bundleIdentifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"] invertedSet]].location != NSNotFound ||
         ![request isKindOfClass:NSDictionary.class] || !isfinite(self.timeout) || self.timeout <= 0) {
@@ -47,6 +47,14 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
     if([action isEqual:@"queryCatalog"]) {
         NSString *reason=SHDWAppStateCatalogQueryError(request);
         if(reason){if(error)*error=BackupError(2,reason,NO);return nil;}
+    }
+    if ([action isEqual:@"editBusiness"]) {
+        NSString *reason = SHDWAppStateBusinessError(request[@"business"]);
+        for (id key in request)
+            if (![@[@"idfv", @"business"] containsObject:key]) reason = @"Unknown backup business option.";
+        if (![[NSUUID alloc] initWithUUIDString:[request[@"idfv"] isKindOfClass:NSString.class] ? request[@"idfv"] : @""])
+            reason = @"Invalid snapshot identity.";
+        if (reason) { if (error) *error = BackupError(2, reason, NO); return nil; }
     }
     NSUInteger frameLimit = external ? 130 * 1024 * 1024 : MaximumFrame;
     BOOL useInput = [action isEqual:@"importState"];
@@ -140,7 +148,7 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
     if (invalid || !exited) { kill(-child, SIGKILL); kill(child, SIGKILL); }
     if (!exited) while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     BOOL partial = [@[@"restore",@"backupAndReset",@"discardAndReset"] containsObject:action];
-    BOOL mutating=[@[@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"edit", @"setDeleteLocked",@"delete",@"externalEdit",@"externalDelete",@"importState",@"externalClaim",@"externalRelease"] containsObject:action];
+    BOOL mutating=[@[@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"edit",@"editBusiness", @"setDeleteLocked",@"delete",@"externalEdit",@"externalDelete",@"importState",@"externalClaim",@"externalRelease"] containsObject:action];
     if (invalid || buffer.length || !terminal) {
         if (error) { *error = BackupError(4, @"The backup operation was interrupted. Check its status before trying again.", partial); if (mutating) *error = UnknownError(*error); }
         return nil;
