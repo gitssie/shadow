@@ -9,6 +9,10 @@ if sys.platform != "darwin":
 root = Path(__file__).resolve().parents[1]
 policy = (root / "src/ShadowCore.dylib/policy/FingerprintInterfaces.m").read_text()
 policy = policy.replace('#import "FingerprintInterfaces.h"', '')
+assert policy.count('[NSProcessInfo processInfo].systemUptime') == 1
+policy = policy.replace('[NSProcessInfo processInfo].systemUptime', 'testUptime')
+assert policy.count('shdw_interface_native_boot_uuid(),') == 1
+policy = policy.replace('shdw_interface_native_boot_uuid(),', 'testBootUUID,')
 wrapper = (root / "src/ShadowCore.dylib/hooks/Universal/FingerprintInterfaces.x").read_text()
 wrapper = "\n".join(line for line in wrapper.splitlines() if not line.startswith("#import"))
 assert "usesNetworkPrivacyForConfiguration:" in wrapper
@@ -20,6 +24,29 @@ while depth:
     depth+=(configuration_source[end]=="{")-(configuration_source[end]=="}")
     end+=1
 privacy_method=configuration_source[start:end]
+settings_source = (root / "src/Shadow.framework/Settings.m").read_text()
+def settings_function(signature):
+    start = settings_source.index(signature)
+    end = settings_source.index("{", start) + 1
+    depth = 1
+    while depth:
+        depth += (settings_source[end] == "{") - (settings_source[end] == "}")
+        end += 1
+    return settings_source[start:end]
+
+boot_helpers = r'''
+#include <sys/stat.h>
+static const NSInteger kSHDWBootOffsetLimit=86400;
+static const double testNativeBoot=1600000000.25;
+static double SHDWNativeBootTimestamp(void) { return testNativeBoot; }
+static NSString *SHDWNativeBootSessionUUID(void) { return @"00112233-4455-6677-8899-AABBCCDDEEFF"; }
+static int testBootStat(struct stat *info) {
+    memset(info,0,sizeof(*info));info->st_birthtimespec.tv_sec=1500000000;return 0;
+}
+''' + settings_function("static BOOL SHDWFingerprintBootOffsetBounds(").replace(
+    'stat("/private/var", &info)', 'testBootStat(&info)') + "\n" + settings_function(
+    "static NSDictionary *SHDWFingerprintBootSnapshot(").replace(
+    '[[NSDate date] timeIntervalSince1970]', '(testNativeBoot + testUptime)')
 config_fixture = r'''
 static NSDictionary *savedConfiguration;
 static unsigned configurationReads;
@@ -34,12 +61,23 @@ NSDictionary *SHDWFingerprintConfig(NSString *bundle) {
 prefix = r'''
 #import <Foundation/Foundation.h>
 #include <string.h>
+static NSDictionary *testBootData;
+static NSDictionary *testStoredBootData;
+static NSUUID *testBootUUID;
+static double testUptime;
 NSDictionary *SHDWFingerprintData(NSString *bundleID) {
     if([bundleID isEqual:@"invalid.seed"]) return @{@"InterfaceSeed":@"01234567890123456789012345678901"};
     if([bundleID isEqual:@"missing.seed"]) return @{};
     unsigned char bytes[32];
     memset(bytes, [bundleID isEqual:@"another.bundle"] ? 2 : 1, sizeof(bytes));
-    return @{@"InterfaceSeed": [NSData dataWithBytes:bytes length:sizeof(bytes)]};
+    if([bundleID hasPrefix:@"seed."]) memset(bytes, [[bundleID substringFromIndex:5] intValue], sizeof(bytes));
+    NSMutableDictionary *data=[@{@"InterfaceSeed": [NSData dataWithBytes:bytes length:sizeof(bytes)]} mutableCopy];
+    if(testBootData) [data addEntriesFromDictionary:testBootData];
+    return data;
+}
+NSDictionary *SHDWFingerprintInterfaceProfile(NSString *bundleID) {
+    if(testStoredBootData) return testStoredBootData;
+    return SHDWFingerprintData(bundleID);
 }
 
 #include <CommonCrypto/CommonHMAC.h>
@@ -180,6 +218,10 @@ static void checkMapped(struct ifaddrs *copy, const struct ifaddrs *source) {
     const struct ifaddrs *s = source;
     for(struct ifaddrs *n = copy; n; n = n->ifa_next, s = s->ifa_next) {
         while(s && (!strcmp(s->ifa_name,"unusual-7") || !strcmp(s->ifa_name,"en2"))) s=s->ifa_next;
+        if(!s) {
+            for(; n; n=n->ifa_next) assert(!strcmp(n->ifa_name,"pdp_ip0"));
+            break;
+        }
         assert(s && !strcmp(n->ifa_name, s->ifa_name));
         assert(n != s && n->ifa_name != s->ifa_name && n->ifa_flags == s->ifa_flags);
         if(n->ifa_addr) assert(n->ifa_addr != s->ifa_addr);
@@ -201,10 +243,277 @@ static void expectIP(struct ifaddrs *entry, int family, const char *text) {
         (const void *)&((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr;
     assert(!memcmp(actual,expected,family==AF_INET ? 4 : 16));
 }
+static uint32_t expectCellular(struct ifaddrs *head) {
+    struct ifaddrs *cellular = NULL;
+    for(struct ifaddrs *n=head;n;n=n->ifa_next) {
+        if(strcmp(n->ifa_name,"pdp_ip0") || !n->ifa_addr || n->ifa_addr->sa_family!=AF_INET ||
+           n->ifa_addr->sa_len<sizeof(struct sockaddr_in) || !shdw_interface_v4_unicast(v4(n))) continue;
+        assert(!cellular); cellular=n;
+    }
+    assert(cellular && cellular->ifa_addr->sa_len==sizeof(struct sockaddr_in));
+    assert((v4(cellular)&0xffc00000)==0x64400000);
+    assert(cellular->ifa_flags==(IFF_UP|IFF_RUNNING|IFF_POINTOPOINT|IFF_MULTICAST));
+    assert(cellular->ifa_netmask && cellular->ifa_netmask->sa_family==AF_INET &&
+        cellular->ifa_netmask->sa_len==sizeof(struct sockaddr_in));
+    assert(((struct sockaddr_in *)cellular->ifa_netmask)->sin_addr.s_addr==htonl(UINT32_MAX));
+    assert(!cellular->ifa_dstaddr && !cellular->ifa_data);
+    assert(!((struct sockaddr_in *)cellular->ifa_addr)->sin_port);
+    return v4(cellular);
+}
+static NSData *expectCellularV6(struct ifaddrs *head) {
+    struct ifaddrs *cellular=NULL;
+    for(struct ifaddrs *n=head;n;n=n->ifa_next) {
+        if(strcmp(n->ifa_name,"pdp_ip0") ||
+           !shdw_interface_cellular_address_valid(n->ifa_addr,AF_INET6)) continue;
+        assert(!cellular);cellular=n;
+    }
+    assert(cellular);
+    struct sockaddr_in6 *a=(void *)cellular->ifa_addr;
+    assert(a->sin6_len==sizeof(*a) && (a->sin6_addr.s6_addr[0]&0xe0)==0x20);
+    assert(!IN6_IS_ADDR_UNSPECIFIED(&a->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&a->sin6_addr));
+    assert(!IN6_IS_ADDR_MULTICAST(&a->sin6_addr) && !IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr));
+    uint16_t allocation=((uint16_t)a->sin6_addr.s6_addr[0]<<8)|(a->sin6_addr.s6_addr[1]&0xf0);
+    assert(allocation==0x2400 || allocation==0x2600 || allocation==0x2800 ||
+        allocation==0x2a00 || allocation==0x2c00);
+    assert(!a->sin6_port && !a->sin6_scope_id);
+    assert(cellular->ifa_flags==(IFF_UP|IFF_RUNNING|IFF_POINTOPOINT|IFF_MULTICAST));
+    struct sockaddr_in6 *m=(void *)cellular->ifa_netmask;
+    assert(m && m->sin6_family==AF_INET6 && m->sin6_len==sizeof(*m));
+    const unsigned char expected[16]={255,255,255,255,255,255,255,255,0,0,0,0,0,0,0,0};
+    assert(!memcmp(m->sin6_addr.s6_addr,expected,sizeof(expected)));
+    assert(!cellular->ifa_dstaddr && !cellular->ifa_data);
+    return [NSData dataWithBytes:&a->sin6_addr length:sizeof(a->sin6_addr)];
+}
+static void checkCellularFixtures(void) {
+    uint32_t stable=0;
+    NSData *stableV6=nil;
+    for(unsigned mode=0;mode<14;mode++) {
+        struct ifaddrs *fixture=NULL, *out=NULL, *other=NULL;
+        if(mode) {
+            fixture=node(mode==7 ? "pdp_ip1" : "pdp_ip0",AF_INET,"0.0.0.0");
+            if(mode==1) { free(fixture->ifa_addr);fixture->ifa_addr=NULL; }
+            if(mode==3) fixture->ifa_addr->sa_len=2;
+            if(mode==4) fixture->ifa_addr->sa_family=AF_LINK;
+            if(mode==5 || mode>=9) {
+                free(fixture->ifa_addr);
+                fixture->ifa_addr=address(AF_INET6,mode==9 ? "::" : mode==10 ? "fe80::1234" : "2001:4860::1234");
+            }
+            if(mode==6) { free(fixture->ifa_addr);fixture->ifa_addr=address(AF_INET,"169.254.1.23"); }
+            if(mode==8 || mode==11 || mode==13) {
+                struct ifaddrs *valid=node("pdp_ip0",AF_INET,"100.79.3.2");
+                if(mode==8) { plainFree(fixture);fixture=valid; } else append(&fixture,valid);
+            }
+            if(mode==12) fixture->ifa_addr->sa_len=2;
+        }
+        if(mode==13) {
+            struct ifaddrs *before=node("en-before",AF_INET,"192.168.3.4");
+            before->ifa_next=fixture;fixture=before;
+            append(&fixture,node("en-after",AF_INET6,"2001:4860::9"));
+        }
+        NSData *before=serialize(fixture);
+        allocationCount=0;
+        assert(SHDWFingerprintCopyInterfaces(@"test.bundle",fixture,&out));
+        long count=allocationCount;
+        if(!mode) { stable=expectCellular(out);stableV6=expectCellularV6(out); }
+        if(mode!=8 && mode!=11 && mode!=13) assert(expectCellular(out)==stable);
+        else {
+            struct ifaddrs *v4node=findFamily(out,"pdp_ip0",AF_INET);
+            assert(v4node && v4(v4node)==shdw_interface_v4(shdw_interface_seed(@"test.bundle"),0x644f0302,0xffffff00));
+        }
+        if(mode!=5 && mode!=11 && mode!=13) assert([expectCellularV6(out) isEqual:stableV6]);
+        else {
+            struct in6_addr expected;
+            assert(inet_pton(AF_INET6,"2001:4860::1234",&expected)==1);
+            shdw_interface_v6(shdw_interface_seed(@"test.bundle"),&expected);
+            struct ifaddrs *v6node=findFamily(out,"pdp_ip0",AF_INET6);
+            assert(v6node && !memcmp(&((struct sockaddr_in6 *)v6node->ifa_addr)->sin6_addr,&expected,sizeof(expected)));
+        }
+        if(mode==4) assert(out->ifa_addr->sa_family==AF_LINK);
+        if(mode==10) {
+            struct ifaddrs *local=findFamily(out,"pdp_ip0",AF_INET6);
+            assert(IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)local->ifa_addr)->sin6_addr));
+        }
+        if(mode==13) {
+            assert(!strcmp(out->ifa_name,"en-before"));
+            assert(!strcmp(out->ifa_next->ifa_name,"pdp_ip0"));
+            assert(!strcmp(out->ifa_next->ifa_next->ifa_name,"pdp_ip0"));
+            assert(!strcmp(out->ifa_next->ifa_next->ifa_next->ifa_name,"en-after"));
+        }
+        if(mode==1 || mode==2 || mode==3) assert(out->ifa_addr->sa_family==AF_INET && v4(out)==stable);
+        assert(SHDWFingerprintCopyInterfaces(@"another.bundle",fixture,&other));
+        if(mode!=8 && mode!=11 && mode!=13) assert(expectCellular(other)!=stable);
+        if(mode!=5 && mode!=11 && mode!=13) assert(![expectCellularV6(other) isEqual:stableV6]);
+        assert(SHDWFingerprintReleaseInterfaces(other));
+        assert([before isEqual:serialize(fixture)]);
+        assert(SHDWFingerprintReleaseInterfaces(out) && !shdw_interface_owned_lists);
+        for(long i=0;i<count;i++) {
+            failAt=i;allocationCount=0;out=(void *)1;
+            assert(!SHDWFingerprintCopyInterfaces(@"test.bundle",fixture,&out));
+            assert(errno==ENOMEM && out==(void *)1 && !shdw_interface_owned_lists);
+            assert([before isEqual:serialize(fixture)]);
+        }
+        failAt=-1;plainFree(fixture);
+    }
+    struct ifaddrs *group=node("en-before",AF_INET,"192.168.3.4");
+    append(&group,node("pdp_ip0",AF_INET,"100.79.3.2"));
+    append(&group,node("en-after",AF_INET6,"2001:4860::9"));
+    struct ifaddrs *groupCopy=NULL;
+    assert(SHDWFingerprintCopyInterfaces(@"test.bundle",group,&groupCopy));
+    assert(!strcmp(groupCopy->ifa_name,"en-before"));
+    struct ifaddrs *groupV4=groupCopy->ifa_next, *groupV6=groupV4->ifa_next;
+    assert(!strcmp(groupV4->ifa_name,"pdp_ip0") && groupV4->ifa_addr->sa_family==AF_INET);
+    assert(!strcmp(groupV6->ifa_name,"pdp_ip0") && groupV6->ifa_addr->sa_family==AF_INET6);
+    assert(!strcmp(groupV6->ifa_next->ifa_name,"en-after") && !groupV6->ifa_next->ifa_next);
+    assert([expectCellularV6(groupCopy) isEqual:stableV6]);
+    assert(SHDWFingerprintReleaseInterfaces(groupCopy));plainFree(group);
+    for(unsigned i=0;i<256;i++) {
+        struct ifaddrs *generated=NULL, *repeated=NULL;
+        NSString *bundle=[NSString stringWithFormat:@"seed.%u",i];
+        assert(SHDWFingerprintCopyInterfaces(bundle,NULL,&generated));
+        NSData *ip6=expectCellularV6(generated);
+        assert(SHDWFingerprintCopyInterfaces(bundle,NULL,&repeated));
+        assert([ip6 isEqual:expectCellularV6(repeated)]);
+        assert([serialize(generated) isEqual:serialize(repeated)]);
+        assert(SHDWFingerprintReleaseInterfaces(generated) && SHDWFingerprintReleaseInterfaces(repeated));
+    }
+    struct ifaddrs *sample=NULL;
+    assert(SHDWFingerprintCopyInterfaces(@"test.bundle",NULL,&sample));
+    char ip4[INET_ADDRSTRLEN],ip6[INET6_ADDRSTRLEN];
+    assert(inet_ntop(AF_INET,&((struct sockaddr_in *)sample->ifa_addr)->sin_addr,ip4,sizeof(ip4)));
+    assert(inet_ntop(AF_INET6,&((struct sockaddr_in6 *)sample->ifa_next->ifa_addr)->sin6_addr,ip6,sizeof(ip6)));
+    printf("cellular sample: pdp_ip0 IPv4=%s/32 IPv6=%s/64\n",ip4,ip6);
+    assert(SHDWFingerprintReleaseInterfaces(sample));
+}
 static void install(void) {
     shdw_fingerprint_interfaces_ready = NO; original_getifaddrs = NULL; original_fingerprint_freeifaddrs = NULL;
     shdw_fingerprint_native_getifaddrs = NULL; shdw_fingerprint_native_freeifaddrs = NULL;
     shdw_universal_fingerprint_interfaces([SHDWHookSession new]);
+}
+static NSDictionary *sessionResult(const struct ifaddrs *source) {
+    struct ifaddrs *out=NULL;
+    assert(SHDWFingerprintCopyInterfaces(@"test.bundle",source,&out));
+    struct ifaddrs *ip4=findFamily(out,"pdp_ip0",AF_INET), *ip6=findFamily(out,"pdp_ip0",AF_INET6);
+    assert(ip4 && ip6);
+    NSDictionary *result=@{@"v4":@(v4(ip4)),
+        @"v6":[NSData dataWithBytes:&((struct sockaddr_in6 *)ip6->ifa_addr)->sin6_addr length:16],
+        @"snapshot":serialize(out)};
+    assert(SHDWFingerprintReleaseInterfaces(out));return result;
+}
+static void checkCellularSessions(void) {
+    NSDictionary *boot=@{@"BootTimeOffset":@600,@"NativeBootTimestamp":@1600000000.25,
+        @"BootSessionUUID":@"01234567-89AB-CDEF-0123-456789ABCDEF"};
+    testBootData=boot;testUptime=600;
+    NSDictionary *first=sessionResult(NULL);
+    for(unsigned hour=0;hour<24;hour++) {
+        testUptime=600+hour*3600;
+        assert([sessionResult(NULL) isEqual:first]);
+    }
+    testUptime=600+36*3600;
+    NSDictionary *second=sessionResult(NULL);
+    assert(![first[@"v4"] isEqual:second[@"v4"]] && ![first[@"v6"] isEqual:second[@"v6"]]);
+    assert([[first[@"v6"] subdataWithRange:NSMakeRange(0,4)]
+        isEqual:[second[@"v6"] subdataWithRange:NSMakeRange(0,4)]]);
+    unsigned low=24*3600-1,high=36*3600;
+    while(high-low>1) {
+        unsigned mid=low+(high-low)/2;testUptime=600+mid;
+        if([sessionResult(NULL) isEqual:first])low=mid;else high=mid;
+    }
+    unsigned firstBoundary=high;
+    testUptime=600+high-0.01;assert([sessionResult(NULL) isEqual:first]);
+    testUptime=600+high;assert([sessionResult(NULL) isEqual:second]);
+    testUptime=600+high+0.01;assert([sessionResult(NULL) isEqual:second]);
+    low=48*3600-1;high=60*3600;
+    while(high-low>1) {
+        unsigned mid=low+(high-low)/2;testUptime=600+mid;
+        if([sessionResult(NULL) isEqual:second])low=mid;else high=mid;
+    }
+    assert(high-firstBoundary>=12*3600 && high-firstBoundary<=36*3600);
+    testUptime=600+high;
+    assert(![sessionResult(NULL) isEqual:second]);
+    testUptime=600;
+    testBootData=[boot mutableCopy];
+    assert([sessionResult(NULL) isEqual:first]);
+    NSMutableDictionary *changed=[boot mutableCopy];changed[@"BootTimeOffset"]=@601;
+    testBootData=changed;assert(![sessionResult(NULL) isEqual:first]);
+    changed=[boot mutableCopy];changed[@"NativeBootTimestamp"]=@1600000100.25;
+    testBootData=changed;assert([sessionResult(NULL) isEqual:first]);
+    changed=[boot mutableCopy];changed[@"BootSessionUUID"]=@"01234567-89AB-CDEF-0123-456789ABCDE0";
+    testBootData=changed;assert(![sessionResult(NULL) isEqual:first]);
+    changed=[boot mutableCopy];changed[@"BootSessionUUID"]=[boot[@"BootSessionUUID"] lowercaseString];
+    testBootData=changed;assert([sessionResult(NULL) isEqual:first]);
+    changed=[boot mutableCopy];changed[@"BootTimeOffset"]=@0;
+    testUptime=100;NSDictionary *earlySnapshot=SHDWFingerprintBootSnapshot(changed);
+    assert([earlySnapshot[@"BootTimeOffset"] integerValue]==-3501);
+    testStoredBootData=changed;
+    testBootData=earlySnapshot;NSDictionary *early=sessionResult(NULL);
+    testUptime=200;NSDictionary *laterSnapshot=SHDWFingerprintBootSnapshot(changed);
+    assert([laterSnapshot[@"BootTimeOffset"] integerValue]==-3401);
+    testBootData=laterSnapshot;assert([sessionResult(NULL) isEqual:early]);
+    testUptime=4000;testBootData=SHDWFingerprintBootSnapshot(changed);
+    assert([testBootData[@"BootTimeOffset"] integerValue]==0);
+    assert([sessionResult(NULL) isEqual:early]);
+    testUptime=firstBoundary;
+    testBootData=earlySnapshot;NSDictionary *sameInstant=sessionResult(NULL);
+    testBootData=laterSnapshot;assert([sessionResult(NULL) isEqual:sameInstant]);
+    testBootData=SHDWFingerprintBootSnapshot(changed);
+    assert([sessionResult(NULL) isEqual:sameInstant]);
+    testStoredBootData=nil;testBootData=boot;testUptime=600;
+    NSUUID *previousBoot=testBootUUID;
+    testBootUUID=[[NSUUID alloc] initWithUUIDString:@"00112233-4455-6677-8899-AABBCCDDEE00"];
+    assert(![sessionResult(NULL) isEqual:first]);
+    testBootUUID=previousBoot;assert([sessionResult(NULL) isEqual:first]);
+    testBootData=nil;
+    NSDictionary *fallback=sessionResult(NULL);
+    for(NSString *field in @[@"BootTimeOffset",@"BootSessionUUID"]) {
+        changed=[boot mutableCopy];[changed removeObjectForKey:field];testBootData=changed;
+        assert([sessionResult(NULL) isEqual:fallback]);
+    }
+    for(id invalid in @[@(NAN),@(INFINITY),@90000,@1.5,@"600",NSNull.null]) {
+        changed=[boot mutableCopy];changed[@"BootTimeOffset"]=invalid;testBootData=changed;
+        assert([sessionResult(NULL) isEqual:fallback]);
+    }
+    for(id invalid in @[@(NAN),@(INFINITY),@(-1),@1e12,@"1600000000",NSNull.null]) {
+        changed=[boot mutableCopy];changed[@"NativeBootTimestamp"]=invalid;testBootData=changed;
+        assert([sessionResult(NULL) isEqual:first]);
+    }
+    changed=[boot mutableCopy];changed[@"BootSessionUUID"]=@"bad-uuid";testBootData=changed;
+    assert([sessionResult(NULL) isEqual:fallback]);
+    testBootData=boot;
+    testBootUUID=nil;assert([sessionResult(NULL) isEqual:fallback]);testBootUUID=previousBoot;
+    for(unsigned i=0;i<4;i++) {
+        testUptime=(double[]){NAN,INFINITY,-1,1e12}[i];
+        assert([sessionResult(NULL) isEqual:fallback]);
+    }
+    testUptime=600;
+    struct ifaddrs *native=node("pdp_ip0",AF_INET,"100.79.3.2");
+    append(&native,node("pdp_ip0",AF_INET6,"2001:4860::1234"));
+    append(&native,node("en0",AF_INET,"192.168.3.4"));
+    NSDictionary *mapped=sessionResult(native);
+    testUptime=600+36*3600;
+    assert([sessionResult(native) isEqual:mapped]);plainFree(native);
+    native=node("pdp_ip0",AF_INET,"100.79.3.2");
+    testUptime=600;mapped=sessionResult(native);
+    testUptime=600+36*3600;NSDictionary *partial=sessionResult(native);
+    assert([mapped[@"v4"] isEqual:partial[@"v4"]] && ![mapped[@"v6"] isEqual:partial[@"v6"]]);
+    plainFree(native);
+    testUptime=600;
+    allocationCount=0;struct ifaddrs *out=NULL;
+    assert(SHDWFingerprintCopyInterfaces(@"test.bundle",NULL,&out));
+    long count=allocationCount;assert(SHDWFingerprintReleaseInterfaces(out));
+    for(long i=0;i<count;i++) {
+        failAt=i;allocationCount=0;out=(void *)1;
+        assert(!SHDWFingerprintCopyInterfaces(@"test.bundle",NULL,&out) && errno==ENOMEM && out==(void *)1);
+        assert(!shdw_interface_owned_lists);
+    }
+    failAt=-1;
+    struct in_addr ip4a={htonl([first[@"v4"] unsignedIntValue])},ip4b={htonl([second[@"v4"] unsignedIntValue])};
+    char v4a[INET_ADDRSTRLEN],v4b[INET_ADDRSTRLEN],v6a[INET6_ADDRSTRLEN],v6b[INET6_ADDRSTRLEN];
+    assert(inet_ntop(AF_INET,&ip4a,v4a,sizeof(v4a)) && inet_ntop(AF_INET,&ip4b,v4b,sizeof(v4b)));
+    assert(inet_ntop(AF_INET6,[first[@"v6"] bytes],v6a,sizeof(v6a)) &&
+        inet_ntop(AF_INET6,[second[@"v6"] bytes],v6b,sizeof(v6b)));
+    printf("cellular sessions: first boundary=%us, IPv4 %s -> %s, IPv6 %s -> %s\n",
+        firstBoundary,v4a,v4b,v6a,v6b);
+    testBootData=nil;testUptime=0;
 }
 static void *worker(void *argument) { @autoreleasepool {
     (void)argument; appCaller = YES;
@@ -216,6 +525,8 @@ static void *worker(void *argument) { @autoreleasepool {
     return NULL;
 } }
 int main(int argc,char **argv) { @autoreleasepool {
+    testBootUUID=[[NSUUID alloc] initWithUUIDString:@"00112233-4455-6677-8899-AABBCCDDEEFF"];
+    errno=ECHILD;(void)shdw_interface_native_boot_uuid();assert(errno==ECHILD);
     savedConfiguration=@{@"Network":@{@"Privacy":@YES}};
     if(argc==2) {
         if(!strcmp(argv[1],"missing")) savedConfiguration=@{};
@@ -230,11 +541,15 @@ int main(int argc,char **argv) { @autoreleasepool {
     assert(!SHDWFingerprintCopyInterfaces(@"", NULL, &out) && out == (void *)1 && errno == EINVAL);
     assert(!SHDWFingerprintCopyInterfaces(@"invalid.seed",NULL,&out) && out==(void *)1 && errno == ENOENT);
     assert(!SHDWFingerprintCopyInterfaces(@"missing.seed",NULL,&out) && out==(void *)1 && errno == ENOENT);
-    assert(SHDWFingerprintCopyInterfaces(@"test.bundle", NULL, &out) && !out);
+    checkCellularFixtures();
+    checkCellularSessions();
+    assert(SHDWFingerprintCopyInterfaces(@"test.bundle", NULL, &out));
+    expectCellular(out);expectCellularV6(out);assert(SHDWFingerprintReleaseInterfaces(out));
     NSData *seed = shdw_interface_seed(@"test.bundle");
     assert(seed.length == 32);
     for(unsigned i = 0; i < 1000; i++) {
         assert(SHDWFingerprintCopyInterfaces(@"test.bundle", NULL, &out));
+        expectCellular(out);expectCellularV6(out);assert(SHDWFingerprintReleaseInterfaces(out));
         assert([seed isEqual:shdw_interface_seed(@"test.bundle")]);
     }
     assert(![seed isEqual:shdw_interface_seed(@"another.bundle")]);
@@ -303,6 +618,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     assert(((struct sockaddr_in6 *)find(out,"embedded-scope")->ifa_addr)->sin6_scope_id==10);
     assert(!memcmp(findFamily(out,"en0",AF_INET)->ifa_broadaddr,wifi->ifa_broadaddr,sizeof(struct sockaddr_in)));
     for(struct ifaddrs *n=out;n;n=n->ifa_next) {
+        if(!strcmp(n->ifa_name,"pdp_ip0")) continue;
         if(n->ifa_addr && n->ifa_addr->sa_family==AF_INET)
             assert(((struct sockaddr_in *)n->ifa_addr)->sin_port==htons(19));
         if(n->ifa_addr && n->ifa_addr->sa_family==AF_INET6)
@@ -433,10 +749,12 @@ int main(int argc,char **argv) { @autoreleasepool {
     shdw_fingerprint_freeifaddrs(out); assert(internalDepth == 2); internalDepth = 0;
     nativeStatus = -1; out = (void *)1; assert(replaced_getifaddrs(&out) == -1 && errno == EINPROGRESS && out == (void *)1); nativeStatus = 0;
     struct ifaddrs *saved = nativeFixture; nativeFixture = NULL;
-    assert(!replaced_getifaddrs(&out) && !out && errno == EINPROGRESS); nativeFixture = saved;
+    assert(!replaced_getifaddrs(&out) && out && errno == EINPROGRESS);
+    expectCellular(out);shdw_fingerprint_freeifaddrs(out);nativeFixture = saved;
     struct ifaddrs *global = node("global-only", AF_INET6, "2001:4860::9");
     nativeFixture = global;
-    assert(!replaced_getifaddrs(&out) && out && !out->ifa_next && errno == EINPROGRESS);
+    assert(!replaced_getifaddrs(&out) && out && out->ifa_next && out->ifa_next->ifa_next && !out->ifa_next->ifa_next->ifa_next && errno == EINPROGRESS);
+    expectCellular(out);
     assert(memcmp(out->ifa_addr,global->ifa_addr,sizeof(struct sockaddr_in6)));
     shdw_fingerprint_freeifaddrs(out);
     plainFree(global); nativeFixture = saved;
@@ -445,14 +763,16 @@ int main(int argc,char **argv) { @autoreleasepool {
     struct ifaddrs *hiddenBefore=plainClone(hidden);
     nativeFixture=hidden;
     unsigned beforeHiddenFree=nativeFrees;
-    assert(!replaced_getifaddrs(&out) && !out && errno==EINPROGRESS);
+    assert(!replaced_getifaddrs(&out) && out && out->ifa_next && !out->ifa_next->ifa_next && errno==EINPROGRESS);
+    expectCellular(out);shdw_fingerprint_freeifaddrs(out);
     assert(nativeFrees==beforeHiddenFree+1 && !shdw_interface_owned_lists);
     assert([serialize(hidden) isEqual:serialize(hiddenBefore)]);
     plainFree(hiddenBefore);plainFree(hidden);nativeFixture=saved;
     for(const char **ip=(const char *[]){"169.254.0.1","169.254.255.254",NULL};*ip;ip++) {
         struct ifaddrs *boundary=node("boundary",AF_INET,*ip);
         out=(void *)1;
-        assert(SHDWFingerprintCopyInterfaces(@"test.bundle",boundary,&out) && !out);
+        assert(SHDWFingerprintCopyInterfaces(@"test.bundle",boundary,&out) && out && out->ifa_next && !out->ifa_next->ifa_next);
+        expectCellular(out);expectCellularV6(out);assert(SHDWFingerprintReleaseInterfaces(out));
         plainFree(boundary);
     }
     for(const char **ip=(const char *[]){"169.253.32.218","169.255.32.218",NULL};*ip;ip++) {
@@ -472,7 +792,8 @@ int main(int argc,char **argv) { @autoreleasepool {
             if(family) snprintf(ip,sizeof(ip),"fd12:3456::%x",i + 1); else snprintf(ip,sizeof(ip),"192.168.3.%u",i + 1);
             append(&list,node(name,family ? AF_INET6 : AF_INET,ip)); }
         assert(SHDWFingerprintCopyInterfaces(@"random.bundle",list,&out)); checkMapped(out,list);
-        unsigned total = 0; for(struct ifaddrs *n=out;n;n=n->ifa_next) total++; assert(total == count);
+        unsigned total = 0; for(struct ifaddrs *n=out;n;n=n->ifa_next) total++; assert(total == count+2);
+        expectCellular(out);
         assert(SHDWFingerprintReleaseInterfaces(out)); plainFree(list);
     }
     pthread_t workers[6]; for(unsigned i=0;i<6;i++) assert(!pthread_create(&workers[i],NULL,worker,NULL));
@@ -480,13 +801,13 @@ int main(int argc,char **argv) { @autoreleasepool {
     assert(!shdw_interface_owned_lists && [original isEqual:serialize(nativeFixture)]);
     plainFree(nativeFixture); nativeFixture = NULL;
     assert(configurationReads==1);
-    puts("fingerprint interfaces: Wi-Fi IPv4 passthrough/changes, stable address vectors, duplicate IPv6 and scoped forms, whole-interface link-local filtering, compact masks, explicit mapping errors, cloning, native scope, errno, OOM and concurrency passed");
+    puts("fingerprint interfaces: cellular dual-stack completion, Wi-Fi IPv4 passthrough/changes, stable address vectors, duplicate IPv6 and scoped forms, whole-interface link-local filtering, compact masks, explicit mapping errors, cloning, native scope, errno, OOM and concurrency passed");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix="shadow-interface-test-") as tmp:
     src = Path(tmp) / "test.m"
     binary = Path(tmp) / "test"
-    src.write_text(prefix + policy + middle + config_fixture + wrapper + suffix)
+    src.write_text(prefix + policy + middle + config_fixture + wrapper + boot_helpers + suffix)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-pthread", "-framework", "Foundation", "-I", str(root / "src/ShadowCore.dylib/policy"), str(src), "-o", str(binary)], check=True)
     for _ in range(2):

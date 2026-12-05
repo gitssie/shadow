@@ -47,6 +47,24 @@ NSDictionary *SHDWFingerprintData(NSString *bundleID) {
     return SHDWFingerprintProcessSnapshot(bundleID)[@"Data"];
 }
 
+NSDictionary *SHDWFingerprintInterfaceProfile(NSString *bundleID) {
+    NSString *owner = SHDWFingerprintOwnerIdentifier(bundleID);
+    if(!owner.length) return nil;
+    NSDictionary *runtime = SHDWFingerprintData(owner);
+    static NSMutableDictionary<NSString *, NSDictionary *> *profiles;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ profiles = [NSMutableDictionary dictionary]; });
+    @synchronized(profiles) {
+        if(!profiles[owner]) {
+            NSDictionary *saved = [[SHDWFingerprintStore sharedStore] profileForBundleIdentifier:owner];
+            BOOL matches = [saved[@"InterfaceSeed"] isEqual:runtime[@"InterfaceSeed"]] &&
+                [saved[@"BootSessionUUID"] isEqual:runtime[@"BootSessionUUID"]];
+            profiles[owner] = matches ? [saved copy] : @{};
+        }
+        return profiles[owner];
+    }
+}
+
 NSDictionary *SHDWFingerprintConfig(NSString *bundleID) {
     static NSMutableDictionary *snapshots;
     static dispatch_once_t once;

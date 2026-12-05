@@ -2,6 +2,7 @@
 #import "FingerprintStorage.h"
 #include <CommonCrypto/CommonHMAC.h>
 #include <errno.h>
+#include <math.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <net/if_dl.h>
@@ -9,6 +10,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 static NSData *shdw_interface_seed(NSString *bundleID) {
     id seed = SHDWFingerprintData(bundleID)[@"InterfaceSeed"];
@@ -24,6 +26,65 @@ static void shdw_interface_digest(NSData *seed, unsigned char family,
     CCHmacUpdate(&context, &family, sizeof(family));
     CCHmacUpdate(&context, bytes, length);
     CCHmacFinal(&context, output);
+}
+
+static void shdw_interface_encode_u64(uint64_t value, unsigned char output[8]) {
+    for(unsigned i = 0; i < 8; i++) output[7 - i] = (unsigned char)(value >> (i * 8));
+}
+
+static uint32_t shdw_interface_session_delay(NSData *bootSeed, uint64_t session) {
+    unsigned char input[16] = "lease-v1", digest[32];
+    shdw_interface_encode_u64(session, input + 8);
+    shdw_interface_digest(bootSeed, 0, input, sizeof(input), digest);
+    uint32_t value = ((uint32_t)digest[0] << 24) | ((uint32_t)digest[1] << 16) |
+        ((uint32_t)digest[2] << 8) | digest[3];
+    return value % (12 * 60 * 60 + 1);
+}
+
+static NSUUID *shdw_interface_native_boot_uuid(void) {
+    static NSUUID *uuid;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int saved = errno;
+        char value[128] = {0};
+        size_t length = sizeof(value);
+        if(!sysctlbyname("kern.bootsessionuuid", value, &length, NULL, 0) &&
+           length && length <= sizeof(value) && value[length - 1] == '\0') {
+            NSString *string = [NSString stringWithUTF8String:value];
+            if(string) uuid = [[NSUUID alloc] initWithUUIDString:string];
+        }
+        errno = saved;
+    });
+    return uuid;
+}
+
+static NSData *shdw_interface_cellular_seed(NSData *seed, NSDictionary *data,
+                                           NSUUID *nativeBootUUID, double uptime) {
+    id offsetValue = data[@"BootTimeOffset"];
+    id sessionValue = data[@"BootSessionUUID"];
+    if(![offsetValue isKindOfClass:NSNumber.class] ||
+       ![sessionValue isKindOfClass:NSString.class] || !nativeBootUUID) return seed;
+    double offset = [offsetValue doubleValue];
+    if(!isfinite(offset) || floor(offset) != offset || fabs(offset) > 86400 ||
+       !isfinite(uptime) || uptime < 0 || uptime >= 1e12) return seed;
+    NSUUID *bootUUID = [[NSUUID alloc] initWithUUIDString:sessionValue];
+    if(!bootUUID) return seed;
+    unsigned char bootInput[56] = "cellular-boot-v2", bootDigest[32];
+    [bootUUID getUUIDBytes:bootInput + 16];
+    [nativeBootUUID getUUIDBytes:bootInput + 32];
+    shdw_interface_encode_u64((uint64_t)(int64_t)offset, bootInput + 48);
+    shdw_interface_digest(seed, 0, bootInput, sizeof(bootInput), bootDigest);
+    NSData *bootSeed = [NSData dataWithBytes:bootDigest length:sizeof(bootDigest)];
+    double elapsed = fmax(0, uptime - offset);
+    const uint64_t day = 24 * 60 * 60;
+    uint64_t session = (uint64_t)(elapsed / day);
+    // Adjacent daily boundaries have independent 0-12 hour delays.
+    if(session && elapsed < session * day + shdw_interface_session_delay(bootSeed, session))
+        session--;
+    unsigned char input[16] = "addr-v1", digest[32];
+    shdw_interface_encode_u64(session, input + 8);
+    shdw_interface_digest(bootSeed, 0, input, sizeof(input), digest);
+    return [NSData dataWithBytes:digest length:sizeof(digest)];
 }
 
 static BOOL shdw_interface_v4_unicast(uint32_t address) {
@@ -169,11 +230,86 @@ static BOOL shdw_interface_hidden(const struct ifaddrs *source, const struct ifa
     return NO;
 }
 
+static BOOL shdw_interface_cellular_address_valid(const struct sockaddr *address, int family) {
+    if(!address || address->sa_family != family) return NO;
+    if(family == AF_INET)
+        return address->sa_len >= sizeof(struct sockaddr_in) &&
+            shdw_interface_v4_unicast(ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr));
+    if(address->sa_len < sizeof(struct sockaddr_in6)) return NO;
+    const struct in6_addr *ip = &((const struct sockaddr_in6 *)address)->sin6_addr;
+    return !IN6_IS_ADDR_UNSPECIFIED(ip) && !IN6_IS_ADDR_LOOPBACK(ip) &&
+        !IN6_IS_ADDR_MULTICAST(ip) && !IN6_IS_ADDR_LINKLOCAL(ip);
+}
+
+static BOOL shdw_interface_complete_cellular(NSData *seed, NSData *identitySeed, struct ifaddrs **head) {
+    const int families[] = {AF_INET, AF_INET6};
+    for(unsigned i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+        int family = families[i];
+        BOOL found = NO;
+        struct ifaddrs *empty = NULL, **insert = NULL, **link = head;
+        for(; *link; link = &(*link)->ifa_next) {
+            struct ifaddrs *node = *link;
+            if(!node->ifa_name || strcmp(node->ifa_name, "pdp_ip0")) continue;
+            insert = &node->ifa_next;
+            if(shdw_interface_cellular_address_valid(node->ifa_addr, family)) found = YES;
+            else if(!empty && (!node->ifa_addr ||
+                (node->ifa_addr->sa_family == family &&
+                 (family != AF_INET6 || node->ifa_addr->sa_len < sizeof(struct sockaddr_in6) ||
+                  !IN6_IS_ADDR_LINKLOCAL(&((const struct sockaddr_in6 *)node->ifa_addr)->sin6_addr)))))
+                empty = node;
+        }
+        if(found) continue;
+        if(!empty) {
+            empty = calloc(1, sizeof(*empty));
+            if(!empty) return NO;
+            if(!insert) insert = link;
+            empty->ifa_next = *insert;
+            *insert = empty;
+            empty->ifa_name = strdup("pdp_ip0");
+            if(!empty->ifa_name) return NO;
+        }
+        struct sockaddr_storage address = {0}, netmask = {0};
+        if(family == AF_INET) {
+            struct sockaddr_in *a = (void *)&address, *m = (void *)&netmask;
+            a->sin_len = m->sin_len = sizeof(*a);
+            a->sin_family = m->sin_family = AF_INET;
+            a->sin_addr.s_addr = htonl(shdw_interface_v4(seed, 0x64400001, UINT32_MAX));
+            m->sin_addr.s_addr = htonl(UINT32_MAX);
+        } else {
+            struct sockaddr_in6 *a = (void *)&address, *m = (void *)&netmask;
+            a->sin6_len = m->sin6_len = sizeof(*a);
+            a->sin6_family = m->sin6_family = AF_INET6;
+            unsigned char digest[32], prefixDigest[32];
+            static const char label[] = "pdp_ip0-v6-v2";
+            shdw_interface_digest(seed, 6, label, sizeof(label) - 1, digest);
+            shdw_interface_digest(identitySeed, 6, label, sizeof(label) - 1, prefixDigest);
+            memcpy(a->sin6_addr.s6_addr, digest, sizeof(a->sin6_addr.s6_addr));
+            memcpy(a->sin6_addr.s6_addr, prefixDigest, 4);
+            static const unsigned char allocations[] = {0x24, 0x26, 0x28, 0x2a, 0x2c};
+            a->sin6_addr.s6_addr[0] = allocations[prefixDigest[16] % sizeof(allocations)];
+            a->sin6_addr.s6_addr[1] &= 0x0f;
+            a->sin6_addr.s6_addr[15] |= 1;
+            memset(m->sin6_addr.s6_addr, 0xff, 8);
+        }
+        struct sockaddr *newAddress = shdw_interface_address_copy((const struct sockaddr *)&address);
+        if(!newAddress) return NO;
+        struct sockaddr *newMask = shdw_interface_address_copy((const struct sockaddr *)&netmask);
+        if(!newMask) { free(newAddress); return NO; }
+        free(empty->ifa_addr); free(empty->ifa_netmask);
+        free(empty->ifa_dstaddr); free(empty->ifa_data);
+        empty->ifa_addr = newAddress; empty->ifa_netmask = newMask;
+        empty->ifa_dstaddr = NULL; empty->ifa_data = NULL;
+        empty->ifa_flags = IFF_UP | IFF_RUNNING | IFF_POINTOPOINT | IFF_MULTICAST;
+    }
+    return YES;
+}
+
 BOOL SHDWFingerprintCopyInterfaces(NSString *bundleID, const struct ifaddrs *source,
                                   struct ifaddrs **result) {
     if(!bundleID.length || !result) { errno = EINVAL; return NO; }
     NSData *seed = shdw_interface_seed(bundleID);
     if(seed.length != 32) { errno = ENOENT; return NO; }
+    NSData *cellularSeed = nil;
     int error = ENOMEM;
     struct ifaddrs *head = NULL, **tail = &head;
     for(const struct ifaddrs *item = source; item; item = item->ifa_next) {
@@ -199,6 +335,12 @@ BOOL SHDWFingerprintCopyInterfaces(NSString *bundleID, const struct ifaddrs *sou
             error = errno;
             goto failure;
         }
+    }
+    cellularSeed = shdw_interface_cellular_seed(seed, SHDWFingerprintInterfaceProfile(bundleID),
+        shdw_interface_native_boot_uuid(), [NSProcessInfo processInfo].systemUptime);
+    if(!shdw_interface_complete_cellular(cellularSeed, seed, &head)) {
+        error = errno;
+        goto failure;
     }
     if(head) {
         shdw_interface_owned *owned = malloc(sizeof(*owned));

@@ -20,11 +20,22 @@ def function(source, signature):
 source = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
-static NSMutableDictionary *owners, *persisted, *reads, *dataReads;
+static NSMutableDictionary *owners, *persisted, *reads, *dataReads, *profileReads;
 @interface ShadowSettings : NSObject
 + (instancetype)sharedInstance;
 - (NSString *)fingerprintOwnerIdentifierForIdentifier:(NSString *)identifier;
 - (NSDictionary *)runtimeFingerprintDataForIdentifier:(NSString *)identifier vendorIdentifier:(NSUUID *__autoreleasing *)vendor;
+@end
+@interface SHDWFingerprintStore : NSObject
++ (instancetype)sharedStore;
+- (NSDictionary *)profileForBundleIdentifier:(NSString *)identifier;
+@end
+@implementation SHDWFingerprintStore
++ (instancetype)sharedStore { static id value; if(!value) value=[self new];return value; }
+- (NSDictionary *)profileForBundleIdentifier:(NSString *)identifier {
+    profileReads[identifier]=@([profileReads[identifier] unsignedIntValue]+1);
+    return [persisted[identifier] copy];
+}
 @end
 @implementation ShadowSettings
 + (instancetype)sharedInstance { static id value; if(!value) value = [self new]; return value; }
@@ -37,7 +48,12 @@ static NSMutableDictionary *owners, *persisted, *reads, *dataReads;
     NSDictionary *data = persisted[identifier];
     id value = data[@"VendorIdentifier"];
     *vendor = [value isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:value] : nil;
-    return [data[@"InvalidData"] boolValue] ? nil : [data copy];
+    if([data[@"InvalidData"] boolValue]) return nil;
+    if(data[@"RuntimeOffset"]) {
+        NSMutableDictionary *runtime=[data mutableCopy];runtime[@"BootTimeOffset"]=data[@"RuntimeOffset"];
+        return [runtime copy];
+    }
+    return [data copy];
 }
 @end
 '''
@@ -45,7 +61,8 @@ storage = (policy / "FingerprintStorage.m").read_text()
 for signature in ["NSString *SHDWFingerprintOwnerIdentifier(",
                   "static NSDictionary *SHDWFingerprintProcessSnapshot(",
                   "NSUUID *SHDWFingerprintStoredVendorIdentifier(",
-                  "NSDictionary *SHDWFingerprintData("]:
+                  "NSDictionary *SHDWFingerprintData(",
+                  "NSDictionary *SHDWFingerprintInterfaceProfile("]:
     source += "\n" + function(storage, signature)
 source += "\n" + function((policy / "FingerprintPolicy.m").read_text(),
                             "NSUUID *SHDWFingerprintVendorIdentifier(")
@@ -53,6 +70,7 @@ source += r'''
 int main(void) { @autoreleasepool {
     owners = [NSMutableDictionary new]; persisted = [NSMutableDictionary new];
     reads = [NSMutableDictionary new]; dataReads = [NSMutableDictionary new];
+    profileReads=[NSMutableDictionary new];
     NSString *first = @"A17E1807-1001-4000-8000-000000000001";
     NSString *second = @"A17E1807-1001-4000-8000-000000000002";
     owners[@"app.extension"] = @"app";
@@ -103,6 +121,27 @@ int main(void) { @autoreleasepool {
     assert(!SHDWFingerprintVendorIdentifier(@"unresolved") && !reads[@"unresolved"]);
     assert(!SHDWFingerprintData(@"unresolved"));
     assert(!SHDWFingerprintVendorIdentifier(nil) && !SHDWFingerprintVendorIdentifier(@""));
+    NSData *seed=[NSMutableData dataWithLength:32];
+    owners[@"network.extension"]=@"network.app";
+    persisted[@"network.app"]=@{@"VendorIdentifier":first,@"InterfaceSeed":seed,
+        @"BootSessionUUID":first,@"BootTimeOffset":@0,@"RuntimeOffset":@(-3501)};
+    assert([SHDWFingerprintData(@"network.extension")[@"BootTimeOffset"] integerValue]==-3501);
+    NSDictionary *saved=SHDWFingerprintInterfaceProfile(@"network.extension");
+    assert([saved[@"BootTimeOffset"] integerValue]==0);
+    assert(saved==SHDWFingerprintInterfaceProfile(@"network.app"));
+    assert([profileReads[@"network.app"] unsignedIntValue]==1 && !profileReads[@"network.extension"]);
+    persisted[@"network.app"]=@{@"VendorIdentifier":second,@"InterfaceSeed":seed,
+        @"BootSessionUUID":second,@"BootTimeOffset":@100};
+    assert(SHDWFingerprintInterfaceProfile(@"network.app")==saved);
+    assert([saved[@"BootTimeOffset"] integerValue]==0);
+    persisted[@"network.changed"]=@{@"VendorIdentifier":first,@"InterfaceSeed":seed,@"BootSessionUUID":first};
+    assert(SHDWFingerprintData(@"network.changed"));
+    persisted[@"network.changed"]=@{@"VendorIdentifier":second,@"InterfaceSeed":seed,@"BootSessionUUID":second};
+    assert(!SHDWFingerprintInterfaceProfile(@"network.changed").count);
+    persisted[@"network.changed"]=@{@"VendorIdentifier":first,@"InterfaceSeed":seed,@"BootSessionUUID":first};
+    assert(!SHDWFingerprintInterfaceProfile(@"network.changed").count);
+    assert(!SHDWFingerprintInterfaceProfile(@"missing").count);
+    assert(!SHDWFingerprintInterfaceProfile(@"unresolved"));
     puts("fingerprint identity storage: host/extension source, stable UUID, failure pinning and isolation passed");
 } }
 '''
