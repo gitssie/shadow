@@ -1,17 +1,11 @@
 #ifndef SHDW_FINGERPRINT_ENVIRONMENT_H
 #define SHDW_FINGERPRINT_ENVIRONMENT_H
 
-#include <stdint.h>
 #include <math.h>
 
-typedef struct {
-    float brightness;
-} SHDWFingerprintEnvironment;
-
-static inline SHDWFingerprintEnvironment SHDWFingerprintEnvironmentSample(
-    uint32_t brightnessDraw) {
-    return (SHDWFingerprintEnvironment){
-        (350000u + brightnessDraw % 450001u) / 1000000.0f};
+static inline double SHDWFingerprintBrightness(double current, double scale) {
+    if (!(current >= 0.0 && current <= 1.0)) return current;
+    return fmin(current * scale, 1.0);
 }
 
 typedef struct {

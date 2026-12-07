@@ -3,6 +3,8 @@
 #import "../../policy/FingerprintStorage.h"
 #import <Shadow/FingerprintBattery.h>
 #import <UIKit/UIKit.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -22,13 +24,23 @@ static BOOL (*shdw_environment_native_isLowPowerModeEnabled)(id, SEL);
 static unsigned shdw_environment_thermalState_state;
 static NSProcessInfoThermalState (*shdw_environment_native_thermalState)(id, SEL);
 
-static SHDWFingerprintEnvironment shdw_environment_snapshot(void) {
-    static SHDWFingerprintEnvironment value;
+static double shdw_environment_brightness_scale(void) {
+    static double scale = 1.0;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        value = SHDWFingerprintEnvironmentSample(arc4random_uniform(450001));
+        SHADOW_INTERNAL_SCOPE {
+            id seed = SHDWFingerprintData(NSBundle.mainBundle.bundleIdentifier)[@"InterfaceSeed"];
+            if ([seed isKindOfClass:NSData.class] && [seed length] == 32) {
+                static const char label[] = "shadow.brightness-curve.v1";
+                unsigned char digest[32];
+                CCHmac(kCCHmacAlgSHA256, [seed bytes], [seed length], label, sizeof(label) - 1, digest);
+                uint32_t value = ((uint32_t)digest[0] << 24) | ((uint32_t)digest[1] << 16) |
+                                 ((uint32_t)digest[2] << 8) | (uint32_t)digest[3];
+                scale = 0.85 + ((double)value / UINT32_MAX) * 0.30;
+            }
+        }
     });
-    return value;
+    return scale;
 }
 
 static double shdw_environment_battery_coefficient(void) {
@@ -76,8 +88,10 @@ static BOOL shdw_environment_has_getter(Class cls, SEL selector, const char *typ
 
 static CGFloat shdw_environment_brightness(id self, SEL selector) {
     const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-    if(shdw_fingerprint_app_caller(caller)) return (CGFloat)shdw_environment_snapshot().brightness;
-    return shdw_environment_native_brightness(self, selector);
+    CGFloat current = shdw_environment_native_brightness(self, selector);
+    if (shdw_fingerprint_app_caller(caller))
+        return (CGFloat)SHDWFingerprintBrightness(current, shdw_environment_brightness_scale());
+    return current;
 }
 
 static float shdw_environment_batteryLevel(id self, SEL selector) {

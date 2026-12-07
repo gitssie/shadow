@@ -1,7 +1,6 @@
 """Execute production environment hooks with native Objective-C runtime fixtures."""
 from pathlib import Path
 import subprocess
-import struct
 import hashlib
 import hmac
 import sys
@@ -79,7 +78,6 @@ static int test_dladdr(const void *address, Dl_info *info) {
 }
 static unsigned internalDepth, installations, nativeCalls;
 static const void *fakeCaller=(void *)1;
-static uint32_t brightnessDraw;
 static NSDictionary *profile;
 static unsigned profileReads;
 static void leave_internal(BOOL *active) { (void)active;internalDepth--; }
@@ -87,13 +85,6 @@ static void leave_internal(BOOL *active) { (void)active;internalDepth--; }
 static NSDictionary *SHDWFingerprintData(NSString *bundle) {
     (void)bundle; assert(internalDepth);profileReads++;return profile;
 }
-static unsigned randomCalls;
-static uint32_t test_random_uniform(uint32_t bound) {
-    unsigned call=__atomic_fetch_add(&randomCalls,1,__ATOMIC_RELAXED);
-    assert(call==0 && bound==450001);
-    return brightnessDraw;
-}
-#define arc4random_uniform test_random_uniform
 #define __builtin_return_address(n) fakeCaller
 #define __builtin_extract_return_addr(c) (c)
 static BOOL shdw_fingerprint_is_enabled(void) { return enabled; }
@@ -105,7 +96,10 @@ static SHDWHookSession *currentSession;
 static SHDWHookSession *SHDWHookSessionSetCurrent(SHDWHookSession *session) {
     SHDWHookSession *previous=currentSession; currentSession=session; return previous;
 }
-static CGFloat value_brightness(id self,SEL cmd) { (void)self;(void)cmd; nativeCalls++;return 0.99; }
+static CGFloat nativeBrightness=0.60;
+static CGFloat value_brightness(id self,SEL cmd) {
+    (void)self;(void)cmd;__atomic_fetch_add(&nativeCalls,1,__ATOMIC_RELAXED);return nativeBrightness;
+}
 static float nativeBattery=0.60f;
 static BOOL monitoring;
 @interface NSObject (FixtureMonitoring)
@@ -184,14 +178,15 @@ static BOOL lowPower(id object) {return ((BOOL(*)(id,SEL))objc_msgSend)(object,@
 static NSInteger thermal(id object) {return ((NSInteger(*)(id,SEL))objc_msgSend)(object,@selector(thermalState));}
 static void verify_native(id screen,id device,id process) {
     unsigned before=nativeCalls;
-    assert(fabs(brightness(screen)-0.99)<1e-8);
+    assert(brightness(screen)==nativeBrightness);
     assert(battery(device)==nativeBattery && state(device)==nativeState);
     assert(lowPower(process)==YES && thermal(process)==NSProcessInfoThermalStateCritical);
     assert(nativeCalls==before+5);
 }
 int main(int argc,char **argv) {@autoreleasepool {
-    assert(argc==3 || argc==4);brightnessDraw=(uint32_t)strtoul(argv[1],NULL,10);
+    assert(argc==3 || argc==4);
     unsigned char seed[32];for(unsigned i=0;i<32;i++)seed[i]=(unsigned char)i;
+    seed[0]=(unsigned char)strtoul(argv[1],NULL,10);
     NSData *seedData=[NSData dataWithBytes:seed length:sizeof(seed)];
     NSDictionary *legacyProfile=@{@"InterfaceSeed":seedData};
     double fallback=SHDWFingerprintBatteryCoefficientForData(legacyProfile);
@@ -214,7 +209,10 @@ int main(int argc,char **argv) {@autoreleasepool {
     profile=!strcmp(argv[2],"legacy") ? @{@"InterfaceSeed":seedData} :
         @{@"InterfaceSeed":seedData,@"BatteryCurveCoefficient":@(unknown ? 0 : strtod(argv[2],NULL))};
     double coefficient=SHDWFingerprintBatteryCoefficientForData(profile);
-    if(unknown) nativeBattery=-1;
+    if(unknown) {
+        nativeBattery=-1;
+        profile=@{@"BatteryCurveCoefficient":@0};
+    }
     if(argc==4) {
         Class screenClass=register_class("FixtureScreen");
         add_getter(screenClass,@selector(brightness),(IMP)value_brightness,@encode(CGFloat));
@@ -229,18 +227,29 @@ int main(int argc,char **argv) {@autoreleasepool {
         appMainFrame=YES;
         shdw_universal_fingerprint_environment_dlopen_completed(session);
         directInstallation=NO;
-        SHDWFingerprintEnvironment expected=SHDWFingerprintEnvironmentSample(brightnessDraw);
-        assert(brightness(screen)==(CGFloat)expected.brightness && randomCalls==1);
+        CGFloat expected=brightness(screen);
+        assert(profileReads==1);
         deliver_pending();
-        for(unsigned i=0;i<100;i++) assert(brightness(screen)==(CGFloat)expected.brightness);
-        assert(randomCalls==1 && installations==1);
+        for(unsigned i=0;i<100;i++) assert(brightness(screen)==expected);
+        assert(profileReads==1 && installations==1);
         return 0;
     }
-    for(unsigned b=0;b<450001;b++) {
-        SHDWFingerprintEnvironment sample=SHDWFingerprintEnvironmentSample(b);
-        assert(sample.brightness==(350000u+b)/1000000.0f);
-        assert(sample.brightness>=0.35f && sample.brightness<=0.80f);
+    for(unsigned percent=85;percent<=115;percent++) {
+        double scale=percent/100.0;
+        double previous=-1;
+        for(unsigned now=0;now<=1000;now++) {
+            double real=now/1000.0;
+            double actual=SHDWFingerprintBrightness(real,scale);
+            assert(actual>=previous && actual>=0 && actual<=1);
+            assert(fabs(actual-real)<=0.15*real+1e-12);
+            previous=actual;
+        }
     }
+    assert(SHDWFingerprintBrightness(0.0,1.15)==0.0);
+    assert(fabs(SHDWFingerprintBrightness(0.50,0.85)-0.425)<1e-12);
+    assert(fabs(SHDWFingerprintBrightness(0.50,1.15)-0.575)<1e-12);
+    assert(SHDWFingerprintBrightness(0.90,1.15)==1.0);
+    assert(isnan(SHDWFingerprintBrightness(NAN,1.15)));
     for(int step=-6;step<=6;step++) {
         double k=step/10.0;
         SHDWFingerprintBattery tracking={0};
@@ -269,11 +278,6 @@ int main(int argc,char **argv) {@autoreleasepool {
         assert(SHDWFingerprintBatteryUpdate(&delayed,invalid.doubleValue,0.50f)==0.50f);
     assert(SHDWFingerprintBatteryUpdate(&delayed,0,0.29f)<0.30f);
     assert(!(SHDWFingerprintBatteryUpdate(&delayed,0,0.30f)<0.30f));
-    SHDWFingerprintEnvironment precise=SHDWFingerprintEnvironmentSample(271947);
-    assert(precise.brightness==0.621947f);
-    assert(fabs((double)precise.brightness*100-round((double)precise.brightness*100))>0.001);
-    char wireBrightness[16];snprintf(wireBrightness,sizeof wireBrightness,"%.2f",(double)precise.brightness);
-    assert(!strcmp(wireBrightness,"0.62") && fabs((double)precise.brightness-0.62)>0.001);
     Class processBase=register_class("FixtureProcessInfoBase");
     Class processClass=objc_allocateClassPair(processBase,"FixtureProcessInfo",0);assert(processClass);
     objc_registerClassPair(processClass);
@@ -316,7 +320,7 @@ int main(int argc,char **argv) {@autoreleasepool {
     unsigned completeEnqueues=enqueues;
     shdw_universal_fingerprint_environment_prepare(session);
     assert(installations==5 && currentSession==previous && !pendingBlock && enqueues==completeEnqueues);
-    assert(randomCalls==0 && registryWrites==5 && monitoring && profileReads==1);
+    assert(registryWrites==5 && monitoring && profileReads==1);
     assert(shdw_environment_brightness_state==2 && shdw_environment_batteryLevel_state==2);
     assert(shdw_environment_batteryState_state==2 && shdw_environment_isLowPowerModeEnabled_state==2);
     assert(shdw_environment_thermalState_state==2);
@@ -341,7 +345,16 @@ int main(int argc,char **argv) {@autoreleasepool {
     nativeCalls=0;
     assert(!shdw_environment_has_getter(screenClass,@selector(brightness),@encode(float)));
     id screen=[screenClass new],device=[deviceClass new],process=[processClass new];
-    SHDWFingerprintEnvironment expected=SHDWFingerprintEnvironmentSample(brightnessDraw);
+    CGFloat initialBrightness=brightness(screen);
+    double brightnessScale=initialBrightness/nativeBrightness;
+    nativeBrightness=0.30;
+    CGFloat expectedBrightness=(CGFloat)(nativeBrightness*brightnessScale);
+    assert(fabs(brightness(screen)-expectedBrightness)<1e-12 && expectedBrightness<initialBrightness);
+    nativeBrightness=0.0;
+    assert(brightness(screen)==0.0);
+    nativeBrightness=1.0;
+    assert(fabs(brightness(screen)-fmin(brightnessScale,1.0))<1e-12);
+    nativeBrightness=0.30;
     if(unknown) {
         assert(battery(device)==-1 && lowPower(process)==YES);
     }
@@ -358,14 +371,14 @@ int main(int argc,char **argv) {@autoreleasepool {
     dispatch_apply(256,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^(size_t index){
         (void)index;
         @autoreleasepool {
-            assert(brightness(screen)==(CGFloat)expected.brightness);
+            assert(fabs(brightness(screen)-expectedBrightness)<1e-12);
             assert(fabsf(battery(device)-initialLevel)<1e-6f);
             assert(state(device)==nativeState);
             assert(lowPower(process)==(initialLevel<0.30f));
             assert(thermal(process)==NSProcessInfoThermalStateNominal);
         }
     });
-    assert(randomCalls==1 && nativeCalls==256*3 && profileReads==1);
+    assert(nativeCalls==256*4 && profileReads==2);
     const float readings[]={0.65f,0.55f,0.30f,0.29f,0.50f,0.0f,1.0f,0.65f,-1.0f,NAN,INFINITY,0.60f};
     float last=0.60f;
     for(unsigned i=0;i<sizeof(readings)/sizeof(readings[0]);i++) {
@@ -386,9 +399,8 @@ int main(int argc,char **argv) {@autoreleasepool {
     appCaller=NO;verify_native(screen,device,process);appCaller=YES;
     internalDepth=1;verify_native(screen,device,process);internalDepth=0;
     enabled=NO;verify_native(screen,device,process);enabled=YES;
-    assert(randomCalls==1);
-    assert(profileReads==1);
-    printf("%.9g %.17g\n",(double)expected.brightness,coefficient);
+    assert(profileReads==2);
+    printf("%.17g %.17g\n",(double)initialBrightness,coefficient);
 }}
 '''
 
@@ -402,23 +414,24 @@ with tempfile.TemporaryDirectory(prefix="shadow-environment-") as tmp:
         "-I", str(root / "src/Shadow.framework/Headers"),
         "-I", str(root / "src/ShadowCore.dylib/policy"), str(src), "-o", str(binary),
     ], check=True)
-    legacy_digest = hmac.new(bytes(range(32)), b"shadow.battery-curve.v1", hashlib.sha256).digest()
-    legacy_k = int.from_bytes(legacy_digest[:4], "big") / 0xFFFFFFFF * 1.2 - 0.6
-    for brightness_draw, saved in [(0, "-0.6"), (450000, "0.6"), (0, "-0.8"),
-                                   (450000, "0.8"), (271947, "0"),
-                                   (271948, "0.4"), (0xFFFFFFFF, "legacy"), (0, "unknown")]:
-        args = [str(binary), str(brightness_draw), saved]
+    for seed_byte, saved in [(0, "-0.6"), (33, "0.6"), (0, "-0.8"), (34, "0.8"),
+                             (72, "0"), (73, "0.4"), (255, "legacy"), (0, "unknown")]:
+        args = [str(binary), str(seed_byte), saved]
         result = subprocess.check_output(args, text=True).split()
-        brightness = struct.unpack("f", struct.pack("f", (350000 + brightness_draw % 450001) / 1000000))[0]
+        seed = bytes([seed_byte, *range(1, 32)])
+        brightness_digest = hmac.new(seed, b"shadow.brightness-curve.v1", hashlib.sha256).digest()
+        brightness_scale = 0.85 + int.from_bytes(brightness_digest[:4], "big") / 0xFFFFFFFF * 0.30
+        brightness = 0.60 if saved == "unknown" else 0.60 * brightness_scale
         if saved == "unknown":
             coefficient = 0
         elif saved == "legacy" or abs(float(saved)) > 0.6:
-            coefficient = legacy_k
+            legacy_digest = hmac.new(seed, b"shadow.battery-curve.v1", hashlib.sha256).digest()
+            coefficient = int.from_bytes(legacy_digest[:4], "big") / 0xFFFFFFFF * 1.2 - 0.6
         else:
             coefficient = float(saved)
-        assert abs(float(result[0]) - brightness) < 1e-8
+        assert abs(float(result[0]) - brightness) < 1e-12
         assert abs(float(result[1]) - coefficient) < 1e-15
         assert subprocess.check_output(args, text=True).split() == result
         subprocess.run(args + ["completion"], check=True)
 
-print("fingerprint environment: bounded monotone curve, 15-point maximum deviation, endpoints, low-power threshold, live real charging states, legacy/restart coefficient, immutable read-only snapshot, concurrent reads, unavailable readings, native scope and installation lifecycle passed")
+print("fingerprint environment: live brightness with 15% relative deviation and clamping, stable seed across launches, battery curve, low-power threshold, charging state, concurrent reads, unavailable readings, native scope and installation lifecycle passed")
