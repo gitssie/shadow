@@ -15,6 +15,30 @@ typedef void (^SHDWStateProgress)(NSDictionary *event);
 // New archives use fileChecksums=none; legacy per-file hashes remain readable.
 // Throwing from progress cancels the operation and returns an error.
 @interface SHDWStateArchive : NSObject
+// Copy authorized roots into a new private data directory within a staging
+// snapshot. The caller owns staging cleanup on failure.
++ (nullable NSDictionary *)captureDirectoryRoots:(NSDictionary<NSString *, NSString *> *)roots
+                                           toPath:(NSString *)path
+                                         progress:(nullable SHDWStateProgress)progress
+                                            error:(NSError **)error;
+// Each external path is one authorized leaf under a shared parent.
++ (nullable NSDictionary *)captureDirectoryRoots:(NSDictionary<NSString *, NSString *> *)roots
+                                    externalPaths:(NSDictionary<NSString *, NSString *> *)external
+                                           toPath:(NSString *)path
+                                         progress:(nullable SHDWStateProgress)progress
+                                            error:(NSError **)error;
++ (BOOL)verifyDirectoryPath:(NSString *)path info:(NSDictionary *)info
+                    progress:(nullable SHDWStateProgress)progress error:(NSError **)error;
+// Inventory metadata and sizes without reading regular file contents.
++ (nullable NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *, NSString *> *)roots
+                                               progress:(nullable SHDWStateProgress)progress
+                                                  error:(NSError **)error;
++ (nullable NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *, NSString *> *)roots
+                                     externalPaths:(NSDictionary<NSString *, NSString *> *)external
+                                          progress:(nullable SHDWStateProgress)progress
+                                             error:(NSError **)error;
+// Record the actual directory metadata for a synthetic or modified backup root.
++ (nullable NSDictionary *)directoryEntryAtPath:(NSString *)path name:(NSString *)name error:(NSError **)error;
 + (nullable NSDictionary *)captureRoots:(NSDictionary<NSString *, NSString *> *)roots
                                payloads:(NSDictionary<NSString *, NSData *> *)payloads
                                  toPath:(NSString *)path
@@ -31,6 +55,12 @@ typedef void (^SHDWStateProgress)(NSDictionary *event);
 // After all post-extraction writes, synchronizeRoots must precede commit.
 + (BOOL)restorePath:(NSString *)path info:(NSDictionary *)info
               roots:(NSDictionary<NSString *, NSString *> *)roots
+           progress:(nullable SHDWStateProgress)progress error:(NSError **)error;
+// During legacy conversion, files are extracted into staging and scoped
+// absolute symlinks refer to their final live containers.
++ (nullable NSArray<NSDictionary *> *)stageArchiveAtPath:(NSString *)path info:(NSDictionary *)info
+              roots:(NSDictionary<NSString *, NSString *> *)roots
+          linkRoots:(NSDictionary<NSString *, NSString *> *)linkRoots
            progress:(nullable SHDWStateProgress)progress error:(NSError **)error;
 // Persist regular-file data and directories from children to parents without
 // following symbolic links. Call after any post-extraction preference writes

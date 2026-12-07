@@ -178,7 +178,7 @@ int main(void) { @autoreleasepool {
     NSMutableDictionary *labeled=[synchronized mutableCopy];labeled[(__bridge id)kSecAttrLabel]=@"label";Reset(@[labeled,control]);RejectedWithoutMutation(^{StateRestoreRecords(@[synchronized],@[labeled],groups);},@"sync attribute removal accepted before replacement");
     NSMutableDictionary *acl=[generic mutableCopy];[acl removeObjectForKey:(__bridge id)kSecAttrAccessible];acl[@"ArchivedACL"]=Bytes();Reset(@[control]);StateRestoreRecords(@[acl],@[],groups);Check(SameRecords(StateExportRecords(groups),@[acl]),@"encoded ACL bridge roundtrip failed");
     Reset(@[generic,control]);parentPID++;RejectedWithoutMutation(^{StateRestoreRecords(@[generic],@[generic],groups);},@"orphan worker mutated credentials");
-    Reset(@[generic,control]);loseParentAfterMutation=YES;Check(Reject(^{StateRestoreRecords(@[generic],@[generic],groups);}) && mutations==1,@"parent loss was not rechecked before next mutation");Check([items containsObject:control],@"parent loss changed other group");
+    Reset(@[generic,control]);loseParentAfterMutation=YES;Check(Reject(^{StateRestoreRecords(@[],@[generic],groups);}) && mutations==1,@"parent loss was not rechecked before next mutation");Check([items containsObject:control],@"parent loss changed other group");
     NSArray *fullGroups = @[Group,@"TEAM.main.app",@"group.target"];
     NSMutableDictionary *mainRecord = [generic mutableCopy], *groupRecord = [generic mutableCopy];
     mainRecord[(__bridge id)kSecAttrAccessGroup] = @"TEAM.main.app"; groupRecord[(__bridge id)kSecAttrAccessGroup] = @"group.target";

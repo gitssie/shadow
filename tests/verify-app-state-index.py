@@ -92,9 +92,13 @@ int main(int argc,char **argv){@autoreleasepool{
  assert((![index setBusiness:@{@"businessStatus":@"ordered",@"businessNote":longNote} bundle:@"app.one" idfv:@"A" error:NULL]));
  assert(![index setBusiness:business bundle:@"app.one" idfv:@"missing" error:NULL]);
  assert([[index entryForBundle:@"app.one" idfv:@"A" error:NULL]isEqual:businessRow]);
- for(NSString *status in @[@"unset",@"listing",@"listed",@"ordered",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"dead"]){
+ for(NSString *status in @[@"unset",@"listing",@"listed",@"ordered",@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"dead"]){
   assert(([index setBusiness:@{@"businessStatus":status,@"businessNote":@"",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:200.75]} bundle:@"app.one" idfv:@"B" error:NULL]));
   assert([[index entryForBundle:@"app.one" idfv:@"B" error:NULL][@"businessStatus"]isEqual:status]);
+  if ([status isEqual:@"printed"]) {
+   NSDictionary *printedPage=[index queryBundle:@"app.one" query:@{@"businessStatus":@"printed"} currentIDFV:nil error:&error];
+   assert([printedPage[@"total"]intValue]==1&&[printedPage[@"items"][0][@"idfv"]isEqual:@"B"]);
+  }
  }
  assert(([index setBusiness:@{@"businessStatus":@"shipped",@"businessNote":@""} bundle:@"app.one" idfv:@"B" error:NULL]));
  assert(![index entryForBundle:@"app.one" idfv:@"B" error:NULL][@"orderedAt"]);

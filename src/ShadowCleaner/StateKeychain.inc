@@ -90,9 +90,11 @@ static void StateValidateReplacement(NSArray *records, NSArray *current, NSArray
     }
 }
 static void StateRestoreRecords(NSArray *records, NSArray *current, NSArray *groups) {
+    Require(getppid() == keychainParent, @"Credential worker parent exited");
     StateValidateReplacement(records, current, groups); NSMutableDictionary *desired = [NSMutableDictionary new], *live = [NSMutableDictionary new];
     for (NSDictionary *record in records) desired[StateRecordIdentity(record)] = record;
     for (NSDictionary *record in current) live[StateRecordIdentity(record)] = record;
+    if ([desired isEqualToDictionary:live]) return;
     for (NSDictionary *record in current) if ([record[(__bridge id)kSecAttrSynchronizable] boolValue] && !desired[StateRecordIdentity(record)]) {
         Require(getppid() == keychainParent, @"Credential worker parent exited"); NSMutableDictionary *query = [StateRecordIdentity(record) mutableCopy]; query[(__bridge id)kSecUseAuthenticationContext] = KeychainQuery(record[(__bridge id)kSecAttrAccessGroup], record[(__bridge id)kSecClass])[(__bridge id)kSecUseAuthenticationContext];
         OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query); Require(status == errSecSuccess || status == errSecItemNotFound, @"Cannot remove a synchronized credential absent from the snapshot");

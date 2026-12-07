@@ -100,7 +100,7 @@ def main():
         harness.write_text(production.HARNESS[:production.HARNESS.rindex("int main(")] + MAIN)
         binary = base / "fixture"
         command = ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-deprecated-declarations", "-O1", "-framework", "Foundation", "-I" + str(prefix / "include"), "-I" + str(ROOT / "src/AppState"), "-L" + str(prefix / "lib"), "-Wl,-rpath," + str(prefix / "lib"), str(harness)]
-        command += [str(ROOT / "src/AppState" / name) for name in ("Archive.m", "State.m", "Index.m")]
+        command += [str(ROOT / "src/AppState" / name) for name in ("Archive.m", "State.m", "Index.m", "DirectoryExchange.c")]
         zstd = os.environ.get("ZSTD_PREFIX") or next((p for p in ("/opt/homebrew/opt/zstd", "/usr/local/opt/zstd") if Path(p, "lib").is_dir()), None)
         if zstd:
             command += ["-L" + str(Path(zstd) / "lib"), "-Wl,-rpath," + str(Path(zstd) / "lib")]

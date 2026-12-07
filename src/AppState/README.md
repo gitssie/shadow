@@ -12,8 +12,11 @@ module itself has no UIKit or device-service dependency.
 Manager uses the helper's `queryCatalog` action for bounded pages, title/note/business-note
 substring search and optional configuration-region, business-status and order-date filtering. The original
 `catalog` and `externalCatalog` responses remain available. Queries return
-`currentSnapshot` and `restorePending` separately from filtered page items, so
-searching or paging cannot change current-environment action guards.
+`currentSnapshot` and `restorePending` separately from filtered page items.
+While a restore or reset is pending, `recoverySnapshot` supplies the recovery
+target independently of search and pagination. An active directory slot whose
+data has been consumed is projected as `activeWithoutBackup` so Manager can
+display the active environment and retain its editable metadata.
 
 The database is `.index/backup-index.sqlite` under the backup root.
 It contains one table, `backup_entries`, keyed by `(bundleID, idfv)`. Names and
@@ -68,12 +71,40 @@ to JSON null by the network adapter. No requester or ownership claim is needed.
 ```text
 /private/var/mobile/Library/ShadowBackups/<BundleID>/
   .lock
-  pending.plist                  # only while a restore is incomplete
+  pending.plist                  # an incomplete environment switch, reset, or state import
   snapshots/<canonical-IDFV>/
     manifest.plist
-    data.tar.zst
+    data/                        # new local backups
     state.tar.zst
 ```
+
+The storage reader distinguishes directory data and legacy `data.tar.zst` by
+checking the actual entries. A slot with both is invalid. No SQLite format
+column is required. The helper expands a legacy data archive in staging before
+switching into it. Extraction verifies the compressed stream as it reads it
+and reuses the extracted entry metadata. Legacy archives contain no external
+Cookie data.
+
+After stopping the app and its extensions, a switch exchanges the entries of
+authorized app, extension, and App Group containers. It also exchanges the
+app-specific WebKit, HTTPStorages, Cookies, Caches and Saved Application State
+entries in shared storage. Container roots, registration files and the main
+container's `Library/SplashBoard` stay in place. If that protected subtree is
+present, the surrounding `Library` directory stays in place and the helper
+exchanges its eligible children.
+
+Each exchange is atomic on the same filesystem. The pending file records both
+IDFVs, pinned entries and progress so a retry can continue after an
+interruption. The switch parks the original live file inodes under the outgoing
+IDFV when saving it and consumes the incoming data directory. It restores the
+incoming logical state and verifies it before clearing the pending file. The
+fingerprint and IDFV are committed last. Standalone backup captures a directory
+copy because it leaves the active environment in place.
+
+Routine switching checks the planned entries and does not reread their file
+contents. Saving the outgoing environment records file metadata and sizes once,
+then updates the affected parent directories after the moves. Explicit recheck
+validates that inventory and checks contents where the manifest records hashes.
 
 The manifest format is `ShadowAppState2`. Previous single-archive snapshots are
 not accepted. It records Bundle ID, IDFV, title, note,
@@ -87,13 +118,14 @@ original paths in the data archive; the preferences payload also records scoped
 iOS preference values for cache-coherent import and external preference domains. Restore locks the fingerprint through the backend.
 
 A backup with the same IDFV updates that snapshot and retains title/note unless
-explicitly supplied. Both staged archives must pass full verification before
-publication together with their manifest. Existing directories are exchanged atomically with Darwin
+explicitly supplied. Staged data and state pass verification before publication
+together with their manifest. Existing directories are exchanged atomically with Darwin
 `renameatx_np(RENAME_SWAP)`; the old snapshot is not deleted before publication.
 Per-app file locks reject overlapping operations. Storage directories are private
-and links are not accepted as storage nodes. On iOS the complete backup
-storage tree belongs to `mobile:mobile` (UID/GID 501), with directories `0700`
-and files `0600`, allowing mobile-context sync tools to access it. The privileged
+and links are not accepted as storage nodes. On iOS the private storage
+wrappers belong to `mobile:mobile` (UID/GID 501), with directories `0700`
+and manifest/archive files `0600`. Expanded app data keeps its native numeric
+ownership and permissions inside those wrappers. The privileged
 helper retains authority over live app containers and Keychain operations; that
 authority does not determine backup ownership. The store accepts explicit storage
 UID/GID, while its default initializer uses the current effective UID/GID for host
@@ -194,10 +226,11 @@ IDFV already has a snapshot, saving is mandatory for a new restoration; requesti
 An existing pending recovery still retries without capturing partial live data.
 
 
-The storage transition barrier is independent of UI progress pacing. After a
-confirmed stop, capture and non-saving restore wait at least three seconds while
-the backend continuously checks process and container authority. A saving restore
-uses the capture barrier, then waits one second after the verified current backup.
+The storage transition barrier is independent of UI progress pacing. Native
+directory switching and backup use one continuous three-second quiet window
+after the last related process exits. During that window the helper checks
+processes and container authority; a return of the target resets the quiet window.
+Legacy restore retains the additional waits around its own write boundaries.
 Backup-and-reset also waits one second between verified backup and reset.
 After clearing all containers, restore synchronizes their directory trees, waits
 one second, and verifies that no application data reappeared before extraction.
@@ -207,10 +240,12 @@ wait, restarted target, changed container, or late data stops the operation;
 mutation retains the pinned pending recovery source. Waiting never substitutes
 for checksum verification or retries a destructive step.
 
-Restoration matches archived container identities to the currently authorized
-containers, so changed container UUID paths and app version/build values do not
-by themselves block a reinstall or update. Every archived container must have an
-authorized destination; missing destinations fail before mutation. Credential
+Legacy tar restoration maps archived container identities to the currently
+authorized containers and can relocate absolute links to changed container UUID
+paths. Directory rotation requires the saved container and external path mapping
+to match the current installation, since it moves the subtrees without rewriting
+their contents. Every archived container must have an authorized destination;
+missing destinations fail before mutation. Credential
 records are validated against current authorization rather than requiring the
 archived and current group lists to match. The live installation remains pinned
 throughout the operation. All current containers are cleared, including newly
@@ -291,12 +326,11 @@ Host and compile/link checks do not verify live iOS permissions, Keychain
 entitlement behavior, file protection, UIKit rendering, or app compatibility after
 restore. Those require device verification before release.
 
-Restoration fully verifies extracted files against `data.tar.zst` before replaying
-preferences from `state.tar.zst`. It then verifies logical preferences and Keychain
-records, synchronizes all writes and commits the fingerprint. The data archive
-is unchanged. Verification-only identity finalization still requires the original
-raw-file baseline: if preference replay changed that baseline, finalization fails
-and retains pending recovery state without replaying or claiming data verification.
+Directory restore checks the stored files, exchanges them with the live
+environment, then restores and verifies preferences and Keychain records. It
+synchronizes file changes before committing the fingerprint. The older archive
+recovery path verifies extracted files against `data.tar.zst` when resuming an
+interrupted restore from an earlier version.
 
 ## External helper API
 
@@ -314,21 +348,29 @@ wire result. The network adapter maps that value to JSON null. Malformed identit
 is an error. Export returns raw bytes plus manifest/state/data hashes; state
 export requires the expected state hash, but no ownership claim or matching
 requester. Downloading never changes ownership. Import receives both complete files and
-the expected current manifest hash. It rejects pending restoration sources and
-changes to immutable snapshot fields, copies the existing data archive into a
-private stage, verifies both complete archives and logical payload identity, and
-publishes the complete snapshot with a directory exchange. It never modifies
-live application state. Interrupted private stages are collected by the existing
-exclusive-operation cleanup. Permissions and device preference visibility still
-require device verification.
+the expected current manifest hash. It protects pending restoration sources
+and immutable snapshot fields. Directory backups retain their existing data
+tree while `pending.plist` coordinates replacement of the state archive and
+manifest. A subsequent write can finish an interrupted import. Legacy backups
+use staged publication of the two archives and manifest. State transfers do
+not modify the live application.
 
 ## Atomic backup and reset
+
+Manager's **Backup and clean** button uses this action. Before cleanup, the
+helper saves logical state and parks the original files in the current IDFV's
+directory backup on the same filesystem. The live container roots remain in
+place. Standard folders are exchanged for empty folders; the main Library
+stays in place only if it contains protected SplashBoard data. If
+parking is interrupted, Restore can finish parking and recover the old IDFV,
+including when the backup has yet to be published. The combined action retains
+installed-bundle receipts and system-managed SplashBoard storage. Standalone
+Backup keeps using a directory copy.
 
 `backupAndResetBundle:expectedIDFV:reset:error:` keeps the exclusive snapshot lock
 through stop/identity validation, verified backup publication, full native reset,
 and verification of a new locked fingerprint. The helper action `backupAndReset`
-requires only `idfv`; clients cannot select steps or skip backup. It uses the same
-cleanup step/finalize/recheck functions as Manager and leaves the app stopped.
+requires only `idfv`. It clears the captured preference scopes and leaves the app stopped.
 
 Before the first cleanup mutation, the verified source is pinned in the existing
 pending record with `resetRecovery` and phase `resetting`. Failure or interruption

@@ -27,12 +27,21 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
 - (nullable NSDictionary *)captureFingerprintForTarget:(NSDictionary *)target error:(NSError **)error;
 - (BOOL)validateFingerprint:(NSDictionary *)fingerprint target:(NSDictionary *)target error:(NSError **)error;
 - (BOOL)restoreFingerprint:(NSDictionary *)fingerprint target:(NSDictionary *)target error:(NSError **)error;
+@optional
+// Stop and settle in one continuous quiet window, when supported by the backend.
+- (BOOL)stopTarget:(NSDictionary *)target settleFor:(NSTimeInterval)duration error:(NSError **)error;
+// Validate an imported Keychain payload against the live records already
+// captured in the same stopped-app operation.
+- (BOOL)validateKeychain:(NSArray<NSDictionary *> *)records
+ againstCapturedKeychain:(NSArray<NSDictionary *> *)current
+                  target:(NSDictionary *)target error:(NSError **)error;
 @end
 
 @interface SHDWAppStateStore : NSObject
 @property(nonatomic, copy, nullable) SHDWStateProgress progressHandler;
 // Cooperative caller context, not an authentication credential. Defaults to phone.
 @property(nonatomic, copy, nullable) NSString *requester;
+@property(nonatomic) BOOL usesDirectoryBackups;
 @property(nonatomic, copy, nullable) NSString * _Nullable (^currentIdentityProvider)(NSString *bundleID);
 - (nullable NSDictionary *)ownershipBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error;
 - (nullable NSDictionary *)claimBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error;
@@ -41,7 +50,7 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
 // Storage and restored container entries use this UID/GID; SUID/SGID are rejected.
 - (nullable instancetype)initWithRoot:(NSString *)root ownerUID:(uid_t)uid ownerGID:(gid_t)gid backend:(id<SHDWAppStateBackend>)backend error:(NSError **)error;
 - (nullable instancetype)initWithRoot:(NSString *)root ownerUID:(uid_t)uid ownerGID:(gid_t)gid backend:(id<SHDWAppStateBackend>)backend readOnly:(BOOL)readOnly error:(NSError **)error;
-// snapshots/<canonical IDFV>/manifest.plist + data.tar.zst + state.tar.zst. Metadata is title/note.
+// Each snapshot stores manifest.plist, a data payload, and state.tar.zst. Metadata is title/note.
 - (nullable NSDictionary *)backupBundle:(NSString *)bundleID metadata:(nullable NSDictionary *)metadata error:(NSError **)error;
 // The caller supplies the native full-reset adapter; storage keeps one exclusive
 // lock through identity validation, verified backup publication and reset.

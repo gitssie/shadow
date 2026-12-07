@@ -21,11 +21,11 @@ SHDWAppStateCatalogEntry(NSDictionary *manifest, NSError **error) {
     return nil;
   }
   entry[@"deleteLocked"] = deleteLocked ?: @NO;
-  if ([manifest[@"unavailable"] boolValue]) {
+  if ([manifest[@"unavailable"] boolValue] || (manifest[@"size"] && [manifest[@"resetPending"] boolValue])) {
     entry[@"size"] = @0;
     return entry;
   }
-  NSNumber *dataSize = manifest[@"archiveInfo"][@"archiveSize"],
+  NSNumber *dataSize = (manifest[@"archiveInfo"][@"archiveSize"] ?: manifest[@"archiveInfo"][@"logicalSize"]),
            *stateSize = manifest[@"stateArchiveInfo"][@"archiveSize"] ?: @0;
   if (![dataSize isKindOfClass:NSNumber.class] ||
       ![stateSize isKindOfClass:NSNumber.class] ||

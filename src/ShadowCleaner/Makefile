@@ -2,7 +2,7 @@ include ../../build-support/build-lanes.mk
 include $(THEOS)/makefiles/common.mk
 
 TOOL_NAME = shadow-cleaner
-shadow-cleaner_FILES = main.m Cleaner.m ../AppState/Archive.m ../AppState/State.m ../AppState/Index.m
+shadow-cleaner_FILES = main.m Cleaner.m ../AppState/Archive.m ../AppState/State.m ../AppState/Index.m ../AppState/DirectoryExchange.c
 APP_STATE_LANE = $(if $(SHADOW_LANE),$(SHADOW_LANE),rootful-modern)
 APP_STATE_DEPS_ROOT = $(abspath $(if $(PREBUILT_ROOT),$(PREBUILT_ROOT),../../../prebuilt))/app-state/$(APP_STATE_LANE)
 APP_STATE_PREFIX = $(APP_STATE_DEPS_ROOT)/$(THEOS_CURRENT_ARCH)

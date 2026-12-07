@@ -1,4 +1,5 @@
 #import "BackupPromptViewController.h"
+#import "CleanupRow.h"
 #import "Services/BackupService.h"
 #import "Services/InstalledApplications.h"
 #import "Services/OperationCoordinator.h"
@@ -14,11 +15,17 @@
 @property(nonatomic, strong) UIImageView *actionIcon;
 @property(nonatomic, strong) UIButton *action;
 @property(nonatomic, strong) UIButton *direct;
-@property(nonatomic, strong) UIActivityIndicatorView *spinner;
 @property(nonatomic) BOOL working;
 @property(nonatomic) BOOL finishing;
 @property(nonatomic) BOOL checkingCatalog;
 @property(nonatomic) BOOL canDiscard;
+@property(nonatomic, copy) NSString *currentIDFV;
+@property(nonatomic) BOOL restorePending;
+@property(nonatomic) BOOL cleanupCompleted;
+@property(nonatomic, strong) NSError *operationError;
+@property(nonatomic, strong) UIStackView *progressCard;
+@property(nonatomic, copy) NSArray<SHDWCleanupRow *> *progressRows;
+@property(nonatomic) NSUInteger activeProgressIndex;
 @end
 
 @implementation SHDWBackupPromptViewController
@@ -32,16 +39,28 @@
     self.message = [UILabel new]; self.message.text = SHDWText(@"Cleaning removes current app data. Back up first to keep it."); self.message.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleFootnote] scaledFontForFont:[UIFont systemFontOfSize:13]]; self.message.adjustsFontForContentSizeCategory = YES; self.message.numberOfLines = 0; self.message.textColor = UIColor.secondaryLabelColor;
     self.action = [UIButton new]; self.action.backgroundColor = SHDWAccent(); self.action.layer.cornerRadius = 14; self.action.accessibilityIdentifier = @"cleanup.backup-start"; self.action.accessibilityLabel = SHDWText(@"Backup and clean"); [self.action addTarget:self action:@selector(backup) forControlEvents:UIControlEventTouchUpInside];
     self.actionTitle = [UILabel new]; self.actionTitle.text = SHDWText(@"Backup and clean"); self.actionTitle.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleHeadline] scaledFontForFont:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]]; self.actionTitle.adjustsFontForContentSizeCategory = YES; self.actionTitle.textColor = UIColor.whiteColor; self.actionTitle.numberOfLines = 0; self.actionTitle.textAlignment = NSTextAlignmentCenter;
-    self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium]; self.spinner.color = UIColor.whiteColor; self.spinner.hidesWhenStopped = YES; self.spinner.hidden = YES;
     self.actionIcon = [[UIImageView alloc] initWithImage:SHDWSymbol(@"archivebox", 20)]; self.actionIcon.tintColor = UIColor.whiteColor; self.actionIcon.contentMode = UIViewContentModeScaleAspectFit;
-    UIStackView *actionContent = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionIcon, self.spinner, self.actionTitle]]; actionContent.spacing = 8; actionContent.alignment = UIStackViewAlignmentCenter; actionContent.userInteractionEnabled = NO; actionContent.accessibilityElementsHidden = YES;
+    UIStackView *actionContent = [[UIStackView alloc] initWithArrangedSubviews:@[self.actionIcon, self.actionTitle]]; actionContent.spacing = 8; actionContent.alignment = UIStackViewAlignmentCenter; actionContent.userInteractionEnabled = NO; actionContent.accessibilityElementsHidden = YES;
     self.direct = [UIButton buttonWithType:UIButtonTypeCustom]; self.direct.accessibilityLabel = SHDWText(@"Clean directly"); self.direct.accessibilityIdentifier = @"cleanup.backup-skip"; [self.direct addTarget:self action:@selector(continueToCleanup) forControlEvents:UIControlEventTouchUpInside];
     UIImageView *directIcon = [[UIImageView alloc] initWithImage:SHDWSymbol(@"sparkles", 20)]; directIcon.tintColor = SHDWAccent(); directIcon.contentMode = UIViewContentModeScaleAspectFit;
     UILabel *directTitle = [UILabel new]; directTitle.text = SHDWText(@"Clean directly"); directTitle.textColor = SHDWAccent(); directTitle.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont systemFontOfSize:15]]; directTitle.adjustsFontForContentSizeCategory = YES; directTitle.numberOfLines = 0;
     UIStackView *directContent = [[UIStackView alloc] initWithArrangedSubviews:@[directIcon, directTitle]]; directContent.spacing = 8; directContent.alignment = UIStackViewAlignmentCenter; directContent.userInteractionEnabled = NO; directContent.accessibilityElementsHidden = YES; directContent.translatesAutoresizingMaskIntoConstraints = NO; [self.direct addSubview:directContent];
     [NSLayoutConstraint activateConstraints:@[[self.actionIcon.widthAnchor constraintEqualToConstant:20], [self.actionIcon.heightAnchor constraintEqualToConstant:20], [directIcon.widthAnchor constraintEqualToConstant:20], [directIcon.heightAnchor constraintEqualToConstant:20], [directContent.centerXAnchor constraintEqualToAnchor:self.direct.centerXAnchor], [directContent.centerYAnchor constraintEqualToAnchor:self.direct.centerYAnchor], [directContent.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.direct.leadingAnchor constant:16], [directContent.trailingAnchor constraintLessThanOrEqualToAnchor:self.direct.trailingAnchor constant:-16], [directContent.topAnchor constraintGreaterThanOrEqualToAnchor:self.direct.topAnchor constant:10], [directContent.bottomAnchor constraintLessThanOrEqualToAnchor:self.direct.bottomAnchor constant:-10]]];
     [self.contentStack setCustomSpacing:8 afterView:self.contentStack.arrangedSubviews.firstObject];
-    for (UIView *view in @[self.message, self.action, self.direct]) [self.contentStack addArrangedSubview:view];
+    self.progressCard = [UIStackView new]; self.progressCard.axis = UILayoutConstraintAxisVertical;
+    self.progressCard.backgroundColor = UIColor.whiteColor; self.progressCard.layer.cornerRadius = 16; self.progressCard.clipsToBounds = YES; self.progressCard.hidden = YES;
+    NSArray *steps = @[@"stop", @"backup", @"preferences", @"files", @"web", @"keychain", @"fingerprint", @"verify"];
+    NSArray *titles = @[@"Waiting for app to close", @"Back up current data", @"Preferences and caches", @"Application data", @"Web data", @"Keychain", @"Refresh fingerprint", @"Verify cleanup"];
+    NSArray *symbols = @[@"app", @"archivebox", @"slider.horizontal.3", @"doc.text", @"globe", @"key", @"touchid", @"checkmark.shield"];
+    NSMutableArray *rows = [NSMutableArray new];
+    for (NSUInteger i = 0; i < steps.count; i++) {
+        SHDWCleanupRow *row = [[SHDWCleanupRow alloc] initWithStep:steps[i] title:titles[i] symbol:symbols[i]];
+        row.progressOnly = YES; row.selectedForCleanup = NO; row.enabled = NO;
+        [row showState:@"pending" message:nil];
+        [self.progressCard addArrangedSubview:row]; [rows addObject:row];
+    }
+    self.progressRows = rows;
+    for (UIView *view in @[self.message, self.progressCard, self.action, self.direct]) [self.contentStack addArrangedSubview:view];
     [self.contentStack setCustomSpacing:16 afterView:self.message]; [self.contentStack setCustomSpacing:6 afterView:self.action];
     actionContent.translatesAutoresizingMaskIntoConstraints = NO; [self.action addSubview:actionContent];
     [NSLayoutConstraint activateConstraints:@[[self.action.heightAnchor constraintGreaterThanOrEqualToConstant:48], [actionContent.centerXAnchor constraintEqualToAnchor:self.action.centerXAnchor], [actionContent.centerYAnchor constraintEqualToAnchor:self.action.centerYAnchor], [actionContent.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.action.leadingAnchor constant:16], [actionContent.trailingAnchor constraintLessThanOrEqualToAnchor:self.action.trailingAnchor constant:-16], [actionContent.topAnchor constraintGreaterThanOrEqualToAnchor:self.action.topAnchor constant:12], [actionContent.bottomAnchor constraintLessThanOrEqualToAnchor:self.action.bottomAnchor constant:-12], [self.direct.heightAnchor constraintGreaterThanOrEqualToConstant:44]]];
@@ -50,49 +69,100 @@
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)updateControls {
-    self.action.enabled = !self.working && !self.finishing && !self.checkingCatalog;
-    self.direct.enabled = self.action.enabled && self.canDiscard;
+    self.action.enabled = !self.working && !self.finishing && (self.cleanupCompleted || (!self.checkingCatalog && !self.restorePending && self.currentIDFV.length));
+    self.direct.enabled = !self.cleanupCompleted && !self.working && !self.finishing && !self.checkingCatalog && !self.restorePending && self.canDiscard;
     self.action.alpha = self.action.enabled ? 1 : 0.7;
     self.direct.alpha = self.direct.enabled ? 1 : 0.35;
 }
 - (void)refreshCatalog {
-    if (self.working || self.finishing || self.checkingCatalog) return;
+    if (self.cleanupCompleted || self.working || self.finishing || self.checkingCatalog) return;
     self.checkingCatalog = YES; self.canDiscard = NO; [self updateControls];
     __weak typeof(self) weakSelf = self;
-    [self.service loadCatalog:^(NSArray *catalog, NSError *error) {
+    [self.service loadCatalogForSearch:@"" region:nil offset:0 refresh:NO ascending:NO completion:^(NSDictionary *result, NSError *error) {
         typeof(self) self = weakSelf; if (!self) return;
         self.checkingCatalog = NO;
         NSDictionary *profile = [[SHDWFingerprintStore sharedStore] profileForBundleIdentifier:self.application.bundleIdentifier];
-        self.canDiscard = !error && SHDWBackupCanCleanDirectly(catalog, profile);
-        if (error) { self.message.textColor = UIColor.systemRedColor; self.message.text = error.localizedDescription; }
-        else { self.message.textColor = UIColor.secondaryLabelColor; self.message.text = SHDWText(@"Cleaning removes current app data. Back up first to keep it."); }
+        self.currentIDFV = result[@"currentIDFV"];
+        self.restorePending = [result[@"restorePending"] boolValue];
+        self.canDiscard = result && !error && (self.currentIDFV.length ? ![result[@"currentSnapshot"] count] : !profile.count);
+        NSError *visibleError = self.operationError ?: error;
+        if (visibleError) { self.message.textColor = UIColor.systemRedColor; self.message.text = visibleError.localizedDescription; }
+        else { self.message.textColor = UIColor.secondaryLabelColor; self.message.text = SHDWText(self.restorePending ? @"Retry the interrupted restore without backing up partial data." : @"Cleaning removes current app data. Back up first to keep it."); }
         [self updateControls]; [self.presentationController.containerView setNeedsLayout];
     }];
 }
 - (void)setWorking:(BOOL)working {
-    _working = working; self.modalInPresentation = working; self.closeButton.enabled = !working; [self updateControls];
+    _working = working; self.modalInPresentation = working || self.cleanupCompleted; self.closeButton.enabled = !working; [self updateControls];
     self.closeButton.alpha = working ? 0.45 : 1;
-    self.actionIcon.hidden = working; self.spinner.hidden = !working; if (working) [self.spinner startAnimating]; else [self.spinner stopAnimating];
-    self.actionTitle.text = SHDWText(working ? @"Backing up data" : @"Backup and clean"); self.action.accessibilityLabel = self.actionTitle.text;
+    self.actionIcon.hidden = working || self.operationError != nil;
+    [self setActionLabel:self.cleanupCompleted ? @"Done" : @"Backup and clean"];
+}
+- (void)setActionLabel:(NSString *)title {
+    self.actionTitle.text = SHDWText(title);
+    self.action.accessibilityLabel = self.actionTitle.text;
+}
+- (void)showProgressStep:(NSString *)step {
+    NSUInteger next = [self.progressRows indexOfObjectPassingTest:^BOOL(SHDWCleanupRow *row, NSUInteger index, BOOL *stop) {
+        (void)index; (void)stop; return [row.step isEqual:step];
+    }];
+    if (next == NSNotFound || (self.activeProgressIndex != NSNotFound && next <= self.activeProgressIndex)) return;
+    if (self.activeProgressIndex != NSNotFound)
+        [self.progressRows[self.activeProgressIndex] showState:@"completed" message:nil];
+    self.activeProgressIndex = next;
+    SHDWCleanupRow *row = self.progressRows[next];
+    [row showState:@"running" message:nil];
+    [self requestSheetLayout];
+    [self.presentationController.containerView layoutIfNeeded];
+    [self scrollToView:row animated:NO];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, row.titleLabel.text);
 }
 - (void)backup {
     if (!self.action.enabled || self.working || self.finishing || [SHDWOperationCoordinator isRunning]) return;
-    self.working = YES; self.message.textColor = UIColor.secondaryLabelColor; self.message.text = SHDWText(@"Backing up data");
+    if (self.cleanupCompleted) { [self finishWithCleanupCompleted:YES]; return; }
+    self.operationError = nil;
+    self.working = YES; self.message.textColor = UIColor.secondaryLabelColor; self.message.hidden = YES;
+    self.direct.hidden = YES; self.progressCard.hidden = NO;
+    self.sheetTitle = SHDWText(@"Backup and clean");
+    self.activeProgressIndex = NSNotFound;
+    for (SHDWCleanupRow *row in self.progressRows) [row showState:@"pending" message:nil];
+    [self requestSheetLayout];
     __weak typeof(self) weakSelf = self;
-    [self.service performAction:@"backup" request:@{} progress:^(NSDictionary *event) {
+    [self.service performAction:@"backupAndReset" request:@{@"idfv":self.currentIDFV} progress:^(NSDictionary *event) {
         typeof(self) self = weakSelf; if (!self) return;
-        NSString *stage = event[@"stage"] ?: @""; self.message.text = SHDWText([stage containsString:@"verify"] || [stage isEqual:@"recheck"] ? @"Verifying backup" : @"Backing up data");
+        NSString *stage = event[@"stage"] ?: @"";
+        if ([event[@"phase"] isEqual:@"reset"]) [self showProgressStep:stage];
+        else if ([event[@"phase"] isEqual:@"backup"]) [self showProgressStep:[stage isEqual:@"stop"] ? @"stop" : @"backup"];
     } completion:^(id result, NSError *error) {
-        (void)result; typeof(self) self = weakSelf; if (!self) return; self.working = NO;
-        if (error) { [self refreshCatalog]; self.message.textColor = UIColor.systemRedColor; self.message.text = error.localizedDescription; [self.presentationController.containerView setNeedsLayout]; UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, error.localizedDescription); }
-        else [self continueToCleanupAfterBackup:YES];
+        (void)result; typeof(self) self = weakSelf; if (!self) return;
+        self.cleanupCompleted = error == nil;
+        self.operationError = error;
+        self.working = NO;
+        self.message.hidden = NO;
+        if (error) {
+            if (self.activeProgressIndex != NSNotFound)
+                [self.progressRows[self.activeProgressIndex] showState:@"failed" message:nil];
+            [self refreshCatalog]; self.message.textColor = UIColor.systemRedColor; self.message.text = error.localizedDescription;
+            [self requestSheetLayout]; UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, error.localizedDescription);
+        }
+        else {
+            for (SHDWCleanupRow *row in self.progressRows) [row showState:@"completed" message:nil];
+            self.actionIcon.image = SHDWSymbol(@"checkmark.circle", 20);
+            self.message.text = SHDWText(@"Backup and cleanup complete");
+            [self requestSheetLayout];
+            [self.presentationController.containerView layoutIfNeeded];
+            [self scrollToView:self.action animated:NO];
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, self.message.text);
+        }
     }];
 }
-- (void)continueToCleanup { if (self.direct.enabled) [self continueToCleanupAfterBackup:NO]; }
-- (void)continueToCleanupAfterBackup:(BOOL)backupCompleted {
+- (void)continueToCleanup { if (self.direct.enabled) [self finishWithCleanupCompleted:NO]; }
+- (void)finishWithCleanupCompleted:(BOOL)cleanupCompleted {
     if (self.working || self.finishing || [SHDWOperationCoordinator isRunning]) return;
     self.finishing = YES; self.action.enabled = NO; self.direct.enabled = NO; self.closeButton.enabled = NO;
-    void (^proceed)(BOOL) = [self.proceed copy]; [self dismissViewControllerAnimated:YES completion:^{ if (proceed) proceed(backupCompleted); }];
+    void (^proceed)(BOOL) = [self.proceed copy]; [self dismissViewControllerAnimated:YES completion:^{ if (proceed) proceed(cleanupCompleted); }];
 }
-- (void)close { if (!self.working && !self.finishing) [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)close {
+    if (self.cleanupCompleted) { [self finishWithCleanupCompleted:YES]; return; }
+    if (!self.working && !self.finishing) [self dismissViewControllerAnimated:YES completion:nil];
+}
 @end

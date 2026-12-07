@@ -124,7 +124,7 @@ Manager's `editBusiness` action takes `idfv` and a `business` dictionary contain
 `businessStatus`, `businessNote` (at most 1000 characters), and optional positive,
 finite Unix seconds `orderedAt`. The edit replaces these business fields together;
 omitting `orderedAt` clears it. `businessUpdatedAt` is set by storage. Status codes
-are `unset`, `listing`, `listed`, `ordered`, `shipped`, `awaiting_inspection`,
+are `unset`, `listing`, `listed`, `ordered`, `printed`, `shipped`, `awaiting_inspection`,
 `withdrawing`, `completed`, and `dead`. The result is `{edited: true}`. These local
 SQLite fields appear in indexed queries; they do not alter snapshot manifests,
 the snapshot note, or the snapshot transfer format.

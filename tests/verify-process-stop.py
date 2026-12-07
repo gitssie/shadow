@@ -159,6 +159,16 @@ int main(void) { @autoreleasepool {
     Require(now>=1.2&&[quietResult[@"waitSeconds"]doubleValue]>=1.2,@"stop did not wait one quiet second after exit");Unrelated();
     quietTarget=Fixture(YES);[processes removeObjectForKey:@200];respawnDuringQuiet=YES;Stop(quietTarget);
     Require(!respawnDuringQuiet&&[signals isEqual:@[@100,@100]]&&now>=1.9,@"reappearing target did not restart one-second quiet window");Unrelated();
+    quietTarget=Fixture(YES);[processes removeObjectForKey:@200];respawnDuringQuiet=YES;
+    __block NSUInteger authorityChecks=0;
+    StopAndSettle(quietTarget,3.0,^{ authorityChecks++; });
+    Require(!respawnDuringQuiet&&[signals isEqual:@[@100,@100]]&&now>=3.9&&now<4.2&&authorityChecks>=30,
+            @"combined stop did not wait for one three-second window after a respawn");Unrelated();
+    quietTarget=Fixture(YES);[processes removeObjectForKey:@200];
+    BOOL lostAuthority=NO;
+    @try { StopAndSettle(quietTarget,3.0,^{ Require(now<0.7,@"authority lost"); }); }
+    @catch(NSException *e) { lostAuthority=[e.reason isEqual:@"authority lost"]; }
+    Require(lostAuthority&&now<1.0,@"combined stop ignored authority loss during its quiet window");
     NSDictionary *target=Fixture(YES);Require(!TargetStopped(target),@"live target accepted");NSDictionary *result=Stop(target);Require(TargetStopped(target),@"stopped target rejected");
     Require(lateWrite&&now>=1.3&&[result[@"webKitProcesses"] intValue]==1,@"did not wait for late writer");
     Require([signals isEqual:@[@100]],@"natural WebKit exit interrupted");Unrelated();

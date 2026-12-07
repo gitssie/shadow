@@ -129,7 +129,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
 prefix=fixtures["archive_prefix"]()
 with tempfile.TemporaryDirectory(prefix="shadow-state-index-integration-") as directory:
     temp=Path(directory);source=temp/"main.m";source.write_text(harness)
-    command=["xcrun","--sdk","macosx","clang","-fobjc-arc","-fblocks","-O1","-Wall","-Wextra","-Werror","-Wno-unused-function","-Wno-deprecated-declarations","-fsanitize=address,undefined","-framework","Foundation","-I"+str(prefix/"include"),"-I"+str(ROOT/"src/AppState"),"-L"+str(prefix/"lib"),"-Wl,-rpath,"+str(prefix/"lib"),str(source),str(ROOT/"src/AppState/Archive.m"),str(ROOT/"src/AppState/State.m"),str(ROOT/"src/AppState/Index.m"),"-larchive","-lzstd","-lsqlite3","-o",str(temp/"test")]
+    command=["xcrun","--sdk","macosx","clang","-fobjc-arc","-fblocks","-O1","-Wall","-Wextra","-Werror","-Wno-unused-function","-Wno-deprecated-declarations","-fsanitize=address,undefined","-framework","Foundation","-I"+str(prefix/"include"),"-I"+str(ROOT/"src/AppState"),"-L"+str(prefix/"lib"),"-Wl,-rpath,"+str(prefix/"lib"),str(source),str(ROOT/"src/AppState/Archive.m"),str(ROOT/"src/AppState/State.m"),str(ROOT/"src/AppState/Index.m"),str(ROOT/"src/AppState/DirectoryExchange.c"),"-larchive","-lzstd","-lsqlite3","-o",str(temp/"test")]
     zstd=next((Path(p)for p in [os.environ.get("ZSTD_PREFIX",""),"/opt/homebrew/opt/zstd","/usr/local/opt/zstd"]if p and Path(p,"lib").exists()),None)
     if zstd:command += ["-L"+str(zstd/"lib"),"-Wl,-rpath,"+str(zstd/"lib")]
     subprocess.run(command,check=True)

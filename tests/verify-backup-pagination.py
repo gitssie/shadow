@@ -31,6 +31,7 @@ enum { UIControlStateNormal, UIAccessibilityAnnouncementNotification };
 static void UIAccessibilityPostNotification(int value, id message) { (void)value; (void)message; }
 static NSString *SHDWText(NSString *value) { return value; }
 static id __attribute__((unused)) SHDWRegionFilterSymbol(NSString *region) { return [@"region-filter-" stringByAppendingString:region ?: @"none"]; }
+static id __attribute__((unused)) SHDWSymbol(NSString *name, CGFloat size) { (void)size; return name; }
 static id SHDWAccent(void) { return @"accent"; }
 static NSString *CanonicalIDFV(NSString *value) { return value.length ? value : nil; }
 static NSString *ProgressTitle(NSDictionary *event) { return event[@"stage"]; }
@@ -44,7 +45,7 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 + (id)secondaryLabelColor { return @"secondary"; }
 @end
 @interface UIView : NSObject
-@property BOOL enabled, hidden, userInteractionEnabled, dragging, decelerating, animating;
+@property BOOL enabled, hidden, userInteractionEnabled, dragging, decelerating, animating, on;
 @property double constant, alpha;
 @property CGPoint contentOffset;
 @property CGRect bounds;
@@ -52,6 +53,7 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @property UIEdgeInsets adjustedContentInset;
 @property(copy) NSString *text, *bundleIdentifier, *accessibilityLabel, *accessibilityValue, *title;
 @property(strong) id textColor, tableFooterView, image, tintColor;
+@property(strong) UIView *symbol;
 - (void)setImage:(id)image forState:(NSInteger)state;
 - (void)setWorking:(BOOL)value;
 - (void)setTitle:(NSString *)title forState:(NSInteger)state;
@@ -86,11 +88,16 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @property BOOL byOrder;
 @property BOOL refresh, ascending;
 @property BOOL running;
+- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion;
 - (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion;
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(void (^)(NSDictionary *))progress completion:(void (^)(id, NSError *))completion;
 - (void)finishPage:(NSDictionary *)page error:(NSError *)error;
 @end
 @implementation Service
+- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion {
+    [self loadCatalogForSearch:search region:region businessStatus:nil orderedFrom:nil orderedTo:nil sortByOrderDate:NO offset:offset refresh:refresh ascending:ascending completion:completion];
+}
+
 - (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion {
     NSCAssert(!self.pageCompletion, @"overlapping requests");
     self.businessStatus=status; self.orderedFrom=from; self.orderedTo=to; self.byOrder=byOrder;
@@ -108,7 +115,7 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @property(strong) Service *service;
 @property(strong) UIView *regionButton, *searchField, *status, *table, *tableHeight, *selector, *action, *pagingSpinner, *listBackground, *listSpinner, *selected, *emptyIcon, *sortButton, *businessFilterButton;
 @property(nonatomic,copy) NSArray *catalog, *visibleCatalog;
-@property(copy) NSDictionary *currentBackup;
+@property(copy) NSDictionary *currentBackup, *recoverySnapshot;
 @property(copy) NSString *liveIDFV, *regionFilter, *businessFilter, *orderDateFilter;
 @property(strong) NSNumber *orderedFrom, *orderedTo;
 @property BOOL sortByOrderDate;
@@ -140,12 +147,19 @@ RESTORE = r'''
 @interface RestoreController : NSObject
 @property(strong) Service *service;
 @property(copy) void (^completion)(void);
-@property BOOL dismissed;
+@property BOOL dismissed, retryCatalog, sameIDFV, requiresRecovery, requiresCurrentBackup, savePreference, completed;
+@property(strong) UIView *action, *saveCurrent, *status, *saveRow, *hint;
+@property(copy) NSDictionary *snapshot;
+- (void)refreshRecoveryState;
+- (void)updateTitle;
+- (void)requestSheetLayout;
 - (void)notifyCompletion;
 - (void)close;
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion;
 @end
 @implementation RestoreController
+- (void)updateTitle {}
+- (void)requestSheetLayout {}
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion {
     (void)animated; (void)completion; self.dismissed=YES;
 }
@@ -224,6 +238,14 @@ int main(void) { @autoreleasepool {
     c.searchField.text=@"new search"; [c loadCatalog];
     [s finishPage:Page(@[first],1,NO) error:nil];
     Check([s.search isEqual:@"new search"] && !c.catalogFailed && !c.status.text.length && ![c.status.textColor isEqual:UIColor.systemRedColor],@"new successful search clears first-page query error");
+    [c loadCatalog];
+    NSMutableDictionary *pending = [Page(@[],0,NO) mutableCopy];
+    pending[@"restorePending"] = @YES;
+    pending[@"recoverySnapshot"] = @{@"idfv":@"active",@"owner":@"phone",@"restorePending":@YES,
+        @"recoverySource":@YES,@"resetPending":@YES};
+    [s finishPage:pending error:nil];
+    Check(!c.catalog.count && c.action.enabled && [c.action.text isEqual:@"Retry restore"],
+          @"filters hid the primary reset recovery action");
     // Toggle starts a fresh query, preserving search and carrying order to paging.
     c.searchField.text=@"sort search"; [c toggleDateOrder];
     Check(c.dateAscending && s.ascending && s.offset==0 && [s.search isEqual:@"sort search"] && [c.sortButton.image isEqual:@"clock"] && [c.sortButton.tintColor isEqual:UIColor.secondaryLabelColor],@"ascending toggle queries first page with current search");
@@ -332,6 +354,21 @@ int main(void) { @autoreleasepool {
     page[@"currentIDFV"] = @"";
     [c loadCatalog]; [s finishPage:page error:nil];
     Check(!c.liveIDFV,@"absent identity clears prior state");
+    RestoreController *retry = [RestoreController new];
+    retry.service = [Service new]; retry.action = [UIView new]; retry.saveCurrent = [UIView new];
+    retry.status = [UIView new]; retry.snapshot = @{@"idfv":@"saved"};
+    retry.savePreference = YES; retry.requiresRecovery = YES; retry.saveCurrent.on = NO;
+    NSMutableDictionary *rechecked = [Page(@[],0,NO) mutableCopy];
+    rechecked[@"currentSnapshot"] = @{};
+    [retry refreshRecoveryState]; [retry.service finishPage:nil error:error];
+    Check(retry.action.enabled && [retry.action.text isEqual:@"Try again"] && !retry.status.hidden,
+          @"catalog failure stranded the restore sheet");
+    [retry refreshRecoveryState]; [retry.service finishPage:rechecked error:nil];
+    Check(!retry.requiresRecovery && retry.action.enabled && retry.saveCurrent.on,
+          @"interrupted helper without a journal discarded the original save choice");
+    retry.savePreference = NO;
+    [retry refreshRecoveryState]; [retry.service finishPage:rechecked error:nil];
+    Check(!retry.saveCurrent.on, @"refresh overrode an explicit discard choice");
     if(failures)return 1;
     puts("backup pagination: real scroll callbacks, bounded auto paging, spinner, retry, query recovery and operation messages passed");
 } return 0; }
@@ -360,7 +397,7 @@ def main():
     prelude = PRELUDE.replace("#include <stdlib.h>", "#include <stdlib.h>\n" + bounds)
     code = (prelude + "\n".join(method(source, s) for s in signatures)
             + RESTORE + method(source, "- (void)notifyCompletion {")
-            + method(source, "- (void)close {") + SCENARIOS)
+            + method(source, "- (void)close {") + method(source, "- (void)refreshRecoveryState {") + SCENARIOS)
     with tempfile.TemporaryDirectory(prefix="shadow-backup-pagination-") as directory:
         temp = Path(directory)
         harness = temp / "main.m"

@@ -2,9 +2,13 @@
 #import "Index.h"
 #import "Catalog.h"
 #import "BackupStatus.h"
+#import "DataLayout.h"
+#import "DirectoryExchange.h"
+
 #import "../../sdk/AppState/SHDWAppStateCatalogQuery.h"
 #import "../Shadow.framework/Headers/Shadow/FingerprintResetBaseline.h"
 #include <sys/stat.h>
+#include <sys/attr.h>
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,6 +17,24 @@
 #include <stdio.h>
 #include <math.h>
 #import <CommonCrypto/CommonDigest.h>
+
+static BOOL RotationPending(NSDictionary *pending) { return [pending[@"operation"] isEqual:@"directory-rotation"]; }
+static BOOL ResetParking(NSDictionary *pending) {
+    return RotationPending(pending) &&
+        [@[@"reset-parking", @"reset-publishing"] containsObject:pending[@"phase"]];
+}
+static NSMutableDictionary *ResetRecoveryEntry(NSDictionary *pending) {
+    return [@{@"idfv":pending[@"idfv"], @"title":pending[@"title"] ?: pending[@"idfv"],
+        @"date":pending[@"date"], @"note":@"", @"owner":@"phone", @"size":@0,
+        @"restorePending":@YES, @"recoverySource":@YES, @"resetPending":@YES} mutableCopy];
+}
+static BOOL StateImportPending(NSDictionary *pending) { return [pending[@"operation"] isEqual:@"state-import"]; }
+static NSString *TransferHash(NSData *data);
+static NSString *DataPayloadHash(NSDictionary *info, NSError **error) {
+    if (info[@"sha256"]) return info[@"sha256"];
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingSortedKeys error:error];
+    return encoded ? TransferHash(encoded) : nil;
+}
 
 NSString *const SHDWAppStateErrorDomain = @"me.jjolano.shadow.app-state";
 static NSString *const StateFormat = @"ShadowAppState2";
@@ -173,8 +195,8 @@ static id ReadPlistAt(int parent, NSString *name, uid_t uid, gid_t gid, NSError 
     } @finally { close(fd); }
     return result;
 }
-static BOOL WritePlistAt(int parent, NSString *name, id value, NSError **error) {
-    NSData *data = Encode(value, error); if (!data || data.length > MaximumPlistSize) return data ? Fail(error, @"Snapshot metadata is too large.") : NO;
+static BOOL WritePlistDataAt(int parent, NSString *name, NSData *data, NSError **error) {
+    if (!data || data.length > MaximumPlistSize) return data ? Fail(error, @"Snapshot metadata is too large.") : NO;
     NSString *temporary = [@".write-" stringByAppendingString:NSUUID.UUID.UUIDString];
     int fd = openat(parent, temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return POSIXFail(error, @"Cannot write snapshot metadata.");
@@ -187,6 +209,14 @@ static BOOL WritePlistAt(int parent, NSString *name, id value, NSError **error) 
         success = YES;
     } @finally { close(fd); if (!success) unlinkat(parent, temporary.fileSystemRepresentation, 0); }
     return success;
+}
+static BOOL WritePlistAt(int parent, NSString *name, id value, NSError **error) {
+    return WritePlistDataAt(parent, name, Encode(value, error), error);
+}
+static BOOL RotationMetadataOnly(int fd) {
+    struct stat info;
+    if (!fstatat(fd, "data", &info, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return NO;
+    return fstatat(fd, "data.tar.zst", &info, AT_SYMLINK_NOFOLLOW) && errno == ENOENT;
 }
 static BOOL ClearDirectory(int fd, BOOL preserveMetadata, SHDWStateProgress progress, NSError **error);
 static BOOL RemoveChild(int parent, const char *name, SHDWStateProgress progress, NSError **error) {
@@ -290,6 +320,10 @@ static void CollectAbandonedSnapshots(int parent) {
 @property(nonatomic, weak) SHDWStateDirectory *indexOperationDirectory;
 @property(nonatomic, strong) id<SHDWAppStateBackend> backend;
 @end
+static NSArray *RotationIntent(int left, NSString *leftName, int right, NSString *rightName, NSError **error);
+static BOOL ApplyRotationIntent(id intent, int left, NSString *leftName, int right, NSString *rightName, NSError **error);
+static int RotationOpen(int parent, NSString *name);
+
 @implementation SHDWAppStateStore
 #include "StateIndex.inc"
 - (instancetype)initWithRoot:(NSString *)root backend:(id<SHDWAppStateBackend>)backend error:(NSError **)error {
@@ -348,6 +382,11 @@ static void CollectAbandonedSnapshots(int parent) {
     if (create && !MakeDirectory(directory.fd, "snapshots", self.ownerUID, self.ownerGID, YES, error)) { POSIXFail(error, @"Cannot create snapshot storage."); return nil; }
     directory.snapshots = openat(directory.fd, "snapshots", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory.snapshots < 0 || fstat(directory.snapshots, &info) || !PrivateNode(info, YES, self.ownerUID, self.ownerGID)) { Fail(error, @"Snapshot storage is unsafe."); return nil; } directory.snapshotInfo = info;
+    if (exclusive) {
+        NSDictionary *journal = [self pending:directory error:error];
+        if (!journal || (StateImportPending(journal) &&
+            ![self completeStateImport:journal directory:directory error:error])) return nil;
+    }
     return directory;
 }
 - (BOOL)checkDirectory:(SHDWStateDirectory *)directory error:(NSError **)error {
@@ -359,7 +398,35 @@ static void CollectAbandonedSnapshots(int parent) {
     struct stat info;
     if (fstatat(directory.fd, "pending.plist", &info, AT_SYMLINK_NOFOLLOW)) { if (errno == ENOENT) return @{}; POSIXFail(error, @"Cannot inspect restoration state."); return nil; }
     id pending = ReadPlistAt(directory.fd, @"pending.plist", self.ownerUID, self.ownerGID, error);
-    if (![pending isKindOfClass:NSDictionary.class] || !Same(pending[@"format"], StateFormat) || !UUIDValue(pending[@"idfv"]) || !Same(pending[@"idfv"], UUIDValue(pending[@"idfv"])) || !Same(pending[@"bundleID"], directory.path.lastPathComponent) || ![pending[@"archiveSHA"] isKindOfClass:NSString.class] || [pending[@"archiveSHA"] length] != 64 || ![pending[@"date"] isKindOfClass:NSDate.class]) { if (error && !*error) Fail(error, @"Restoration state is invalid."); return nil; }
+    NSString *idfv = [pending isKindOfClass:NSDictionary.class] ? UUIDValue(pending[@"idfv"]) : nil;
+    if (!idfv || !Same(pending[@"idfv"], idfv) || !Same(pending[@"format"], StateFormat) ||
+        !Same(pending[@"bundleID"], directory.path.lastPathComponent)) {
+        if (error && !*error) Fail(error, @"Restoration state is invalid.");
+        return nil;
+    }
+    if (StateImportPending(pending)) {
+        if (UUIDValue(pending[@"transaction"]) && [pending[@"state"] isKindOfClass:NSArray.class] &&
+            [pending[@"manifest"] isKindOfClass:NSArray.class]) return pending;
+        Fail(error, @"State import journal is invalid.");
+        return nil;
+    }
+    if (RotationPending(pending)) {
+        NSString *outgoing = UUIDValue(pending[@"outgoing"]);
+        if (outgoing && Same(pending[@"outgoing"], outgoing) &&
+            (!Same(pending[@"idfv"], outgoing) || Same(pending[@"resetRecovery"], @YES)) &&
+            UUIDValue(pending[@"transaction"]) &&
+            [@[@"exchanging", @"parking", @"publishing", @"replaying", @"identity-pending", @"identity-committed",
+               @"reset-parking", @"reset-publishing"] containsObject:pending[@"phase"]] &&
+            [pending[@"date"] isKindOfClass:NSDate.class] && [pending[@"steps"] isKindOfClass:NSArray.class] &&
+            [pending[@"cursor"] isKindOfClass:NSNumber.class] && [pending[@"saveCurrent"] isKindOfClass:NSNumber.class]) return pending;
+        Fail(error, @"Directory rotation journal is invalid.");
+        return nil;
+    }
+    if (![pending[@"archiveSHA"] isKindOfClass:NSString.class] || [pending[@"archiveSHA"] length] != 64 ||
+        ![pending[@"date"] isKindOfClass:NSDate.class]) {
+        Fail(error, @"Restoration state is invalid.");
+        return nil;
+    }
     if ((![pending[@"stateArchiveSHA"] isKindOfClass:NSString.class] || [pending[@"stateArchiveSHA"] length] != 64)) { Fail(error, @"Restoration state archive identity is invalid."); return nil; }
     if (pending[@"phase"] && ![@[@"resetting", @"restoring", @"identity-pending", @"identity-committed"] containsObject:pending[@"phase"]]) { Fail(error, @"Restoration phase is invalid."); return nil; }
     if(pending[@"resetRecovery"] && (![pending[@"resetRecovery"]isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)pending[@"resetRecovery"])!=CFBooleanGetTypeID())){Fail(error,@"Invalid reset recovery state.");return nil;}
@@ -384,7 +451,27 @@ static void CollectAbandonedSnapshots(int parent) {
         roots[prefix] = physical; mapping[prefix] = @{ @"containerID": identifier, @"nativePath": physical }; pins[prefix] = @{ @"device": @((uint64_t)info.st_dev), @"inode": @((uint64_t)info.st_ino) };
     }
     for (id groupID in value[@"keychainGroups"]) if (!PlainString(groupID)) { Fail(error, @"Invalid application credential scope."); return nil; }
-    return @{ @"target": value, @"roots": roots, @"mapping": mapping, @"pins": pins };
+    id externalPaths = value[@"externalPaths"] ?: @[];
+    NSMutableDictionary *external = [NSMutableDictionary new];
+    if (![externalPaths isKindOfClass:NSArray.class]) { Fail(error, @"Application external scope is invalid."); return nil; }
+    for (id path in externalPaths) {
+        if (!PlainString(path) || ![path hasPrefix:@"/"] || [path hasSuffix:@"/"] ||
+            [path containsString:@"//"] || [path containsString:@"/./"] || [path containsString:@"/../"] ||
+            [path hasSuffix:@"/."] || [path hasSuffix:@"/.."] || Overlaps(path, self.root)) {
+            Fail(error, @"An application external storage path is invalid."); return nil;
+        }
+        for (NSString *other in roots.allValues) if (Overlaps(path, other)) {
+            Fail(error, @"Application storage scopes overlap."); return nil;
+        }
+    }
+    NSUInteger leaf = 0;
+    for (NSString *path in [[[NSSet setWithArray:externalPaths] allObjects] sortedArrayUsingSelector:@selector(compare:)]) {
+        for (NSString *other in external.allValues) if (Overlaps(path, other)) {
+            Fail(error, @"Application external storage scopes overlap."); return nil;
+        }
+        external[[NSString stringWithFormat:@"containers/external-%04lu", (unsigned long)leaf++]] = path;
+    }
+    return @{ @"target": value, @"roots": roots, @"mapping": mapping, @"pins": pins, @"externalPaths":external };
 }
 - (BOOL)guard:(NSDictionary *)context directory:(SHDWStateDirectory *)directory refresh:(BOOL)refresh error:(NSError **)error {
     if (![self checkDirectory:directory error:error] || ![self.backend assertStopped:context[@"target"] error:error]) return NO;
@@ -395,11 +482,17 @@ static void CollectAbandonedSnapshots(int parent) {
     if (refresh) {
         NSDictionary *again = [self target:context[@"target"][@"bundleID"] error:error]; if (!again) return NO;
         for (NSString *key in @[@"bundleID", @"token", @"version", @"build", @"keychainGroups"]) if (!Same(again[@"target"][key], context[@"target"][key])) return Fail(error, @"Application installation changed.");
-        if (!Same(again[@"mapping"], context[@"mapping"]) || !Same(again[@"pins"], context[@"pins"])) return Fail(error, @"Application containers changed.");
+        if (!Same(again[@"mapping"], context[@"mapping"]) || !Same(again[@"pins"], context[@"pins"]) || !Same(again[@"externalPaths"], context[@"externalPaths"])) return Fail(error, @"Application containers changed.");
     }
     return YES;
 }
 - (void)event:(NSString *)phase stage:(NSString *)stage { if (self.progressHandler) self.progressHandler(@{ @"phase": phase, @"stage": stage }); }
+- (BOOL)stopAndSettleTarget:(NSDictionary *)target error:(NSError **)error {
+    if ([self.backend respondsToSelector:@selector(stopTarget:settleFor:error:)])
+        return [self.backend stopTarget:target settleFor:3.0 error:error];
+    return [self.backend stopTarget:target error:error] &&
+           [self.backend waitForStoppedTarget:target duration:3.0 error:error];
+}
 - (SHDWStateProgress)archiveProgressForPhase:(NSString *)phase {
     return ^(NSDictionary *event) {
         if (self.progressHandler) { NSMutableDictionary *value = [event mutableCopy]; value[@"phase"] = phase; self.progressHandler(value); }
@@ -440,13 +533,32 @@ static void CollectAbandonedSnapshots(int parent) {
     @try {
         struct stat info;
         if (fstat(fd, &info) || !PrivateNode(info, YES, self.ownerUID, self.ownerGID)) { Fail(error, @"Snapshot directory is unsafe."); return nil; }
+        SHDWDataLayout layout = SHDWReadDataLayout(fd, &info);
+        BOOL tree = layout == SHDWDataDirectory;
+        if (layout == SHDWDataInvalid || !PrivateNode(info, tree, self.ownerUID, self.ownerGID)) {
+            FailCode(error, @"invalid_archive", @"Snapshot data payload is unavailable or ambiguous.");
+            return nil;
+        }
         id value = ReadPlistAt(fd, @"manifest.plist", self.ownerUID, self.ownerGID, error);
         if (![value isKindOfClass:NSDictionary.class] || !Same(value[@"format"], StateFormat) || !Same(value[@"bundleID"], bundle) || !Same(value[@"idfv"], idfv) || !Metadata(@{ @"title": value[@"title"] ?: @0, @"note": value[@"note"] ?: @0 }, bundle, NULL) || ![value[@"date"] isKindOfClass:NSDate.class] || !PlainString(value[@"version"]) || !PlainString(value[@"build"]) || ![value[@"roots"] isKindOfClass:NSDictionary.class] || ![value[@"roots"] count] || ![value[@"archiveInfo"] isKindOfClass:NSDictionary.class] || ![value[@"keychainGroups"] isKindOfClass:NSArray.class]) { if (error && !*error) FailCode(error,@"invalid_archive",@"Snapshot manifest is invalid."); return nil; }
         if (value[@"deleteLocked"] && CFGetTypeID((__bridge CFTypeRef)value[@"deleteLocked"]) != CFBooleanGetTypeID()) { FailCode(error,@"invalid_archive",@"Invalid backup deletion lock."); return nil; }
         if (![self ownerOfManifest:value error:error] || ![self validateArchiveOwnership:value[@"archiveInfo"] error:error]) return nil;
         NSMutableDictionary *sourceRoots = [NSMutableDictionary new];
         for (id prefix in value[@"roots"]) { id root = value[@"roots"][prefix]; if (![prefix isKindOfClass:NSString.class] || ![prefix hasPrefix:@"containers/"] || ![root isKindOfClass:NSDictionary.class] || !PlainString(root[@"containerID"]) || !PlainString(root[@"nativePath"]) || ![root[@"nativePath"] isAbsolutePath]) { FailCode(error,@"invalid_archive",@"Snapshot container mapping is invalid."); return nil; } sourceRoots[prefix] = root[@"nativePath"]; }
-        if (!Same(sourceRoots, value[@"archiveInfo"][@"sourceRoots"])) { FailCode(error,@"invalid_archive",@"Snapshot archive mapping differs."); return nil; }
+        NSDictionary *external = value[@"externalPaths"] ?: @{};
+        if (![external isKindOfClass:NSDictionary.class] || (!tree && external.count)) {
+            FailCode(error, @"invalid_archive", @"Snapshot external storage mapping is invalid."); return nil;
+        }
+        for (id prefix in external) {
+            NSString *path = external[prefix];
+            if (!PlainString(prefix) || ![prefix hasPrefix:@"containers/external-"] ||
+                !Same([prefix stringByDeletingLastPathComponent], @"containers") || sourceRoots[prefix] ||
+                !PlainString(path) || !path.isAbsolutePath) {
+                FailCode(error, @"invalid_archive", @"Snapshot external storage mapping is invalid."); return nil;
+            }
+            sourceRoots[prefix] = path;
+        }
+        if (!Same(value[@"archiveInfo"][@"format"], tree ? @"directory" : @"pax") || !Same(sourceRoots, value[@"archiveInfo"][@"sourceRoots"])) { FailCode(error,@"invalid_archive",@"Snapshot archive mapping differs."); return nil; }
         {
             NSDictionary *stateInfo = value[@"stateArchiveInfo"];
             if (![stateInfo isKindOfClass:NSDictionary.class] || !Same(stateInfo[@"sourceRoots"], @{}) || ![stateInfo[@"entries"] isKindOfClass:NSArray.class] || [stateInfo[@"entries"] count] != 3) { FailCode(error,@"invalid_archive",@"Snapshot state archive is invalid."); return nil; }
@@ -462,7 +574,11 @@ static void CollectAbandonedSnapshots(int parent) {
                 if (!contained) { Fail(error, @"Application archive contains an unexpected payload."); return nil; }
             }
         }
-        for (NSString *name in @[@"data.tar.zst", @"state.tar.zst"]) {
+        if (verify && tree) {
+            NSString *path = [[directory.path stringByAppendingPathComponent:@"snapshots"] stringByAppendingPathComponent:[idfv stringByAppendingPathComponent:@"data"]];
+            if (![SHDWStateArchive verifyDirectoryPath:path info:value[@"archiveInfo"] progress:self.progressHandler error:error]) return nil;
+        }
+        for (NSString *name in tree ? @[@"state.tar.zst"] : @[@"data.tar.zst", @"state.tar.zst"]) {
             if (fstatat(fd, name.fileSystemRepresentation, &info, AT_SYMLINK_NOFOLLOW) || !PrivateNode(info, NO, self.ownerUID, self.ownerGID)) { FailCode(error,@"invalid_archive",@"Snapshot archive is unsafe."); return nil; }
             NSString *archive = [[directory.path stringByAppendingPathComponent:@"snapshots"] stringByAppendingPathComponent:[idfv stringByAppendingPathComponent:name]];
             NSDictionary *archiveInfo = value[[name isEqual:@"data.tar.zst"] ? @"archiveInfo" : @"stateArchiveInfo"];
@@ -472,8 +588,31 @@ static void CollectAbandonedSnapshots(int parent) {
     } @finally { close(fd); }
     return manifest;
 }
+- (NSDictionary *)previousActiveManifest:(NSString *)bundle idfv:(NSString *)idfv
+                                 directory:(SHDWStateDirectory *)directory error:(NSError **)error {
+    int fd = openat(directory.snapshots, idfv.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { POSIXFail(error, @"Cannot open the active environment slot."); return nil; }
+    @try {
+        struct stat info;
+        if (fstat(fd, &info) || !PrivateNode(info, YES, self.ownerUID, self.ownerGID)) {
+            Fail(error, @"The active environment slot is unsafe."); return nil;
+        }
+        if (!RotationMetadataOnly(fd)) return [self manifest:bundle idfv:idfv directory:directory verify:NO error:error];
+        id value = ReadPlistAt(fd, @"manifest.plist", self.ownerUID, self.ownerGID, error);
+        if (![value isKindOfClass:NSDictionary.class] || !Same(value[@"format"], StateFormat) ||
+            !Same(value[@"archiveInfo"][@"format"], @"directory") || !Same(value[@"bundleID"], bundle) ||
+            !Same(value[@"idfv"], idfv) || !Metadata(@{@"title":value[@"title"] ?: @0, @"note":value[@"note"] ?: @0}, bundle, NULL)) {
+            if (error && !*error) Fail(error, @"The active environment metadata is invalid.");
+            return nil;
+        }
+        return value;
+    } @finally { close(fd); }
+}
 - (NSDictionary *)payloads:(NSDictionary *)manifest directory:(SHDWStateDirectory *)directory error:(NSError **)error {
     NSString *path = [[directory.path stringByAppendingPathComponent:@"snapshots"] stringByAppendingPathComponent:[manifest[@"idfv"] stringByAppendingPathComponent:@"state.tar.zst"]];
+    return [self payloads:manifest atPath:path error:error];
+}
+- (NSDictionary *)payloads:(NSDictionary *)manifest atPath:(NSString *)path error:(NSError **)error {
     NSDictionary *data = [SHDWStateArchive readPayloadsAtPath:path info:manifest[@"stateArchiveInfo"] names:@[IdentityPayload, KeychainPayload, PreferencesPayload] error:error]; if (!data) return nil;
     id identity = [NSPropertyListSerialization propertyListWithData:data[IdentityPayload] ?: [NSData data] options:NSPropertyListImmutable format:NULL error:error];
     id keychain = [NSPropertyListSerialization propertyListWithData:data[KeychainPayload] ?: [NSData data] options:NSPropertyListImmutable format:NULL error:error];
@@ -493,7 +632,7 @@ static void CollectAbandonedSnapshots(int parent) {
     for (id value in left) if ([left countForObject:value] != [right countForObject:value]) return NO;
     return YES;
 }
-- (NSDictionary *)backup:(NSString *)bundle metadata:(NSDictionary *)metadata directory:(SHDWStateDirectory *)directory error:(NSError **)error {
+- (NSDictionary *)backup:(NSString *)bundle metadata:(NSDictionary *)metadata directory:(SHDWStateDirectory *)directory directoryPayload:(BOOL)tree error:(NSError **)error {
     NSDictionary *pending = [self pending:directory error:error]; if (!pending) return nil;
     if (pending.count) { FailCode(error,@"restore_pending",@"Retry the incomplete restoration before creating a backup."); return nil; }
     NSDictionary *context = [self target:bundle error:error]; if (!context) return nil;
@@ -504,15 +643,14 @@ static void CollectAbandonedSnapshots(int parent) {
     @try {
     struct stat ownedInfo;
     if (active && !fstatat(directory.snapshots, active.fileSystemRepresentation, &ownedInfo, AT_SYMLINK_NOFOLLOW)) {
-        NSDictionary *owned = [self manifest:bundle idfv:active directory:directory verify:NO error:error];
+        NSDictionary *owned = [self previousActiveManifest:bundle idfv:active directory:directory error:error];
         if (!owned || ![self accessManifest:owned error:error]) return nil;
     }
     if(![self prepareIndexMutation:directory error:error])return nil;
     cacheTouched=YES;
     [self recordIndexStatus:SHDWBackupStatusBackingUp bundle:bundle idfv:active];
     [self event:@"backup" stage:@"stop"];
-    if (![self.backend stopTarget:context[@"target"] error:error] ||
-        ![self.backend waitForStoppedTarget:context[@"target"] duration:3.0 error:error] ||
+    if (![self stopAndSettleTarget:context[@"target"] error:error] ||
         ![self guard:context directory:directory refresh:YES error:error] || ![self.backend flushPreferencesForTarget:context[@"target"] error:error]) return nil;
     if (![self guard:context directory:directory refresh:YES error:error]) return nil;
     NSDictionary *fingerprint = [self fingerprint:context error:error]; if (!fingerprint) return nil;
@@ -523,7 +661,7 @@ static void CollectAbandonedSnapshots(int parent) {
     NSString *idfv = fingerprint[@"data"][@"VendorIdentifier"];
     struct stat previousInfo; BOOL replacing = fstatat(directory.snapshots, idfv.fileSystemRepresentation, &previousInfo, AT_SYMLINK_NOFOLLOW) == 0;
     if (!replacing && errno != ENOENT) { POSIXFail(error, @"Cannot inspect the existing snapshot."); return nil; }
-    NSDictionary *previous = replacing ? [self manifest:bundle idfv:idfv directory:directory verify:NO error:error] : nil; if (replacing && !previous) return nil;
+    NSDictionary *previous = replacing ? [self previousActiveManifest:bundle idfv:idfv directory:directory error:error] : nil; if (replacing && !previous) return nil;
     if (previous && ![self accessManifest:previous error:error]) return nil;
     NSDate *backupDate = NSDate.date;
     NSDateFormatter *nameFormatter = [NSDateFormatter new]; nameFormatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"]; nameFormatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
@@ -546,23 +684,34 @@ static void CollectAbandonedSnapshots(int parent) {
     if (stageFD < 0) { POSIXFail(error, @"Cannot open snapshot staging."); unlinkat(directory.fd, stage.fileSystemRepresentation, AT_REMOVEDIR); return nil; }
     BOOL keepStage = NO, published = NO; NSDictionary *result = nil;
     @try {
-        NSString *archive = [[directory.path stringByAppendingPathComponent:stage] stringByAppendingPathComponent:@"data.tar.zst"];
+        NSString *archive = [[directory.path stringByAppendingPathComponent:stage] stringByAppendingPathComponent:tree ? @"data" : @"data.tar.zst"];
         SHDWStateProgress progress = [self archiveProgressForPhase:@"backup"];
-        NSDictionary *archiveInfo = [SHDWStateArchive captureRoots:context[@"roots"] payloads:@{} toPath:archive progress:progress error:error];
+        NSDictionary *archiveInfo = tree ? [SHDWStateArchive captureDirectoryRoots:context[@"roots"] externalPaths:context[@"externalPaths"] toPath:archive progress:progress error:error]
+            : [SHDWStateArchive captureRoots:context[@"roots"] payloads:@{} toPath:archive progress:progress error:error];
         if (!archiveInfo || ![self validateArchiveOwnership:archiveInfo error:error]) return nil;
+        if (tree) {
+            int dataFD = openat(stageFD, "data", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            BOOL success = dataFD >= 0 && SetOwner(dataFD, self.ownerUID, self.ownerGID, error) && !fsync(dataFD);
+            if (dataFD >= 0) close(dataFD);
+            if (!success || ![SHDWStateArchive verifyDirectoryPath:archive info:archiveInfo progress:progress error:error]) {
+                if (error && !*error) POSIXFail(error, @"Cannot synchronize directory backup.");
+                return nil;
+            }
+        }
         NSString *stateArchive = [[directory.path stringByAppendingPathComponent:stage] stringByAppendingPathComponent:@"state.tar.zst"];
         NSDictionary *stateArchiveInfo = [SHDWStateArchive captureRoots:@{} payloads:@{ IdentityPayload: identityData, KeychainPayload: keychainData, PreferencesPayload: preferencesData } toPath:stateArchive progress:progress error:error];
         if (!stateArchiveInfo) return nil;
         NSDictionary *live = [self fingerprint:context error:error]; NSArray *again = [self.backend captureKeychainForTarget:context[@"target"] error:error];
         if (!live || !again || !Same(preferences, [self.backend capturePreferencesForTarget:context[@"target"] error:error]) || !Same(live[@"data"], identity[@"data"]) || !Same(live[@"configuration"], identity[@"configuration"]) || !Same(live[@"resetBaseline"], identity[@"resetBaseline"]) || ![self records:records equal:again]) { if (error && !*error) Fail(error, @"Application state changed during backup."); return nil; }
         NSMutableDictionary *manifest = [@{ @"format": StateFormat, @"bundleID": bundle, @"idfv": idfv, @"title": display[@"title"], @"note": display[@"note"], @"date": backupDate, @"version": context[@"target"][@"version"], @"build": context[@"target"][@"build"], @"roots": context[@"mapping"], @"keychainGroups": context[@"target"][@"keychainGroups"], @"archiveInfo": archiveInfo, @"stateArchiveInfo": stateArchiveInfo } mutableCopy];
+        if (tree && [context[@"externalPaths"] count]) manifest[@"externalPaths"] = context[@"externalPaths"];
         manifest[@"owner"] = @"phone";
         if (previous[@"deleteLocked"]) manifest[@"deleteLocked"] = previous[@"deleteLocked"];
         NSString *digest = fingerprint[@"digest"];
         NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"];
         if ([digest isKindOfClass:NSString.class] && digest.length == 64 && [digest rangeOfCharacterFromSet:hex.invertedSet].location == NSNotFound) manifest[@"digest"] = digest;
         if (!WritePlistAt(stageFD, @"manifest.plist", manifest, error)) return nil;
-        for (NSString *name in @[@"data.tar.zst", @"state.tar.zst"]) {
+        for (NSString *name in tree ? @[@"state.tar.zst"] : @[@"data.tar.zst", @"state.tar.zst"]) {
             int archiveFD = openat(stageFD, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); struct stat archiveStat;
             if (archiveFD < 0 || fstat(archiveFD, &archiveStat) || (!PrivateNode(archiveStat, NO, geteuid(), getegid()) && !PrivateNode(archiveStat, NO, geteuid(), self.ownerGID)) || !SetOwner(archiveFD, self.ownerUID, self.ownerGID, error) || fsync(archiveFD)) { if (archiveFD >= 0) close(archiveFD); Fail(error, @"Cannot synchronize the captured archive."); return nil; } close(archiveFD);
         }
@@ -571,7 +720,7 @@ static void CollectAbandonedSnapshots(int parent) {
         if (fsync(stageFD)) { POSIXFail(error, @"Cannot synchronize snapshot staging."); return nil; }
         struct stat current;
         if (replacing) {
-            if (fstatat(directory.snapshots, idfv.fileSystemRepresentation, &current, AT_SYMLINK_NOFOLLOW) || !SameNode(current, previousInfo) || !Same(previous, [self manifest:bundle idfv:idfv directory:directory verify:NO error:error])) { if (error && !*error) Fail(error, @"The previous snapshot changed."); return nil; }
+            if (fstatat(directory.snapshots, idfv.fileSystemRepresentation, &current, AT_SYMLINK_NOFOLLOW) || !SameNode(current, previousInfo) || !Same(previous, [self previousActiveManifest:bundle idfv:idfv directory:directory error:error])) { if (error && !*error) Fail(error, @"The previous snapshot changed."); return nil; }
 #if defined(__APPLE__) && defined(RENAME_SWAP)
             if (renameatx_np(directory.fd, stage.fileSystemRepresentation, directory.snapshots, idfv.fileSystemRepresentation, RENAME_SWAP)) { POSIXFail(error, @"Atomic snapshot replacement is unavailable."); return nil; }
 #else
@@ -621,7 +770,7 @@ static void CollectAbandonedSnapshots(int parent) {
         // accidentally inside a live container must remain untouched.
         if (![self target:bundleID error:error]) return nil;
         SHDWStateDirectory *directory = operationDirectory = [self directory:bundleID create:YES exclusive:YES missing:NULL error:error];
-        return directory ? [self backup:bundleID metadata:metadata directory:directory error:error] : nil;
+        return directory ? [self backup:bundleID metadata:metadata directory:directory directoryPayload:self.usesDirectoryBackups error:error] : nil;
     } @catch (NSException *exception) { Fail(error, exception.reason ?: @"Backup failed."); return nil; }
     @finally { [self finishIndexDirectory:operationDirectory failure:(error ? *error : nil)]; }
 }
@@ -649,22 +798,33 @@ static void CollectAbandonedSnapshots(int parent) {
             if(error&&*error){NSMutableDictionary *info=[(*error).userInfo mutableCopy];info[@"backupIDFV"]=pending[@"idfv"];*error=[NSError errorWithDomain:(*error).domain code:(*error).code userInfo:info];}
             return nil;
         }
-        if (![self.backend stopTarget:context[@"target"] error:error] || ![self guard:context directory:directory refresh:YES error:error]) return nil;
+        if (createBackup && self.usesDirectoryBackups) {
+            [self event:@"backup" stage:@"stop"];
+            if (![self stopAndSettleTarget:context[@"target"] error:error]) return nil;
+        } else if (![self.backend stopTarget:context[@"target"] error:error]) return nil;
+        if (![self guard:context directory:directory refresh:YES error:error]) return nil;
         NSString *current = UUIDValue([self.backend currentVendorIdentifierForTarget:context[@"target"] error:error]);
         if (error && *error) return nil;
         if (!Same(current,expected)) { FailCode(error,@"idfv_mismatch",@"The current application IDFV does not match the requested environment."); return nil; }
         if (self.requester && !Same(self.requester,@"phone")) { FailCode(error,@"ownership_conflict",@"Only the phone can reset its active environment."); return nil; }
         if (createBackup) {
             stage = @"backup";
-            saved = [self backup:bundleID metadata:nil directory:directory error:error]; if (!saved) return nil;
+            if (self.usesDirectoryBackups) {
+                [self event:@"backup" stage:@"capture-state"];
+                if (![self.backend flushPreferencesForTarget:context[@"target"] error:error]) return nil;
+                saved = [self parkForReset:expected context:context directory:directory error:error];
+            } else {
+                saved = [self backup:bundleID metadata:nil directory:directory directoryPayload:NO error:error];
+            }
+            if (!saved) return nil;
             if (!Same(saved[@"idfv"],expected)) { FailCode(error,@"idfv_mismatch",@"The application identity changed while its backup was created."); return nil; }
-            if (![self manifest:bundleID idfv:expected directory:directory verify:YES error:error] ||
+            if ((!self.usesDirectoryBackups && ![self manifest:bundleID idfv:expected directory:directory verify:YES error:error]) ||
                 ![self.backend waitForStoppedTarget:context[@"target"] duration:1.0 error:error] ||
                 ![self guard:context directory:directory refresh:YES error:error]) return nil;
         } else {
             struct stat snapshot;
             if (!fstatat(directory.snapshots, expected.fileSystemRepresentation, &snapshot, AT_SYMLINK_NOFOLLOW)) {
-                NSDictionary *existing = [self manifest:bundleID idfv:expected directory:directory verify:NO error:error];
+                NSDictionary *existing = [self previousActiveManifest:bundleID idfv:expected directory:directory error:error];
                 if (!existing || ![self accessManifest:existing error:error]) return nil;
                 FailCode(error,@"backup_required",@"The current IDFV already has a backup. Use backupAndReset to save the current environment before resetting.");
                 return nil;
@@ -678,9 +838,11 @@ static void CollectAbandonedSnapshots(int parent) {
         stage = @"reset";
         if(createBackup) [self recordIndexStatus:SHDWBackupStatusResetting bundle:bundleID idfv:expected];
         [self event:@"reset" stage:@"prepare"];
-        if (createBackup) {
+        if (createBackup && !self.usesDirectoryBackups) {
+            NSString *digest = DataPayloadHash(saved[@"archiveInfo"], error);
+            if (!digest) return nil;
             NSDictionary *recovery=@{@"format":saved[@"format"],@"bundleID":bundleID,@"idfv":expected,
-                @"archiveSHA":saved[@"archiveInfo"][@"sha256"],@"stateArchiveSHA":saved[@"stateArchiveInfo"][@"sha256"],@"date":NSDate.date,@"phase":@"resetting",@"resetRecovery":@YES};
+                @"archiveSHA":digest,@"stateArchiveSHA":saved[@"stateArchiveInfo"][@"sha256"],@"date":NSDate.date,@"phase":@"resetting",@"resetRecovery":@YES};
             if (!WritePlistAt(directory.fd,@"pending.plist",recovery,error)) return nil;
         }
         resetting = YES;
@@ -699,8 +861,10 @@ static void CollectAbandonedSnapshots(int parent) {
     @finally {
         if (error && *error) {
             NSMutableDictionary *info = [(*error).userInfo mutableCopy]; info[@"step"] = info[@"step"] ?: stage;
-            if (saved) info[@"backupIDFV"] = saved[@"idfv"];
-            if (resetting) info[@"stateMayBePartial"] = @YES;
+            NSDictionary *pending = directory ? [self pending:directory error:NULL] : nil;
+            if (saved || ResetParking(pending)) info[@"backupIDFV"] = saved[@"idfv"] ?: pending[@"idfv"];
+            if (resetting || (createBackup && self.usesDirectoryBackups && [pending[@"resetRecovery"] boolValue]))
+                info[@"stateMayBePartial"] = @YES;
             if(saved) [self recordIndexStatus:([stage isEqual:@"backup"] ? SHDWBackupStatusBackupFailed : SHDWBackupStatusResetFailed) bundle:bundleID idfv:saved[@"idfv"]];
             *error = [NSError errorWithDomain:(*error).domain code:(*error).code userInfo:info];
         }
@@ -721,7 +885,12 @@ static void CollectAbandonedSnapshots(int parent) {
                 if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
                 NSString *idfv = @(entry->d_name); if (!Same(idfv, UUIDValue(idfv))) continue;
                 NSError *itemError = nil;
-                NSDictionary *manifest = [self manifest:bundleID idfv:idfv directory:directory verify:NO error:&itemError];
+                BOOL importing = StateImportPending(pending);
+                BOOL source = !importing && Same(pending[@"idfv"], idfv);
+                if (source && ResetParking(pending)) { [entries addObject:ResetRecoveryEntry(pending)]; continue; }
+                NSDictionary *manifest = RotationPending(pending) && source
+                    ? [self previousActiveManifest:bundleID idfv:idfv directory:directory error:&itemError]
+                    : [self manifest:bundleID idfv:idfv directory:directory verify:NO error:&itemError];
                 NSMutableDictionary *item;
                 if (manifest) { item = [manifest mutableCopy]; item[@"owner"] = manifest[@"owner"] ?: @"phone"; }
                 else {
@@ -729,14 +898,16 @@ static void CollectAbandonedSnapshots(int parent) {
                     if (!fstatat(directory.snapshots, entry->d_name, &info, AT_SYMLINK_NOFOLLOW)) date = [NSDate dateWithTimeIntervalSince1970:info.st_mtimespec.tv_sec];
                     item = [@{@"bundleID":bundleID, @"idfv":idfv, @"title":idfv, @"note":@"", @"date":date, @"unavailable":@YES, @"error":itemError.localizedDescription ?: @"Snapshot is unavailable."} mutableCopy];
                 }
-                BOOL source = Same(pending[@"idfv"], idfv);
-                item[@"restorePending"] = @(pending.count > 0); item[@"recoverySource"] = @(source);
+                if (importing && Same(pending[@"idfv"], idfv)) item[@"unavailable"] = @YES;
+                item[@"restorePending"] = @(pending.count > 0 && !importing); item[@"recoverySource"] = @(source);
                 item[@"resetPending"] = @(source && [pending[@"resetRecovery"] boolValue] && !Same(pending[@"phase"],@"identity-committed"));
                 item[@"finalizationPending"] = @(source && [@[@"identity-pending", @"identity-committed"] containsObject:pending[@"phase"]] && (![pending[@"resetRecovery"]boolValue] || Same(pending[@"phase"],@"identity-committed")));
                 [entries addObject:item];
             }
         } @finally { closedir(stream); }
         if (!valid || ![self checkDirectory:directory error:error]) return nil;
+        if (ResetParking(pending) && ![[entries valueForKey:@"idfv"] containsObject:pending[@"idfv"]])
+            [entries addObject:ResetRecoveryEntry(pending)];
         [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [b[@"date"] compare:a[@"date"]]; }]; return entries;
     } @finally { [self finishIndexDirectory:operationDirectory failure:(error ? *error : nil)]; }
 }
@@ -761,6 +932,10 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
     SHDWStateDirectory *directory=nil;int fd=-1;
     @try {if(error)*error=nil;NSString *canonical=UUIDValue(idfv);if(!canonical||![@[@"manifest",@"state"] containsObject:part]){FailCode(error,@"invalid_request",@"Invalid transfer selection.");return nil;}
         directory=[self directory:bundleID create:NO exclusive:NO missing:NULL error:error];if(!directory)return nil;
+        NSDictionary *pending=[self pending:directory error:error];if(!pending)return nil;
+        if(RotationPending(pending)||(StateImportPending(pending)&&Same(pending[@"idfv"],canonical))){
+            FailCode(error,@"restore_pending",@"Finish the pending operation before exporting this backup.");return nil;
+        }
         NSDictionary *manifest=[self manifest:bundleID idfv:canonical directory:directory verify:NO error:error];if(!manifest)return nil;
         if([part isEqual:@"state"]&&!Same(sha,manifest[@"stateArchiveInfo"][@"sha256"])){Fail(error,@"Snapshot changed; read its manifest again.");return nil;}
         fd=openat(directory.snapshots,canonical.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0){POSIXFail(error,@"Cannot open transfer snapshot.");return nil;}
@@ -768,20 +943,99 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         NSData *bytes=[part isEqual:@"manifest"]?metadata:TransferRead(fd,@"state.tar.zst",64*1024*1024,self.ownerUID,self.ownerGID,error);if(!bytes)return nil;
         if([part isEqual:@"state"]&&!Same(TransferHash(bytes),sha)){FailCode(error,@"invalid_archive",@"State checksum mismatch.");return nil;}
         if(![self checkDirectory:directory error:error])return nil;
-        return @{@"data":bytes,@"manifestSHA":TransferHash(metadata),@"stateSHA":manifest[@"stateArchiveInfo"][@"sha256"],@"dataSHA":manifest[@"archiveInfo"][@"sha256"]};
+        NSString *dataSHA=DataPayloadHash(manifest[@"archiveInfo"],error);
+        if (!dataSHA) return nil;
+        return @{@"data":bytes,@"manifestSHA":TransferHash(metadata),@"stateSHA":manifest[@"stateArchiveInfo"][@"sha256"],@"dataSHA":dataSHA};
     } @finally{if(fd>=0)close(fd);[self finishIndexDirectory:directory failure:(error ? *error : nil)];}
 }
+- (BOOL)completeStateImport:(NSDictionary *)journal directory:(SHDWStateDirectory *)directory error:(NSError **)error {
+    NSString *idfv = journal[@"idfv"];
+    NSString *stageName = [@".capture-" stringByAppendingString:journal[@"transaction"]];
+    int staging = RotationOpen(directory.fd, stageName);
+    int slot = RotationOpen(directory.snapshots, idfv);
+    @try {
+        struct stat st;
+        if (staging < 0 || slot < 0 || SHDWReadDataLayout(slot, &st) != SHDWDataDirectory ||
+            !PrivateNode(st, YES, self.ownerUID, self.ownerGID))
+            return Fail(error, @"The directory backup changed during state import.");
+        if (![self checkDirectory:directory error:error] || ![self prepareIndexMutation:directory error:error] ||
+            !ApplyRotationIntent(journal[@"state"], staging, @"state.tar.zst", slot, @"state.tar.zst", error)) return NO;
+        [self event:@"import" stage:@"manifest"];
+        if (!ApplyRotationIntent(journal[@"manifest"], staging, @"manifest.plist", slot, @"manifest.plist", error)) return NO;
+        NSDictionary *manifest = [self manifest:journal[@"bundleID"] idfv:idfv directory:directory verify:NO error:error];
+        NSDictionary *payloads = manifest ? [self payloads:manifest directory:directory error:error] : nil;
+        if (!payloads) return NO;
+        [self recordIndexManifest:manifest fingerprint:payloads[@"fingerprint"] status:nil];
+        if (unlinkat(directory.fd, "pending.plist", 0) || fsync(directory.fd)) {
+            POSIXFail(error, @"Cannot finish the state import.");
+            if (fstatat(directory.fd, "pending.plist", &st, AT_SYMLINK_NOFOLLOW)) WritePlistAt(directory.fd, @"pending.plist", journal, NULL);
+            return NO;
+        }
+        directory.indexCanCommit = YES;
+        CollectAbandonedSnapshots(directory.fd);
+        return YES;
+    } @finally { if (staging >= 0) close(staging); if (slot >= 0) close(slot); }
+}
+
+- (BOOL)importDirectoryState:(NSData *)metadata state:(NSData *)state parsed:(NSDictionary *)parsed
+                       source:(int)source directory:(SHDWStateDirectory *)directory error:(NSError **)error {
+    if (!Metadata(@{@"title":parsed[@"title"] ?: @0, @"note":parsed[@"note"] ?: @0}, parsed[@"bundleID"], error)) return NO;
+    NSString *transaction = NSUUID.UUID.UUIDString;
+    NSString *stageName = [@".capture-" stringByAppendingString:transaction];
+    if (!MakeDirectory(directory.fd, stageName.fileSystemRepresentation, self.ownerUID, self.ownerGID, NO, error)) return NO;
+    int stage = RotationOpen(directory.fd, stageName);
+    BOOL retained = NO;
+    @try {
+        if (stage < 0) return POSIXFail(error, @"Cannot open state import staging.");
+        if (!TransferWrite(stage, @"manifest.plist", metadata, self.ownerUID, self.ownerGID, error) ||
+            !TransferWrite(stage, @"state.tar.zst", state, self.ownerUID, self.ownerGID, error)) return NO;
+        NSString *path = [[directory.path stringByAppendingPathComponent:stageName] stringByAppendingPathComponent:@"state.tar.zst"];
+        if (![parsed[@"stateArchiveInfo"] isKindOfClass:NSDictionary.class] ||
+            ![self payloads:parsed atPath:path error:error]) {
+            if (error && !*error) Fail(error, @"Imported state is invalid.");
+            return NO;
+        }
+        NSArray *stateIntent = RotationIntent(stage, @"state.tar.zst", source, @"state.tar.zst", error);
+        NSArray *manifestIntent = stateIntent ? RotationIntent(stage, @"manifest.plist", source, @"manifest.plist", error) : nil;
+        if (!manifestIntent || ![self prepareIndexMutation:directory error:error]) return NO;
+        if (fsync(stage) || fsync(directory.fd)) return POSIXFail(error, @"Cannot synchronize staged state.");
+        NSDictionary *journal = @{@"operation":@"state-import", @"format":StateFormat,
+            @"idfv":parsed[@"idfv"], @"bundleID":parsed[@"bundleID"], @"transaction":transaction,
+            @"state":stateIntent, @"manifest":manifestIntent};
+        if (!WritePlistAt(directory.fd, @"pending.plist", journal, error)) {
+            struct stat st;
+            retained = !fstatat(directory.fd, "pending.plist", &st, AT_SYMLINK_NOFOLLOW);
+            return NO;
+        }
+        retained = YES;
+        return [self completeStateImport:journal directory:directory error:error];
+    } @finally {
+        if (stage >= 0) close(stage);
+        if (!retained) RemoveChild(directory.fd, stageName.fileSystemRepresentation, nil, NULL);
+    }
+}
+
 - (BOOL)importBundle:(NSString *)bundleID idfv:(NSString *)idfv manifest:(NSData *)metadata state:(NSData *)state expectedManifestSHA:(NSString *)sha error:(NSError **)error {
     SHDWStateDirectory *directory=nil;int source=-1,stageFD=-1,snapshots=-1,candidate=-1;NSString *stage=nil;BOOL published=NO,keepStage=NO;
     @try {if(error)*error=nil;NSString *canonical=UUIDValue(idfv);
         if(!canonical||![metadata isKindOfClass:NSData.class]||!metadata.length||metadata.length>16*1024*1024||![state isKindOfClass:NSData.class]||!state.length||state.length>64*1024*1024||![sha isKindOfClass:NSString.class]||sha.length!=64)return FailCode(error,@"invalid_request",@"Invalid import request.");
         directory=[self directory:bundleID create:NO exclusive:YES missing:NULL error:error];if(!directory)return NO;
-        NSDictionary *pending=[self pending:directory error:error];if(!pending)return NO;if(Same(pending[@"idfv"],canonical))return FailCode(error,@"restore_pending",@"The pending restoration source cannot be replaced.");
+        NSDictionary *pending=[self pending:directory error:error];if(!pending)return NO;if(RotationPending(pending)||Same(pending[@"idfv"],canonical))return FailCode(error,@"restore_pending",@"The pending restoration source cannot be replaced.");
         NSDictionary *original=[self manifest:bundleID idfv:canonical directory:directory verify:NO error:error];if(!original || ![self accessManifest:original error:error])return NO;
         source=openat(directory.snapshots,canonical.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(source<0)return POSIXFail(error,@"Cannot open import snapshot.");
-        NSData *old=TransferRead(source,@"manifest.plist",16*1024*1024,self.ownerUID,self.ownerGID,error);if(!old)return NO;if(!Same(TransferHash(old),sha))return Fail(error,@"Snapshot changed during transfer.");
+        NSData *old=TransferRead(source,@"manifest.plist",16*1024*1024,self.ownerUID,self.ownerGID,error);if(!old)return NO;
+        BOOL tree = Same(original[@"archiveInfo"][@"format"], @"directory");
+        if(!Same(TransferHash(old),sha)) {
+            if (tree && Same(old, metadata) && Same(TransferHash(state), original[@"stateArchiveInfo"][@"sha256"]) &&
+                [self payloads:original directory:directory error:error]) return YES;
+            return Fail(error,@"Snapshot changed during transfer.");
+        }
         id parsed=[NSPropertyListSerialization propertyListWithData:metadata options:NSPropertyListMutableContainers format:NULL error:error];if(![parsed isKindOfClass:NSDictionary.class])return Fail(error,@"Invalid import manifest.");
         NSMutableDictionary *a=[original mutableCopy],*b=[parsed mutableCopy];for(NSString *key in @[@"stateArchiveInfo",@"title",@"note",@"digest"]){[a removeObjectForKey:key];[b removeObjectForKey:key];}if(!Same(a,b))return Fail(error,@"Import cannot change snapshot data or identity.");
+        if (tree) {
+            if (![self manifest:bundleID idfv:canonical directory:directory verify:YES error:error]) return NO;
+            return [self importDirectoryState:metadata state:state parsed:parsed source:source directory:directory error:error];
+        }
         stage=[@".capture-" stringByAppendingString:NSUUID.UUID.UUIDString];if(!MakeDirectory(directory.fd,stage.fileSystemRepresentation,self.ownerUID,self.ownerGID,NO,error))return NO;
         stageFD=openat(directory.fd,stage.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(stageFD<0)return POSIXFail(error,@"Cannot open import staging.");
         if(!MakeDirectory(stageFD,"snapshots",self.ownerUID,self.ownerGID,NO,error))return NO;snapshots=openat(stageFD,"snapshots",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(snapshots<0)return POSIXFail(error,@"Cannot open import staging.");
@@ -822,6 +1076,10 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
     @try {
         if (error) *error = nil; NSString *canonical = UUIDValue(idfv); if (!canonical) return FailCode(error,@"invalid_request",@"Invalid snapshot identity.");
         SHDWStateDirectory *directory = operationDirectory = [self directory:bundleID create:NO exclusive:NO missing:NULL error:error]; if (!directory) return NO;
+        NSDictionary *pending = [self pending:directory error:error];
+        if (!pending) return NO;
+        if (RotationPending(pending) || (StateImportPending(pending) && Same(pending[@"idfv"], canonical)))
+            return FailCode(error, @"restore_pending", @"Finish the pending operation before verifying this backup.");
         NSDictionary *manifest = [self manifest:bundleID idfv:canonical directory:directory verify:NO error:error];
         if (!manifest || ![self accessManifest:manifest error:error]) return NO;
         manifest = [self manifest:bundleID idfv:canonical directory:directory verify:YES error:error];
@@ -833,8 +1091,8 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
     @try {
         if (error) *error = nil; if (!metadata) return FailCode(error,@"invalid_request",@"Snapshot name and note are required."); NSString *canonical = UUIDValue(idfv); NSDictionary *display = Metadata(metadata, bundleID ?: @"", error); if (!canonical || !display) return display ? FailCode(error,@"invalid_request",@"Invalid snapshot identity.") : NO;
         SHDWStateDirectory *directory = operationDirectory = [self directory:bundleID create:NO exclusive:YES missing:NULL error:error]; if (!directory) return NO;
-        NSDictionary *pending = [self pending:directory error:error]; if (!pending) return NO; if (Same(pending[@"idfv"], canonical)) return FailCode(error,@"restore_pending",@"The pending restoration source cannot be edited.");
-        NSMutableDictionary *manifest = [[self manifest:bundleID idfv:canonical directory:directory verify:NO error:error] mutableCopy]; if (!manifest || ![self accessManifest:manifest error:error]) return NO; [manifest addEntriesFromDictionary:display];
+        NSDictionary *pending = [self pending:directory error:error]; if (!pending) return NO; if (RotationPending(pending) || Same(pending[@"idfv"], canonical)) return FailCode(error,@"restore_pending",@"The pending restoration source cannot be edited.");
+        NSMutableDictionary *manifest = [[self previousActiveManifest:bundleID idfv:canonical directory:directory error:error] mutableCopy]; if (!manifest || ![self accessManifest:manifest error:error]) return NO; [manifest addEntriesFromDictionary:display];
         if (![self checkDirectory:directory error:error]) return NO;
         int fd = openat(directory.snapshots, canonical.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (fd < 0) return POSIXFail(error, @"Cannot open the snapshot.");
         CollectAbandonedSnapshots(directory.fd);
@@ -860,9 +1118,9 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         if (!directory) return NO;
         NSDictionary *pending = [self pending:directory error:error];
         if (!pending) return NO;
-        if (Same(pending[@"idfv"], canonical))
+        if (RotationPending(pending) || Same(pending[@"idfv"], canonical))
             return FailCode(error, @"restore_pending", @"The pending restoration source cannot be edited.");
-        NSDictionary *manifest = [self manifest:bundleID idfv:canonical directory:directory verify:NO error:error];
+        NSDictionary *manifest = [self previousActiveManifest:bundleID idfv:canonical directory:directory error:error];
         if (!manifest || ![self accessManifest:manifest error:error] || ![self checkDirectory:directory error:error]) return NO;
         NSMutableDictionary *values = [@{@"businessStatus":business[@"businessStatus"], @"businessNote":business[@"businessNote"]} mutableCopy];
         if (business[@"orderedAt"])
@@ -881,7 +1139,10 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         if (!canonical) return FailCode(error,@"invalid_request",@"Invalid snapshot identity.");
         if (self.requester && !Same(self.requester,@"phone")) return FailCode(error,@"ownership_conflict",@"Only the phone owner can change the deletion lock.");
         directory = [self directory:bundleID create:NO exclusive:YES missing:NULL error:error]; if (!directory) return NO;
-        NSMutableDictionary *manifest = [[self manifest:bundleID idfv:canonical directory:directory verify:NO error:error] mutableCopy];
+        NSDictionary *pending = [self pending:directory error:error];
+        if (!pending) return NO;
+        if (RotationPending(pending) || Same(pending[@"idfv"], canonical)) return FailCode(error, @"restore_pending", @"Finish switching environments before changing the lock.");
+        NSMutableDictionary *manifest = [[self previousActiveManifest:bundleID idfv:canonical directory:directory error:error] mutableCopy];
         if (!manifest || ![self accessManifest:manifest error:error]) return NO;
         manifest[@"deleteLocked"] = locked ? @YES : @NO;
         if (![self checkDirectory:directory error:error]) return NO;
@@ -898,7 +1159,7 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
     @try {
         if (error) *error = nil; NSString *canonical = UUIDValue(idfv); if (!canonical) return FailCode(error,@"invalid_request",@"Invalid snapshot identity.");
         SHDWStateDirectory *directory = operationDirectory = [self directory:bundleID create:NO exclusive:YES missing:NULL error:error]; if (!directory) return NO;
-        NSDictionary *pending = [self pending:directory error:error]; if (!pending) return NO; if (Same(pending[@"idfv"], canonical)) return FailCode(error,@"restore_pending",@"The pending restoration source cannot be deleted.");
+        NSDictionary *pending = [self pending:directory error:error]; if (!pending) return NO; if (RotationPending(pending) || Same(pending[@"idfv"], canonical)) return FailCode(error,@"restore_pending",@"The pending restoration source cannot be deleted.");
         if (![self checkDirectory:directory error:error]) return NO;
         int selectedFD = openat(directory.snapshots, canonical.fileSystemRepresentation, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
         if (selectedFD < 0) return POSIXFail(error,@"Cannot inspect deletion ownership.");
@@ -985,7 +1246,9 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         if (error && !*error) Fail(error, @"Restored data or credentials did not pass verification."); return NO;
     }
     if (![self guard:context directory:directory refresh:YES error:error]) return NO;
+    BOOL inspectedExtraContainer = NO;
     for (NSString *identifier in target[@"containers"]) if (![ids containsObject:identifier]) {
+        inspectedExtraContainer = YES;
         NSString *path = target[@"containers"][identifier]; __block NSError *enumerationError = nil;
         NSDirectoryEnumerator *entries = [NSFileManager.defaultManager enumeratorAtURL:[NSURL fileURLWithPath:path isDirectory:YES] includingPropertiesForKeys:nil options:0 errorHandler:^BOOL(NSURL *url, NSError *failure) { (void)url; enumerationError = failure; return NO; }];
         if (!entries) return Fail(error, @"Cannot verify an additional application container.");
@@ -999,13 +1262,15 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         }
         if (enumerationError) { if (error) *error = enumerationError; return NO; }
     }
-    return [self guard:context directory:directory refresh:YES error:error];
+    return !inspectedExtraContainer || [self guard:context directory:directory refresh:YES error:error];
 }
 - (BOOL)verifyRestoredFingerprint:(NSDictionary *)expected context:(NSDictionary *)context error:(NSError **)error {
     NSDictionary *actual = [self fingerprint:context error:error];
     if (actual && Same(actual[@"data"], expected[@"data"]) && Same(actual[@"configuration"], expected[@"configuration"]) && (!expected[@"resetBaseline"] || SHDWFingerprintResetBaselineTimesEqual(actual[@"resetBaseline"], expected[@"resetBaseline"])) && [actual[@"locked"] boolValue]) return YES;
     if (error && !*error) Fail(error, @"Restored fingerprint did not pass verification."); return NO;
 }
+#include "StateRotation.inc"
+
 - (NSDictionary *)restoreBundle:(NSString *)bundleID idfv:(NSString *)idfv saveCurrent:(BOOL)saveCurrent error:(NSError **)error {
     SHDWStateDirectory *operationDirectory = nil;
     @try {
@@ -1014,12 +1279,44 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
             NSString *canonical = UUIDValue(idfv); if (!canonical) { FailCode(error,@"invalid_request",@"Invalid snapshot identity."); return nil; }
             SHDWStateDirectory *directory = operationDirectory = [self directory:bundleID create:NO exclusive:YES missing:NULL error:error]; if (!directory) return nil;
             NSDictionary *pending = [self pending:directory error:error]; if (!pending) return nil;
-            recovery = pending.count ? pending : nil; mutated = pending.count > 0;
             if (pending.count && (!Same(pending[@"idfv"], canonical) || saveCurrent)) { FailCode(error,@"restore_pending",@"Retry the pending source without saving the incomplete current state."); return nil; }
             if (self.requester && !Same(self.requester,@"phone")) { FailCode(error,@"ownership_conflict",@"Return ownership to the phone before restoring."); return nil; }
+            if (ResetParking(pending)) {
+                NSDictionary *context = [self target:bundleID error:error];
+                recovery = pending; mutated = YES;
+                if (!context || ![self stopAndSettleTarget:context[@"target"] error:error]) return nil;
+                NSString *current = UUIDValue([self.backend currentVendorIdentifierForTarget:context[@"target"] error:error]);
+                if (!Same(current, canonical)) {
+                    if (error && !*error) FailCode(error, @"idfv_mismatch", @"The active IDFV changed during backup and clean.");
+                    return nil;
+                }
+                if (![self finishResetParking:[pending mutableCopy] context:context directory:directory error:error]) return nil;
+                pending = [self pending:directory error:error];
+                if (!pending) return nil;
+            }
+            if (RotationPending(pending)) {
+                NSDictionary *result = [self rotateDirectory:directory source:canonical manifest:nil pending:pending saveCurrent:NO error:error];
+                restored = result != nil;
+                return result;
+            }
+            recovery = pending.count ? pending : nil; mutated = pending.count > 0;
             NSDictionary *manifest = [self manifest:bundleID idfv:canonical directory:directory verify:NO error:error];
             if (!manifest || ![self accessManifest:manifest error:error]) return nil;
-            manifest = [self manifest:bundleID idfv:canonical directory:directory verify:YES error:error]; if (!manifest) return nil;
+            BOOL tree = Same(manifest[@"archiveInfo"][@"format"], @"directory");
+            BOOL expand = !pending.count && self.usesDirectoryBackups && !tree;
+            if (tree || expand) {
+                if (pending.count && (![pending[@"resetRecovery"] boolValue] ||
+                    !Same(pending[@"archiveSHA"], DataPayloadHash(manifest[@"archiveInfo"], error)) ||
+                    !Same(pending[@"stateArchiveSHA"], manifest[@"stateArchiveInfo"][@"sha256"]))) {
+                    if (error && !*error) Fail(error, @"The directory reset recovery source changed.");
+                    return nil;
+                }
+                NSDictionary *result = [self rotateDirectory:directory source:canonical manifest:manifest pending:pending saveCurrent:saveCurrent error:error];
+                restored = result != nil;
+                return result;
+            }
+            manifest = [self manifest:bundleID idfv:canonical directory:directory verify:YES error:error];
+            if (!manifest) return nil;
             if (pending.count && (!Same(pending[@"archiveSHA"], manifest[@"archiveInfo"][@"sha256"]) || !Same(pending[@"stateArchiveSHA"], manifest[@"stateArchiveInfo"][@"sha256"]))) { Fail(error, @"The restoration source changed."); return nil; }
             NSDictionary *payloads = [self payloads:manifest directory:directory error:error]; if (!payloads) return nil;
             NSDictionary *context = [self target:bundleID error:error]; if (!context) return nil;
@@ -1068,7 +1365,7 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
                 if (saveCurrent) {
                     NSDictionary *live = [self fingerprint:context error:error]; if (!live) return nil;
                     if (Same(live[@"data"][@"VendorIdentifier"], canonical)) { Fail(error, @"Saving the current state would overwrite the selected restoration source. Restore without saving it instead."); return nil; }
-                    if (![self backup:bundleID metadata:nil directory:directory error:error] ||
+                    if (![self backup:bundleID metadata:nil directory:directory directoryPayload:self.usesDirectoryBackups error:error] ||
                         ![self.backend waitForStoppedTarget:target duration:1.0 error:error]) return nil;
                 }
                 if (![self guard:context directory:directory refresh:YES error:error] || ![self.backend flushPreferencesForTarget:target error:error] || ![self guard:context directory:directory refresh:YES error:error]) return nil;

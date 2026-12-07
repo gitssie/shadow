@@ -402,7 +402,7 @@ static BOOL RemoveAt(int parent, const char *name) {
 // Container data is one location-based scope, including its caches, preferences,
 // WebKit and receipts. Preserve only registration markers and required roots;
 // recursive deletion remains fd-relative and never follows directory symlinks.
-static void Walk(int parent, NSString *relative, BOOL perform, NSUInteger *count) {
+static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL preserveSplashBoard, NSUInteger *count) {
     int fd = dup(parent); Require(fd >= 0, @"Cannot duplicate container descriptor");
     DIR *directory = fdopendir(fd); Require(directory != NULL, @"Cannot inspect container");
     NSMutableArray *names = [NSMutableArray new]; struct dirent *entry; errno = 0;
@@ -415,12 +415,13 @@ static void Walk(int parent, NSString *relative, BOOL perform, NSUInteger *count
     for (NSString *name in names) {
         if (!relative.length && [name hasPrefix:@".com.apple.mobile_container_manager."]) continue;
         NSString *path = relative.length ? [relative stringByAppendingPathComponent:name] : name;
+        if (preserveSplashBoard && [path isEqual:@"Library/SplashBoard"]) continue;
         struct stat st; Require(!fstatat(parent, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW), @"Container changed during cleanup");
         if ([path isEqual:@"Library"] || [path isEqual:@"tmp"] || [path isEqual:@"Documents"]) {
             Require(S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode), @"Protected storage ancestor is not a directory");
             int child = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             Require(child >= 0, @"Cannot open protected storage ancestor");
-            @try { Walk(child, path, perform, count); } @finally { close(child); }
+            @try { WalkContainer(child, path, perform, preserveSplashBoard, count); } @finally { close(child); }
             continue;
         }
         (*count)++;
@@ -436,8 +437,9 @@ static void ContainerStep(NSDictionary *target, NSString *step, BOOL perform, NS
         Require(fd >= 0, @"Cannot open application container");
         @try {
             struct stat st; Require(!fstat(fd, &st) && st.st_ino == [container[@"inode"] unsignedLongLongValue] && (uint64_t)st.st_dev == [container[@"device"] unsignedLongLongValue], @"Container identity changed");
-            Walk(fd, @"", perform, count);
-            if (perform && [container[@"identifier"] isEqual:target[@"bundleID"]]) {
+            BOOL main = [container[@"identifier"] isEqual:target[@"bundleID"]];
+            WalkContainer(fd, @"", perform, main && [target[@"preserveSplashBoard"] boolValue], count);
+            if (perform && main) {
                 for (NSString *name in @[@"Documents", @"Library", @"tmp"]) {
                     if (!mkdirat(fd, name.fileSystemRepresentation, 0755)) Require(!fchownat(fd, name.fileSystemRepresentation, 501, 501, AT_SYMLINK_NOFOLLOW), @"Cannot restore container ownership");
                     else Require(errno == EEXIST, @"Cannot restore application directories");
@@ -818,42 +820,100 @@ static void RequireContainerOwnership(NSDictionary *target) {
         @"ownershipIssues":target[@"groupOwnershipIssues"] ?: @[]};
     Fail([target[@"sharedAppGroups"] count] ? @"Application group containers are shared with other apps." : @"Cannot check app group permissions for some apps.");
 }
-static NSDictionary *ScopedWorker(NSDictionary *target, NSString *mode, NSDictionary *request) {
-    RequireKeychainOwnership(target);
-    NSArray *groups = ValidatedKeychainScope(target);
-    if (!groups.count && ![mode hasPrefix:@"state-"]) return @{@"ok":@YES, @"classCounts":@{}, @"countsQueried":@NO};
-    NSString *parent = OwnExecutable(), *identifier = target[@"bundleID"], *token = Hash(target);
-    NSString *signer = Canonical([[parent.stringByDeletingLastPathComponent stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"bin/ldid"]);
+@interface SHDWScopedWorker : NSObject
+- (instancetype)initWithTarget:(NSDictionary *)target groups:(NSArray *)groups;
+- (NSDictionary *)runForTarget:(NSDictionary *)target mode:(NSString *)mode request:(NSDictionary *)request;
+- (void)close;
+@end
+
+@implementation SHDWScopedWorker {
+    NSString *_directory;
+    NSString *_parent;
+    NSString *_worker;
+    NSString *_identifier;
+    NSString *_token;
+    NSArray *_groups;
+}
+
+- (instancetype)initWithTarget:(NSDictionary *)target groups:(NSArray *)groups {
+    if (!(self = [super init])) return nil;
+    _parent = OwnExecutable();
+    _identifier = [target[@"bundleID"] copy];
+    _token = Hash(target);
+    _groups = [groups copy];
+    NSString *signer = Canonical([[_parent.stringByDeletingLastPathComponent stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"bin/ldid"]);
     struct stat st; Require(!stat(signer.fileSystemRepresentation, &st) && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022), @"Keychain worker signer is not trusted");
     NSString *template = [SessionRoot stringByAppendingPathComponent:@".worker-XXXXXX"];
     char *temporary = strdup(template.fileSystemRepresentation); Require(temporary != NULL, @"Cannot allocate keychain operation directory");
-    char *created = mkdtemp(temporary); NSString *directory = created ? [NSString stringWithUTF8String:created] : nil; free(temporary);
-    Require(directory != nil, @"Cannot create keychain operation directory");
+    char *created = mkdtemp(temporary); _directory = created ? [NSString stringWithUTF8String:created] : nil; free(temporary);
+    Require(_directory != nil, @"Cannot create keychain operation directory");
     @try {
-        PrivateDirectory(directory);
-        NSString *worker = [directory stringByAppendingPathComponent:@"worker"], *plist = [directory stringByAppendingPathComponent:@"entitlements.plist"], *manifestPath = [directory stringByAppendingPathComponent:@"manifest.plist"];
-        Require([NSFileManager.defaultManager copyItemAtPath:parent toPath:worker error:NULL] && !chmod(worker.fileSystemRepresentation, 0700), @"Cannot copy keychain worker");
-        PreserveWorkerLoaderAnchor(parent, directory);
-        NSDictionary *entitlements = ExactEntitlements(ExecutableEntitlements(parent), groups);
+        PrivateDirectory(_directory);
+        _worker = [_directory stringByAppendingPathComponent:@"worker"];
+        NSString *plist = [_directory stringByAppendingPathComponent:@"entitlements.plist"];
+        Require([NSFileManager.defaultManager copyItemAtPath:_parent toPath:_worker error:NULL] && !chmod(_worker.fileSystemRepresentation, 0700), @"Cannot copy keychain worker");
+        PreserveWorkerLoaderAnchor(_parent, _directory);
+        NSDictionary *entitlements = ExactEntitlements(ExecutableEntitlements(_parent), groups);
         Require([entitlements writeToFile:plist atomically:YES] && !chmod(plist.fileSystemRepresentation, 0600), @"Cannot write exact keychain entitlements");
-        NSDictionary *signedResult = RunBounded(signer, @[@"-Cadhoc", [@"-S" stringByAppendingString:plist], worker], 30.0);
-        Require([signedResult[@"status"] intValue] == 0 && [StringList(ExecutableEntitlements(worker)[@"keychain-access-groups"]) isEqual:groups], @"Cannot sign or verify exact keychain worker scope");
-        Require(!chmod(worker.fileSystemRepresentation, 0700), @"Cannot secure signed keychain worker");
-        NSDictionary *manifest = @{@"parent":parent, @"worker":worker, @"token":token, @"bundleID":identifier, @"mode":mode, @"groups":groups};
+        NSDictionary *signedResult = RunBounded(signer, @[@"-Cadhoc", [@"-S" stringByAppendingString:plist], _worker], 30.0);
+        Require([signedResult[@"status"] intValue] == 0 && [StringList(ExecutableEntitlements(_worker)[@"keychain-access-groups"]) isEqual:groups], @"Cannot sign or verify exact keychain worker scope");
+        Require(!chmod(_worker.fileSystemRepresentation, 0700), @"Cannot secure signed keychain worker");
+    } @catch (NSException *failure) {
+        [self close];
+        @throw failure;
+    }
+    return self;
+}
+
+- (NSDictionary *)runForTarget:(NSDictionary *)target mode:(NSString *)mode request:(NSDictionary *)request {
+    RequireKeychainOwnership(target);
+    Require(_directory && [_identifier isEqual:target[@"bundleID"]] && [_token isEqual:Hash(target)] &&
+            [_groups isEqual:ValidatedKeychainScope(target)], @"Scoped worker application authority changed");
+    PrivateDirectory(_directory);
+    NSString *manifestPath = [_directory stringByAppendingPathComponent:@"manifest.plist"];
+    NSString *requestPath = [_directory stringByAppendingPathComponent:@"request.plist"];
+    // A read-only mode must never see a previous write's request.
+    Require(!unlink(requestPath.fileSystemRepresentation) || errno == ENOENT, @"Cannot clear scoped worker request");
+    @try {
+        NSDictionary *manifest = @{@"parent":_parent, @"worker":_worker, @"token":_token, @"bundleID":_identifier, @"mode":mode, @"groups":_groups};
         Require([manifest writeToFile:manifestPath atomically:YES] && !chmod(manifestPath.fileSystemRepresentation, 0600), @"Cannot secure keychain worker manifest");
         if (request) {
-            NSString *requestPath = [directory stringByAppendingPathComponent:@"request.plist"];
             NSData *data = StateRequestData(request);
             Require(data && data.length <= StateFrameLimit && [data writeToFile:requestPath options:NSDataWritingAtomic error:NULL] && !chmod(requestPath.fileSystemRepresentation, 0600), @"Cannot secure scoped worker request");
         }
         BOOL stateWorker = [mode hasPrefix:@"state-"];
-        NSDictionary *execution = RunBoundedLimit(worker, @[@"keychain-worker", identifier, token, mode], stateWorker ? 120.0 : 45.0, stateWorker ? StateEncodedOutputLimit : 65536);
+        NSDictionary *execution = RunBoundedLimit(_worker, @[@"keychain-worker", _identifier, _token, mode], stateWorker ? 120.0 : 45.0, stateWorker ? StateEncodedOutputLimit : 65536);
         NSData *output = execution[@"output"]; NSDictionary *response = output.length ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
         Require([execution[@"status"] intValue] == 0 && [response[@"ok"] boolValue], [NSString stringWithFormat:@"Keychain %@ failed (status %@, worker %@, class %@, phase %@, count %@)", mode, response[@"securityStatus"] ?: @"unavailable", response[@"workerCode"] ?: @"unavailable", response[@"itemClass"] ?: @"unavailable", response[@"phase"] ?: @"unavailable", response[@"itemCount"] ?: response[@"error"] ?: @"unavailable"]);
         return response;
     } @finally {
-        [NSFileManager.defaultManager removeItemAtPath:directory error:NULL];
+        if (unlink(requestPath.fileSystemRepresentation) && errno != ENOENT) [self close];
+        if (unlink(manifestPath.fileSystemRepresentation) && errno != ENOENT) [self close];
     }
+}
+
+- (void)close {
+    if (!_directory) return;
+    [NSFileManager.defaultManager removeItemAtPath:_directory error:NULL];
+    _directory = nil;
+}
+- (void)dealloc { [self close]; }
+@end
+
+#ifdef SHADOW_STATE_SUPPORT
+static SHDWScopedWorker *PrepareScopedWorker(NSDictionary *target) {
+    RequireKeychainOwnership(target);
+    return [[SHDWScopedWorker alloc] initWithTarget:target groups:ValidatedKeychainScope(target)];
+}
+#endif
+
+static NSDictionary *ScopedWorker(NSDictionary *target, NSString *mode, NSDictionary *request) {
+    RequireKeychainOwnership(target);
+    NSArray *groups = ValidatedKeychainScope(target);
+    if (!groups.count && ![mode hasPrefix:@"state-"]) return @{@"ok":@YES, @"classCounts":@{}, @"countsQueried":@NO};
+    SHDWScopedWorker *worker = [[SHDWScopedWorker alloc] initWithTarget:target groups:groups];
+    @try { return [worker runForTarget:target mode:mode request:request]; }
+    @finally { [worker close]; }
 }
 static NSDictionary *Keychain(NSDictionary *target, BOOL clear, BOOL verifyEmpty) {
     return ScopedWorker(target, clear ? @"clear" : verifyEmpty ? @"empty" : @"inspect", nil);
@@ -875,7 +935,7 @@ static void SaveSession(NSString *identifier, NSDictionary *session) {
     Require(!chmod(SessionPath(identifier).fileSystemRepresentation, 0600), @"Cannot secure cleanup progress");
 }
 // Shared by the Manager's selected-step flow and the atomic backup/reset action.
-static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArray *queries) {
+static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArray *queries, NSDictionary *fileScope) {
     NSUInteger count = 0;
 #ifdef SHADOW_STATE_SUPPORT
     if ([argument isEqual:@"files"]) ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@NO});
@@ -887,7 +947,7 @@ static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArr
         NSArray *preferenceQueries = ([argument isEqual:@"files"] || [argument isEqual:@"preferences"]) ?
         PreferenceQueriesForStep(queries, argument) : nil;
         if (preferenceQueries) PreferenceCache(preferenceQueries, NO, YES);
-        ContainerStep(target, argument, YES, &count); ExternalStep(target, argument, YES, &count);
+        ContainerStep(fileScope ?: target, argument, YES, &count); ExternalStep(target, argument, YES, &count);
         if (preferenceQueries) PreferenceCache(preferenceQueries, NO, YES);
         if ([argument isEqual:@"receipts"]) BundleReceipts(target, YES, &count);
     }
@@ -904,13 +964,13 @@ static void CleanupFinalize(NSDictionary *target, NSArray *steps) {
         FinalizeSnapshots(target,steps);
     }
 }
-static NSDictionary *CleanupVerify(NSDictionary *target, NSArray *steps, NSArray *queries) {
+static NSDictionary *CleanupVerify(NSDictionary *target, NSArray *steps, NSArray *queries, NSDictionary *fileScope) {
     Require(TargetStopped(target), @"Target application restarted before final verification");
     NSMutableArray *failed=[NSMutableArray new]; __block NSDictionary *keychainCounts=@{};
     VerifyCleanupSteps(target,steps,^(NSString *step){
         @try {
             if([step isEqual:@"keychain"]){keychainCounts=Keychain(target,NO,YES)[@"classCounts"];return;}
-            NSUInteger count=0;ContainerStep(target,step,NO,&count);ExternalStep(target,step,NO,&count);
+            NSUInteger count=0;ContainerStep(fileScope ?: target,step,NO,&count);ExternalStep(target,step,NO,&count);
             if([step isEqual:@"receipts"])BundleReceipts(target,NO,&count);
             Require(!count,@"Selected application data remained after cleanup");
             if([step isEqual:@"files"]||[step isEqual:@"preferences"])PreferenceCache(PreferenceQueriesForStep(queries,step),YES,NO);
@@ -973,6 +1033,12 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
     Require(argc == 5 && [scope[@"token"] isEqual:[NSString stringWithUTF8String:argv[3]]], @"Application identity changed; inspect it again");
     int lock = SessionLock(identifier);
     @try {
+#ifdef SHADOW_STATE_SUPPORT
+        NSString *pending = [[StateStorage stringByAppendingPathComponent:identifier] stringByAppendingPathComponent:@"pending.plist"];
+        struct stat pendingInfo;
+        Require(lstat(pending.fileSystemRepresentation, &pendingInfo) && errno == ENOENT,
+                @"Finish the pending restoration before cleaning.");
+#endif
         NSArray *order = @[@"files", @"preferences", @"web", @"keychain", @"receipts", @"fingerprint"];
         NSString *argument = [NSString stringWithUTF8String:argv[4]];
         if ([command isEqual:@"prepare"]) {
@@ -1004,12 +1070,12 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
                 CleanupFinalize(target, steps);
                 return @{@"ok":@YES,@"finalized":@YES};
             }
-            return CleanupVerify(target,steps,session[@"preferenceQueries"]);
+            return CleanupVerify(target,steps,session[@"preferenceQueries"],nil);
         }
         Require([order containsObject:argument] && ![argument isEqual:@"fingerprint"], @"Invalid helper cleanup step");
         Require([session[@"token"] isEqual:scope[@"token"]] && NSDate.date.timeIntervalSince1970 - [session[@"created"] doubleValue] < 1800 && next < steps.count && [steps[next] isEqual:argument], @"Cleanup session expired or step is out of order");
         Require(TargetStopped(target), @"Target application restarted; cleanup stopped");
-        NSUInteger count = CleanupRunStep(target, argument, session[@"preferenceQueries"]);
+        NSUInteger count = CleanupRunStep(target, argument, session[@"preferenceQueries"], nil);
         NSMutableDictionary *updated = [session mutableCopy]; updated[@"next"] = @(next + 1); SaveSession(identifier, updated);
         return @{@"ok":@YES, @"step":argument, @"removedEntries":@(count), @"executed":@YES, @"verified":@NO};
     } @finally { close(lock); }

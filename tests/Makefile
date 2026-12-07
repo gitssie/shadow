@@ -189,6 +189,7 @@ verify-cleanup:
 # Optional macOS integration check of the actual AppState archive and store.
 verify-app-state:
 	python3 verify-state-transition-wait.py
+	$(MAKE) verify-directory-exchange
 	python3 verify-app-state.py
 	python3 verify-archive-links.py
 	python3 verify-archive-recovery.py
@@ -198,7 +199,13 @@ verify-app-state:
 	python3 verify-app-state-index-integration.py
 	python3 verify-state-durability.py
 
-.PHONY: verify-app-state
+verify-directory-exchange:
+	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/shadow-directory-exchange.XXXXXX") || exit; \
+	trap 'rm -rf "$$work"' EXIT; \
+	$(CC) -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -Dfsync=SHDWTestFsync -c ../src/AppState/DirectoryExchange.c -o "$$work/exchange.o" && \
+	$(CC) -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror DirectoryExchangeTests.c "$$work/exchange.o" -o "$$work/test" && "$$work/test"
+
+.PHONY: verify-app-state verify-directory-exchange
 
 verify-backups: verify-app-state
 	python3 verify-app-state-client.py

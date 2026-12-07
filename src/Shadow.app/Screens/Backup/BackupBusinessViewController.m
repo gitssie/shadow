@@ -20,6 +20,12 @@ static UIButton *BusinessActionButton(NSString *title, NSString *symbol, id targ
     [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside]; return button;
 }
 
+static NSArray<NSString *> *EditableBusinessStatuses(void) {
+    NSMutableArray *statuses = [SHDWAppStateBusinessStatuses() mutableCopy];
+    [statuses removeObject:@"unset"];
+    return statuses;
+}
+
 @interface SHDWBackupBusinessViewController () <UITextViewDelegate>
 @property(nonatomic, strong) SHDWInstalledApplication *application;
 @property(nonatomic, copy) NSDictionary *snapshot;
@@ -55,12 +61,11 @@ static UIButton *BusinessActionButton(NSString *title, NSString *symbol, id targ
     UILabel *name = [self fieldLabel:@""]; name.text = self.snapshot[@"title"] ?: @""; [self.contentStack addArrangedSubview:name];
     UIStackView *card = [UIStackView new]; card.axis = UILayoutConstraintAxisVertical; card.spacing = 8;
     card.backgroundColor = UIColor.whiteColor; card.layer.cornerRadius = 12; card.layoutMarginsRelativeArrangement = YES; card.layoutMargins = UIEdgeInsetsMake(10, 12, 10, 12);
-    [card addArrangedSubview:[self fieldLabel:@"Business status"]];
-    self.statusButtons = [NSMutableArray new]; NSArray *statuses = SHDWAppStateBusinessStatuses();
-    for (NSUInteger row = 0; row < 3; row++) {
+    self.statusButtons = [NSMutableArray new]; NSArray *statuses = EditableBusinessStatuses();
+    for (NSUInteger first = 0; first < statuses.count; first += 3) {
         UIStackView *choices = [UIStackView new]; choices.axis = UILayoutConstraintAxisHorizontal; choices.spacing = 6; choices.distribution = UIStackViewDistributionFillEqually;
-        for (NSUInteger column = 0; column < 3; column++) {
-            NSUInteger index = row * 3 + column; NSString *status = statuses[index];
+        for (NSUInteger index = first; index < MIN(first + 3, statuses.count); index++) {
+            NSString *status = statuses[index];
             UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom]; button.tag = index;
             [button setTitle:SHDWBackupBusinessStatusTitle(status) forState:UIControlStateNormal];
             button.titleLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1] scaledFontForFont:[UIFont systemFontOfSize:11 weight:UIFontWeightMedium]];
@@ -85,7 +90,6 @@ static UIButton *BusinessActionButton(NSString *title, NSString *symbol, id targ
     self.orderDate.minuteInterval = 1; self.orderDate.tintColor = SHDWAccent(); self.orderDate.accessibilityLabel = SHDWText(@"Order date"); self.orderDate.accessibilityIdentifier = @"backup.business.order-date";
     self.orderDate.date = self.hasOrderDate.on ? self.snapshot[@"orderedAt"] : NSDate.date; self.orderDate.hidden = !self.hasOrderDate.on;
     [card addArrangedSubview:self.orderDate];
-    [card addArrangedSubview:[self fieldLabel:@"Changing status keeps the order date. Turn off the date to clear it."]];
     [card addArrangedSubview:[self fieldLabel:@"Business note"]];
     self.noteField = [UITextView new]; self.noteField.text = self.snapshot[@"businessNote"] ?: @"";
     self.noteField.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont systemFontOfSize:13]]; self.noteField.adjustsFontForContentSizeCategory = YES;
@@ -101,7 +105,7 @@ static UIButton *BusinessActionButton(NSString *title, NSString *symbol, id targ
     [self updateStatusButtons];
 }
 - (void)updateStatusButtons {
-    NSArray *statuses = SHDWAppStateBusinessStatuses();
+    NSArray *statuses = EditableBusinessStatuses();
     for (UIButton *button in self.statusButtons) {
         BOOL selected = [statuses[button.tag] isEqual:self.businessStatus]; button.selected = selected;
         UIButtonConfiguration *configuration = button.configuration;
@@ -111,7 +115,8 @@ static UIButton *BusinessActionButton(NSString *title, NSString *symbol, id targ
     }
 }
 - (void)selectStatus:(UIButton *)sender {
-    self.businessStatus = SHDWAppStateBusinessStatuses()[sender.tag];
+    NSString *status = EditableBusinessStatuses()[sender.tag];
+    self.businessStatus = [self.businessStatus isEqual:status] ? @"unset" : status;
     if ([self.businessStatus isEqual:@"ordered"] && !self.hasOrderDate.on && !self.suggestedOrderDate) {
         self.suggestedOrderDate = YES; self.hasOrderDate.on = YES; self.orderDate.date = NSDate.date; [self dateEnabledChanged];
     }

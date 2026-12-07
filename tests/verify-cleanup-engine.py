@@ -16,6 +16,7 @@ static OSStatus FakeCopy(CFDictionaryRef query, CFTypeRef *result);
 #import "__SOURCE__"
 #undef SecItemDelete
 #undef SecItemCopyMatching
+NSString *JBPath(NSString *path) { return path; }
 static NSMutableDictionary *fakeItems;
 static NSUInteger fakeDeletes;
 static NSUInteger fakeCopies;
@@ -61,7 +62,7 @@ static BOOL Exists(NSString *root, NSString *relative) { return [NSFileManager.d
 static NSUInteger Step(NSString *root, NSString *step, BOOL remove) {
     int fd = open(root.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     Require(fd >= 0, @"open fixture"); NSUInteger count = 0;
-    @try { if ([step isEqual:@"files"]) Walk(fd, @"", remove, &count); } @finally { close(fd); }
+    @try { if ([step isEqual:@"files"]) WalkContainer(fd, @"", remove, NO, &count); } @finally { close(fd); }
     return count;
 }
 static void SignatureFixture(NSString *bundle, BOOL derOnly) {
@@ -141,6 +142,14 @@ static void FullContainerFixture(NSString *base) {
         Require(Exists(root, name), @"full-container required directory missing");
     count = 0; ContainerStep(target, @"files", NO, &count);
     Require(!count, @"full-container cleanup left application data");
+    Put(root, @"Library/SplashBoard/Snapshots/system");
+    Put(root, @"Library/WebKit/old");
+    NSDictionary *scoped = @{@"bundleID":@"fixture.full", @"containers":@[container], @"preserveSplashBoard":@YES};
+    ContainerStep(scoped, @"files", YES, &count);
+    Require(count == 1 && Exists(root, @"Library/SplashBoard/Snapshots/system") &&
+            !Exists(root, @"Library/WebKit/old"), @"backed cleanup removed system-managed snapshot data");
+    count = 0; ContainerStep(scoped, @"files", NO, &count);
+    Require(!count, @"backed cleanup recheck counted protected snapshots");
     // A late file must survive later category stages and be reported by the
     // final full-container check, rather than silently triggering another pass.
     Put(root, @"Library/WebKit/late");
@@ -446,7 +455,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-cleanup-test-") as temp:
     harness = temp / "main.m"
     harness.write_text(HARNESS.replace("__SOURCE__", str(SOURCE)))
     binary = temp / "check"
-    subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations", "-framework", "Foundation", "-framework", "Security", "-framework", "LocalAuthentication", str(harness), "-o", str(binary)], check=True)
+    subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations", "-framework", "Foundation", "-framework", "Security", "-framework", "LocalAuthentication", "-I" + str(ROOT / "src/Shadow.framework/Headers"), str(harness), "-o", str(binary)], check=True)
     fixture = temp / "container"
     fixture.mkdir()
     import shutil

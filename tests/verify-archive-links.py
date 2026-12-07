@@ -11,6 +11,7 @@ HARNESS = r'''
 #include <sys/stat.h>
 #include <sys/attr.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 static void Check(BOOL value, NSString *message) { if (!value) { fprintf(stderr,"FAIL: %s\n",message.UTF8String);exit(1); } }
 static void Mk(NSString *path) { Check([NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:NULL],@"make directory"); }
@@ -18,6 +19,13 @@ static void Put(NSString *path, NSString *value) { Mk(path.stringByDeletingLastP
 static void Link(NSString *path, NSString *target) { Check(!symlink(target.fileSystemRepresentation,path.fileSystemRepresentation),@"create link"); }
 static NSString *Target(NSString *path) { return [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:path error:NULL]; }
 static NSString *Read(NSString *path) { return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL]; }
+static void *InventoryOnSmallStack(void *context) { @autoreleasepool {
+    NSString *root = (__bridge NSString *)context;
+    NSError *error = nil;
+    NSDictionary *info = [SHDWStateArchive inventoryDirectoryRoots:@{@"containers/data":root} progress:nil error:&error];
+    Check([info[@"logicalSize"] isEqual:@7], error.localizedDescription ?: @"deep inventory did not read the file");
+    return NULL;
+}}
 static void Retarget(NSString *path, NSString *target) {
     struct stat st;Check(!lstat(path.fileSystemRepresentation,&st)&&!unlink(path.fileSystemRepresentation),@"replace link");Link(path,target);
     Check(!fchmodat(AT_FDCWD,path.fileSystemRepresentation,st.st_mode&07777,AT_SYMLINK_NOFOLLOW),@"restore link mode");
@@ -26,6 +34,13 @@ static void Retarget(NSString *path, NSString *target) {
 }
 int main(int argc,char **argv) { @autoreleasepool {
     Check(argc==2,@"fixture argument");NSString *base=@(argv[1]);Mk(base);
+    NSString *deep = [base stringByAppendingPathComponent:@"deep"], *leaf = deep;
+    for (unsigned i = 0; i < 16; ++i) leaf = [leaf stringByAppendingPathComponent:@"subdirectory"];
+    Put([leaf stringByAppendingPathComponent:@"value"], @"payload");
+    pthread_attr_t attr; pthread_t thread;
+    Check(!pthread_attr_init(&attr) && !pthread_attr_setstacksize(&attr, 512 * 1024), @"set inventory stack size");
+    Check(!pthread_create(&thread, &attr, InventoryOnSmallStack, (__bridge void *)deep), @"start inventory thread");
+    Check(!pthread_join(thread, NULL) && !pthread_attr_destroy(&attr), @"finish inventory thread");
     NSString *source=[base stringByAppendingPathComponent:@"source/old-application"];
     NSString *group=[base stringByAppendingPathComponent:@"source/old-group"];
     NSString *destination=[base stringByAppendingPathComponent:@"destination/new-application"];

@@ -57,7 +57,7 @@ static BOOL running;
 ''')
 prelude = prelude.replace('+ (BOOL)isRunning { return NO; }', '+ (BOOL)isRunning { extern BOOL SelectionRunning(void); return SelectionRunning(); }')
 prelude = prelude.replace('- (void)reloadApplications { NSCAssert(NO,@"unexpected application reload"); }', '- (void)loadCatalog {}')
-prelude = re.sub(r'^- \(void\)(toggleDateOrder|toggleRegion|loadMore|loadMoreIfNeeded|scrollViewDidScroll:|scrollViewWillBeginDragging:|loadPage:|updateControls|perform:).*?;\n|^- \(NSDictionary \*\)currentSnapshot;\n', '', prelude, flags=re.M)
+prelude = re.sub(r'^- \(void\)(toggleDateOrder|toggleRegion|loadMore|loadMoreIfNeeded|scrollViewDidScroll:|scrollViewWillBeginDragging:|loadPage:|updateControls|updateRelativeOrderDateFilter|perform:).*?;\n|^- \(NSDictionary \*\)currentSnapshot;\n', '', prelude, flags=re.M)
 prelude = re.sub(r'^static .*?(UIAccessibilityPostNotification|SHDWText|SHDWAccent|CanonicalIDFV|ProgressTitle)\(.*?\n', '', prelude, flags=re.M)
 code = '#import <Foundation/Foundation.h>\n' + constants + '\n' + prelude
 code = code.replace('@implementation Controller', r'''static NSUserDefaults *testDefaults;

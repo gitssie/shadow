@@ -1,4 +1,5 @@
 #import "CleanupViewController.h"
+#import "CleanupRow.h"
 #import "Services/CleanupService.h"
 #import "Services/InstalledApplications.h"
 #import "Appearance/Theme.h"
@@ -31,15 +32,11 @@
 }
 @end
 
-@interface SHDWCleanupRow : UIControl
-@property(nonatomic, copy) NSString *step;
-@property(nonatomic) BOOL selectedForCleanup;
-@property(nonatomic, strong) UILabel *titleLabel;
+@interface SHDWCleanupRow ()
+@property(nonatomic, strong, readwrite) UILabel *titleLabel;
 @property(nonatomic, strong) UILabel *messageLabel;
 @property(nonatomic, strong) UIImageView *status;
 @property(nonatomic, strong) UIActivityIndicatorView *spinner;
-- (instancetype)initWithStep:(NSString *)step title:(NSString *)title symbol:(NSString *)symbol;
-- (void)showState:(NSString *)state message:(NSString *)message;
 @end
 @implementation SHDWCleanupRow
 - (instancetype)initWithStep:(NSString *)step title:(NSString *)title symbol:(NSString *)symbol {
@@ -63,14 +60,19 @@
     self.backgroundColor = running ? [SHDWAccent() colorWithAlphaComponent:0.09] : UIColor.clearColor;
     self.titleLabel.textColor = skipped ? UIColor.secondaryLabelColor : SHDWInk();
     self.messageLabel.text = message; self.messageLabel.hidden = !message.length; self.messageLabel.textColor = failed ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
-    self.status.tintColor = failed ? UIColor.systemRedColor : (completed || self.selectedForCleanup ? SHDWAccent() : UIColor.tertiaryLabelColor);
-    self.status.image = SHDWSymbol(failed ? @"exclamationmark.circle.fill" : (completed ? @"checkmark.circle" : (skipped ? @"minus.circle" : (recheck ? @"checkmark.shield" : (self.selectedForCleanup ? @"checkmark.circle.fill" : @"circle")))), 20);
-    NSString *statusText = failed ? @"Failed" : (completed ? @"Completed" : (skipped ? @"Skipped" : (running ? @"Cleaning" : (recheck ? @"Required" : (self.selectedForCleanup ? @"Selected" : @"Not selected")))));
+    self.status.tintColor = failed ? UIColor.systemRedColor : (completed || (!self.progressOnly && self.selectedForCleanup) ? SHDWAccent() : UIColor.tertiaryLabelColor);
+    NSString *pendingIcon = self.progressOnly ? @"circle" : (recheck ? @"checkmark.shield" : (self.selectedForCleanup ? @"checkmark.circle.fill" : @"circle"));
+    self.status.image = SHDWSymbol(failed ? @"exclamationmark.circle.fill" : (completed ? @"checkmark.circle" : (skipped ? @"minus.circle" : pendingIcon)), 20);
+    NSString *statusText = self.progressOnly ? @"Pending" : (recheck ? @"Required" : (self.selectedForCleanup ? @"Selected" : @"Not selected"));
+    if (failed) statusText = @"Failed";
+    else if (completed) statusText = @"Completed";
+    else if (skipped) statusText = @"Skipped";
+    else if (running) statusText = self.progressOnly ? @"In progress" : @"Cleaning";
     if (running) {
         self.status.hidden = YES; [self.spinner startAnimating];
         if (!UIAccessibilityIsReduceMotionEnabled()) { CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"backgroundColor"]; pulse.fromValue = (__bridge id)[SHDWAccent() colorWithAlphaComponent:0.04].CGColor; pulse.toValue = (__bridge id)[SHDWAccent() colorWithAlphaComponent:0.13].CGColor; pulse.duration = 0.8; pulse.autoreverses = YES; pulse.repeatCount = HUGE_VALF; [self.layer addAnimation:pulse forKey:@"cleanup.breathe"]; }
     }
-    self.accessibilityLabel = self.titleLabel.text; self.accessibilityValue = message.length ? [NSString stringWithFormat:@"%@, %@", SHDWText(statusText), message] : SHDWText(statusText); self.accessibilityTraits = recheck ? UIAccessibilityTraitStaticText : (UIAccessibilityTraitButton | (self.selectedForCleanup ? UIAccessibilityTraitSelected : 0));
+    self.accessibilityLabel = self.titleLabel.text; self.accessibilityValue = message.length ? [NSString stringWithFormat:@"%@, %@", SHDWText(statusText), message] : SHDWText(statusText); self.accessibilityTraits = recheck || self.progressOnly ? UIAccessibilityTraitStaticText : (UIAccessibilityTraitButton | (self.selectedForCleanup ? UIAccessibilityTraitSelected : 0));
 }
 @end
 

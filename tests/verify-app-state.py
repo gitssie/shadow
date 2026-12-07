@@ -115,6 +115,7 @@ static NSError *Problem(NSString *message) { return [NSError errorWithDomain:@"f
 @property(nonatomic) NSUInteger reappearWait;
 @property(nonatomic) BOOL restarted;
 @property(nonatomic) BOOL failCapture;
+@property(nonatomic) BOOL requiresStoppedValidation;
 @property(nonatomic) BOOL failRestore;
 @property(nonatomic) BOOL failFlush;
 @property(nonatomic) BOOL failFingerprintCaptureAfterRestore;
@@ -140,7 +141,7 @@ static NSError *Problem(NSString *message) { return [NSError errorWithDomain:@"f
 }
 - (BOOL)flushPreferencesForTarget:(NSDictionary *)target error:(NSError **)error { (void)target;Check(self.stopped,@"flush before stop");[self.calls addObject:@"flush"];if(self.failFlush){if(error)*error=Problem(@"flush failed");return NO;}return YES; }
 - (NSArray *)captureKeychainForTarget:(NSDictionary *)target error:(NSError **)error { (void)target;Check(self.stopped,@"keychain capture before stop");[self.calls addObject:@"capture-keychain"];if(self.failCapture){if(error)*error=Problem(@"capture failed");return nil;}return self.keychain; }
-- (BOOL)validateKeychain:(NSArray *)records target:(NSDictionary *)target error:(NSError **)error { if (![records isKindOfClass:NSArray.class]) return NO;for(NSDictionary *record in records)if(record[@"group"]&&![target[@"keychainGroups"] containsObject:record[@"group"]]){if(error)*error=Problem(@"Archived credential is outside current authorization");return NO;}return YES; }
+- (BOOL)validateKeychain:(NSArray *)records target:(NSDictionary *)target error:(NSError **)error { if (self.requiresStoppedValidation) Check(self.stopped,@"keychain validation before stop"); if (![records isKindOfClass:NSArray.class]) return NO;for(NSDictionary *record in records)if(record[@"group"]&&![target[@"keychainGroups"] containsObject:record[@"group"]]){if(error)*error=Problem(@"Archived credential is outside current authorization");return NO;}return YES; }
 - (BOOL)restoreKeychain:(NSArray *)records target:(NSDictionary *)target error:(NSError **)error { (void)target;Check(self.stopped,@"keychain restore before stop");[self.calls addObject:@"restore-keychain"];if(self.failRestore){if(error)*error=Problem(@"restore failed");return NO;}self.keychain=[records copy];return YES; }
 - (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target error:(NSError **)error { (void)target;(void)error;[self.calls addObject:@"capture-preferences"];if(self.additionalPreferenceRecords&&[self.preferences[@"records"] isKindOfClass:NSArray.class]){NSMutableDictionary *result=[self.preferences mutableCopy];result[@"records"]=[self.preferences[@"records"] arrayByAddingObjectsFromArray:self.additionalPreferenceRecords];return result;}return self.preferences ?: @{}; }
 - (BOOL)validatePreferences:(NSDictionary *)records target:(NSDictionary *)target error:(NSError **)error { (void)target;(void)error;return [records isKindOfClass:NSDictionary.class]; }
@@ -181,7 +182,54 @@ static void MaliciousArchive(NSString *path, NSArray *entries, NSData *payload) 
     for(NSDictionary *item in entries){struct archive_entry *entry=archive_entry_new();archive_entry_set_pathname(entry,[item[@"path"] UTF8String]);archive_entry_set_uid(entry,[item[@"uid"] intValue]);archive_entry_set_gid(entry,[item[@"gid"] intValue]);archive_entry_set_perm(entry,[item[@"mode"] intValue]);archive_entry_set_mtime(entry,0,0);archive_entry_set_birthtime(entry,[item[@"birthtime"] longLongValue],[item[@"birthtimeNsec"] longValue]);NSString *birth=[NSString stringWithFormat:@"%lld:%09ld",[item[@"birthtime"] longLongValue],[item[@"birthtimeNsec"] longValue]];archive_entry_xattr_add_entry(entry,"org.shadow.birthtime",birth.UTF8String,strlen(birth.UTF8String));NSString *type=item[@"type"];archive_entry_set_filetype(entry,[type isEqual:@"directory"]?AE_IFDIR:[type isEqual:@"symlink"]?AE_IFLNK:AE_IFREG);if([type isEqual:@"symlink"])archive_entry_set_symlink(entry,[item[@"target"] UTF8String]);if(item[@"hardlink"])archive_entry_set_hardlink_utf8(entry,[item[@"hardlink"] UTF8String]);if([type isEqual:@"file"])archive_entry_set_size(entry,item[@"hardlink"]?0:payload.length);Check(archive_write_header(writer,entry)==ARCHIVE_OK,@"fixture archive header");if([type isEqual:@"file"]&&!item[@"hardlink"])Check(archive_write_data(writer,payload.bytes,payload.length)==(la_ssize_t)payload.length,@"fixture archive data");archive_entry_free(entry);}
     Check(archive_write_close(writer)==ARCHIVE_OK,@"fixture archive close");archive_write_free(writer);
 }
+static void DirectoryBackupTests(NSString *base) {
+    NSString *source = [base stringByAppendingPathComponent:@"directory-source"];
+    NSString *backup = [base stringByAppendingPathComponent:@"directory-capture"];
+    NSString *saved = [backup stringByAppendingPathComponent:@"containers/data"];
+    Mk([source stringByAppendingPathComponent:@"Documents/Empty"]);
+    Put(source, @"Documents/.hidden", Bytes(@"alpha"));
+    Put(source, MCM, Bytes(@"system metadata"));
+    Put(source, @"Library/SplashBoard/private", Bytes(@"excluded"));
+    NSString *file = [source stringByAppendingPathComponent:@"Documents/.hidden"];
+    NSString *alias = [source stringByAppendingPathComponent:@"alias"];
+    NSString *symbolic = [source stringByAppendingPathComponent:@"link"];
+    Check(!link(file.fileSystemRepresentation, alias.fileSystemRepresentation), @"directory capture hardlink fixture");
+    Check(!symlink("Documents/.hidden", symbolic.fileSystemRepresentation), @"directory capture symlink fixture");
+    NSError *error = nil;
+    NSDictionary *roots = @{@"containers/data":source};
+    NSString *sourceAlias = [base stringByAppendingPathComponent:@"directory-source-external-alias"];
+    Check(!link(file.fileSystemRepresentation, sourceAlias.fileSystemRepresentation), @"external live hardlink fixture");
+    Check(![SHDWStateArchive inventoryDirectoryRoots:roots progress:nil error:&error],
+          @"outgoing inventory accepted a file aliased outside the exchange scope");
+    Check(!unlink(sourceAlias.fileSystemRepresentation), @"remove live hardlink fixture");
+    error = nil;
+    NSDictionary *inventory = [SHDWStateArchive inventoryDirectoryRoots:roots progress:nil error:&error];
+    Check(inventory != nil && ![[NSFileManager defaultManager] fileExistsAtPath:backup],
+          @"outgoing environment inventory created a backup copy");
+    NSDictionary *info = [SHDWStateArchive captureDirectoryRoots:roots
+                                                          toPath:backup progress:nil error:&error];
+    Check(info != nil, [NSString stringWithFormat:@"directory capture failed: %@", error]);
+    Check([inventory[@"logicalSize"] isEqual:info[@"logicalSize"]] && [inventory[@"fileChecksums"] isEqual:@"none"],
+          @"outgoing inventory did not record file sizes");
+    for (NSDictionary *entry in inventory[@"entries"]) Check(!entry[@"sha256"], @"switch inventory read file contents");
+    Check([SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
+          [NSString stringWithFormat:@"directory capture verification failed: %@", error]);
+    Check([Get(saved, @"Documents/.hidden") isEqual:Bytes(@"alpha")] && !Get(saved, MCM) &&
+          !Get(saved, @"Library/SplashBoard/private"), @"directory data or exclusions differ");
+    NSString *savedFile = [saved stringByAppendingPathComponent:@"Documents/.hidden"];
+    NSString *externalLink = [base stringByAppendingPathComponent:@"directory-external-alias"];
+    Check(!link(savedFile.fileSystemRepresentation, externalLink.fileSystemRepresentation), @"external hardlink fixture");
+    Check(![SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
+          @"out-of-tree hardlink was accepted");
+    Check(!unlink(externalLink.fileSystemRepresentation), @"remove out-of-tree hardlink fixture");
+    ReplacePreservingMetadata(saved, @"Documents/.hidden", Bytes(@"omega"));
+    Check(![SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
+          @"same-size directory payload corruption was accepted");
+    Check([Get(source, @"Documents/.hidden") isEqual:Bytes(@"alpha")], @"saved data shares the source inode");
+}
+
 static void ArchiveTests(NSString *base) {
+    DirectoryBackupTests(base);
     NSString *source=[base stringByAppendingPathComponent:@"archive-source"],*destination=[base stringByAppendingPathComponent:@"archive-destination"],*outside=[base stringByAppendingPathComponent:@"archive-outside"],*archive=[base stringByAppendingPathComponent:@"real.tar.zst"];
     Mk(source);Mk(destination);Mk(outside);Put(source,@"Documents/text",Bytes(@"alpha"));Put(source,@"Library/Preferences/value",Bytes(@"value"));Put(source,@"empty",[NSData data]);unsigned char bytes[]={0,1,2,0,255,128,0};Put(source,@"binary",[NSData dataWithBytes:bytes length:sizeof(bytes)]);Put(outside,@"untouched",Bytes(@"keep"));Check(!symlink([outside stringByAppendingPathComponent:@"untouched"].fileSystemRepresentation,[source stringByAppendingPathComponent:@"external-link"].fileSystemRepresentation),@"external symlink");Check(!symlink("Documents/text",[source stringByAppendingPathComponent:@"relative-link"].fileSystemRepresentation),@"relative symlink");Check(!symlink([source stringByAppendingPathComponent:@"Documents/text"].fileSystemRepresentation,[source stringByAppendingPathComponent:@"absolute-internal"].fileSystemRepresentation),@"absolute internal link");
     for(NSString *name in @[@"equal-dates",@"newer-birth",@"same-second-birth"])Put(source,name,Bytes(name));HistoricalTimes([source stringByAppendingPathComponent:@"equal-dates"],1100000000);SetBirth([source stringByAppendingPathComponent:@"equal-dates"],1100000000,123456789);HistoricalTimes([source stringByAppendingPathComponent:@"newer-birth"],1100000100);SetBirth([source stringByAppendingPathComponent:@"newer-birth"],1100000200,987654321);HistoricalTimes([source stringByAppendingPathComponent:@"same-second-birth"],1100000300);SetBirth([source stringByAppendingPathComponent:@"same-second-birth"],1100000300,987654321);
@@ -796,7 +844,260 @@ static void RecoveryAndCatalogTests(NSString *base) {
 static void Stress(NSString *base) {
     NSString *source=[base stringByAppendingPathComponent:@"stress-source"],*destination=[base stringByAppendingPathComponent:@"stress-destination"],*archive=[base stringByAppendingPathComponent:@"stress.tar.zst"];Mk(source);Mk(destination);for(NSUInteger i=0;i<2048;i++)Put(source,[NSString stringWithFormat:@"small/%04lu",(unsigned long)i],Bytes([NSString stringWithFormat:@"record-%lu",(unsigned long)i]));NSString *large=[source stringByAppendingPathComponent:@"large.bin"];int fd=open(large.fileSystemRepresentation,O_CREAT|O_WRONLY|O_TRUNC,0644);Check(fd>=0,@"open large fixture");unsigned char buffer[131072];uint32_t random=0x12345678;for(NSUInteger i=0;i<512;i++){for(NSUInteger j=0;j<sizeof(buffer);j++){random^=random<<13;random^=random>>17;random^=random<<5;buffer[j]=(unsigned char)random;}Check(write(fd,buffer,sizeof(buffer))==sizeof(buffer),@"write large fixture");}close(fd);struct rusage before,after;getrusage(RUSAGE_SELF,&before);__block NSUInteger events=0,chunkEvents=0;__block uint64_t greatest=0,largestChunk=0;NSMutableDictionary *phaseBytes=[NSMutableDictionary new];SHDWStateProgress progress=^(NSDictionary *event){events++;uint64_t current=[event[@"bytes"] unsignedLongLongValue];greatest=MAX(greatest,current);NSString *phase=event[@"phase"];uint64_t prior=[phaseBytes[phase] unsignedLongLongValue];if(current>=prior&&current>prior){largestChunk=MAX(largestChunk,current-prior);chunkEvents++;}phaseBytes[phase]=@(current);};NSError *error=nil;NSDictionary *info=[SHDWStateArchive captureRoots:@{@"containers/data":source} payloads:@{} toPath:archive progress:progress error:&error];Check(info!=nil,[NSString stringWithFormat:@"stress capture %@",error]);Check([SHDWStateArchive verifyPath:archive info:info progress:progress error:&error],@"stress archive verify");Check([SHDWStateArchive restorePath:archive info:info roots:@{@"containers/data":destination} progress:progress error:&error],@"stress restore");Check([SHDWStateArchive verifyRoots:@{@"containers/data":destination} info:info progress:progress error:&error],@"stress all-file verify");getrusage(RUSAGE_SELF,&after);Check([Digest(large)isEqual:Digest([destination stringByAppendingPathComponent:@"large.bin"])],@"large binary digest mismatch");Check([NSFileManager.defaultManager contentsOfDirectoryAtPath:[destination stringByAppendingPathComponent:@"small"] error:NULL].count==2048,@"many small files lost");Check(events>512&&chunkEvents>=512&&greatest>=64ULL*1024*1024,@"streaming byte progress missing");Check(largestChunk<=131072,@"archive progress omitted bounded chunk records");Check(after.ru_maxrss-before.ru_maxrss<48LL*1024*1024,@"streaming exceeded 48MiB RSS growth for 64MiB file");printf("app-state streaming: 2048 files +64MiB, %lu progress events, RSS growth %.1fMiB passed\n",(unsigned long)events,(after.ru_maxrss-before.ru_maxrss)/1048576.0);
 }
-int main(int argc,const char *argv[]){@autoreleasepool{Check(argc==3,@"fixture arguments");NSString *base=[NSString stringWithUTF8String:argv[1]];Mk(base);if(!strcmp(argv[2],"stress"))Stress(base);else{SettleTimingTests(base);ArchiveTests(base);RestoredMtimeTests(base);ResetBaselineArchiveTests(base);BackupResetTests(base);RestoreCurrentBackupTests(base);DiscardResetTests(base);StatePreferenceReplayTests(base);HardlinkTests(base);ReinstallationTests(base);StateTests(base);RecoveryAndCatalogTests(base);}return 0;}}
+static NSData *ReadData(NSString *root, NSString *relative) {
+    return [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:relative]];
+}
+static ino_t FileInode(NSString *root, NSString *relative) {
+    struct stat info;
+    Check(!lstat([root stringByAppendingPathComponent:relative].fileSystemRepresentation, &info), relative);
+    return info.st_ino;
+}
+@interface CapturedKeychainBackend : FakeBackend
+@end
+@implementation CapturedKeychainBackend
+- (BOOL)stopTarget:(NSDictionary *)target settleFor:(NSTimeInterval)duration error:(NSError **)error {
+    Check(duration == 3.0, @"combined stop requires a three-second quiet window");
+    [self.calls addObject:@"combined-stop"];
+    return [super stopTarget:target error:error] && [self assertStopped:target error:error];
+}
+- (BOOL)validateKeychain:(NSArray *)records againstCapturedKeychain:(NSArray *)current
+                  target:(NSDictionary *)target error:(NSError **)error {
+    Check([current isEqual:self.keychain], @"preflight did not reuse the stopped environment's credentials");
+    [self.calls addObject:@"validate-captured-keychain"];
+    return [super validateKeychain:records target:target error:error];
+}
+@end
+
+static void DirectoryRotationTests(NSString *base) {
+    NSString *root = [base stringByAppendingPathComponent:@"rotation-store"];
+    NSString *live = [base stringByAppendingPathComponent:@"rotation-live"];
+    NSString *group = [base stringByAppendingPathComponent:@"rotation-group"];
+    NSString *extension = [base stringByAppendingPathComponent:@"rotation-extension"];
+    NSString *shared = [base stringByAppendingPathComponent:@"rotation-shared"];
+    NSString *leaf = [BID stringByAppendingString:@".binarycookies"];
+    NSString *cookie = [shared stringByAppendingPathComponent:leaf];
+    FakeBackend *backend = [CapturedKeychainBackend new];
+    backend.calls = [NSMutableArray new];
+    backend.fingerprint = FP(B, @"parked", YES);
+    backend.keychain = @[@{@"account":@"parked"}];
+    backend.preferences = @{@"theme":@"parked"};
+    backend.target = @{@"bundleID":BID, @"token":@"rotation-install", @"version":@"1", @"build":@"1",
+        @"containers":@{@"data":live, @"scope-group":group, @"scope-extension":extension},
+        @"externalPaths":@[cookie], @"keychainGroups":@[]};
+    Put(live, MCM, Bytes(@"registration"));
+    Put(live, @"Documents/parked", Bytes(@"parked document"));
+    Put(live, @"Library/SplashBoard/system", Bytes(@"system data"));
+    Put(live, @"Library/HTTPStorages/state", Bytes(@"parked HTTP"));
+    Put(group, @"state", Bytes(@"parked group"));
+    Put(extension, @"state", Bytes(@"parked extension"));
+    Put(shared, leaf, Bytes(@"parked cookie"));
+    Put(shared, @"unrelated.binarycookies", Bytes(@"unrelated cookie"));
+    NSError *error = nil;
+    SHDWAppStateStore *store = [[SHDWAppStateStore alloc] initWithRoot:root backend:backend error:&error];
+    store.usesDirectoryBackups = YES;
+    store.currentIdentityProvider = ^NSString *(NSString *bundle) { (void)bundle; return backend.fingerprint[@"data"][@"VendorIdentifier"]; };
+    NSString *snapshots = [[root stringByAppendingPathComponent:BID] stringByAppendingPathComponent:@"snapshots"];
+    NSString *b = [snapshots stringByAppendingPathComponent:B], *a = [snapshots stringByAppendingPathComponent:A];
+    NSDictionary *manifest = [store backupBundle:BID metadata:@{@"title":@"Parked", @"note":@"Keep"} error:&error];
+    Check([manifest[@"archiveInfo"][@"format"] isEqual:@"directory"], [NSString stringWithFormat:@"directory backup: %@",error]);
+    ino_t bDocs = FileInode(b, @"data/containers/data/Documents/parked");
+    NSDictionary *exported = [store exportBundle:BID idfv:B part:@"manifest" expectedStateSHA:nil error:&error];
+    NSDictionary *state = [store exportBundle:BID idfv:B part:@"state" expectedStateSHA:exported[@"stateSHA"] error:&error];
+    Check(exported && state, @"directory state export failed");
+    NSMutableDictionary *edited = [manifest mutableCopy];
+    edited[@"title"] = @"Updated parked name";
+    NSData *editedBytes = [NSPropertyListSerialization dataWithPropertyList:edited format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+    store.progressHandler = ^(NSDictionary *event) {
+        if ([event[@"phase"] isEqual:@"import"] && [event[@"stage"] isEqual:@"manifest"])
+            @throw [NSException exceptionWithName:@"Fixture" reason:@"interrupt state import after first file" userInfo:nil];
+    };
+    BOOL interrupted = NO;
+    @try { [store importBundle:BID idfv:B manifest:editedBytes state:state[@"data"] expectedManifestSHA:exported[@"manifestSHA"] error:&error]; }
+    @catch (NSException *exception) { interrupted = [exception.name isEqual:@"Fixture"]; }
+    store.progressHandler = nil;
+    Check(interrupted && ![store exportBundle:BID idfv:B part:@"manifest" expectedStateSHA:nil error:&error] &&
+          [error.userInfo[@"errorCode"] isEqual:@"restore_pending"], @"partial state import exposed an inconsistent pair");
+    Check([store queryCatalogBundle:BID query:@{} error:&error] != nil, [NSString stringWithFormat:@"pending import blocked index rebuild: %@", error]);
+    Check([store importBundle:BID idfv:B manifest:editedBytes state:state[@"data"] expectedManifestSHA:exported[@"manifestSHA"] error:&error],
+          [NSString stringWithFormat:@"directory state import failed to resume: %@",error]);
+    NSDictionary *updated = [store exportBundle:BID idfv:B part:@"manifest" expectedStateSHA:nil error:&error];
+    Check([updated[@"data"] isEqual:editedBytes] && [updated[@"dataSHA"] isEqual:exported[@"dataSHA"]] &&
+          FileInode(b, @"data/containers/data/Documents/parked") == bDocs, @"state import touched directory payload");
+    ino_t bCookie = FileInode(b, [@"data/containers/external-0000" stringByAppendingPathComponent:leaf]);
+    ino_t liveRoot = FileInode(live, @"."), registration = FileInode(live, MCM);
+    ino_t splash = FileInode(live, @"Library/SplashBoard/system"), sharedRoot = FileInode(shared, @".");
+    Check(![NSFileManager.defaultManager fileExistsAtPath:[b stringByAppendingPathComponent:@"data.tar.zst"]], @"compressed data also written");
+    Check([NSFileManager.defaultManager removeItemAtPath:[live stringByAppendingPathComponent:@"Documents/parked"] error:&error], @"remove parked doc fixture");
+    backend.stopped = NO;
+    backend.requiresStoppedValidation = YES;
+    backend.fingerprint = FP(A, @"live", YES);
+    backend.keychain = @[@{@"account":@"live"}];
+    backend.preferences = @{@"theme":@"live"};
+    Put(live, @"Documents/live", Bytes(@"live document"));
+    Put(live, @"Library/HTTPStorages/state", Bytes(@"live HTTP"));
+    Put(group, @"state", Bytes(@"live group"));
+    Put(extension, @"state", Bytes(@"live extension"));
+    Put(shared, leaf, Bytes(@"live cookie"));
+    ino_t aDocs = FileInode(live, @"Documents/live"), aCookie = FileInode(shared, leaf);
+    NSString *docs = [live stringByAppendingPathComponent:@"Documents"];
+    Check(!chmod(docs.fileSystemRepresentation, 02775), @"create unsupported setgid directory fixture");
+    Check(![store restoreBundle:BID idfv:B saveCurrent:YES error:&error] &&
+          ![error.userInfo[@"stateMayBePartial"] boolValue] && FileInode(live, @"Documents/live") == aDocs &&
+          FileInode(b, @"data/containers/data/Documents/parked") == bDocs, @"unsupported outgoing permissions reached a live exchange");
+    Check(!chmod(docs.fileSystemRepresentation, 0775), @"restore normal directory mode");
+    Reset(backend);
+    __block NSUInteger steps = 0;
+    store.progressHandler = ^(NSDictionary *event) {
+        if ([event[@"stage"] isEqual:@"exchange"] && ++steps == 2) @throw [NSException exceptionWithName:@"Fixture" reason:@"interrupt after first exchange" userInfo:nil];
+    };
+    Check(![store restoreBundle:BID idfv:B saveCurrent:YES error:&error] && [error.userInfo[@"stateMayBePartial"] boolValue], [NSString stringWithFormat:@"first interrupted switch did not stay pending: %@",error]);
+    NSCountedSet *preExchangeCalls = [NSCountedSet setWithArray:backend.calls];
+    Check([preExchangeCalls countForObject:@"combined-stop"] == 1 &&
+          [preExchangeCalls countForObject:@"wait:3"] == 0,
+          @"directory rotation added a second wait after the combined stop");
+    Check([preExchangeCalls countForObject:@"capture-keychain"] == 1 &&
+          [preExchangeCalls countForObject:@"validate-captured-keychain"] == 1,
+          @"save-current did not reuse the Keychain export for incoming preflight");
+    store.progressHandler = nil;
+    Check(![store deleteBundle:BID idfv:B error:&error] && [error.userInfo[@"errorCode"] isEqual:@"restore_pending"], @"pending source deleted");
+    backend.failRestore = YES;
+    Check(![store restoreBundle:BID idfv:B saveCurrent:NO error:&error], @"interrupted credential replay accepted");
+    NSDictionary *retry = nil;
+    for (NSDictionary *item in [store catalogBundle:BID error:&error]) if ([item[@"idfv"] isEqual:B]) retry = item;
+    Check([retry[@"recoverySource"] boolValue] && ![retry[@"unavailable"] boolValue], @"committed data exchange hid retry source");
+    backend.failRestore = NO;
+    backend.failFingerprintCaptureAfterRestore = YES;
+    Reset(backend);
+    Check(![store restoreBundle:BID idfv:B saveCurrent:NO error:&error] &&
+          [backend.fingerprint[@"data"][@"VendorIdentifier"] isEqual:B], @"interrupt after directory switch fingerprint write");
+    backend.failFingerprintCaptureAfterRestore = NO;
+    backend.failFingerprintRestore = YES;
+    Reset(backend);
+    Check([store restoreBundle:BID idfv:B saveCurrent:NO error:&error] != nil, [NSString stringWithFormat:@"resume directory switch: %@",error]);
+    backend.failFingerprintRestore = NO;
+    Check(FileInode(live, @"Documents/parked") == bDocs && FileInode(a, @"data/containers/data/Documents/live") == aDocs &&
+          FileInode(shared, leaf) == bCookie && FileInode(a, [@"data/containers/external-0000" stringByAppendingPathComponent:leaf]) == aCookie,
+          @"directory rotation copied or switched the wrong entries");
+    Check(FileInode(live, @".") == liveRoot && FileInode(live, MCM) == registration &&
+          FileInode(live, @"Library/SplashBoard/system") == splash && FileInode(shared, @".") == sharedRoot &&
+          [ReadData(shared, @"unrelated.binarycookies") isEqual:Bytes(@"unrelated cookie")], @"rotation altered protected storage");
+    Check([ReadData(group, @"state") isEqual:Bytes(@"parked group")] && [ReadData(extension, @"state") isEqual:Bytes(@"parked extension")] &&
+          [ReadData(live, @"Library/HTTPStorages/state") isEqual:Bytes(@"parked HTTP")] &&
+          [backend.preferences[@"theme"] isEqual:@"parked"] && [backend.keychain.firstObject[@"account"] isEqual:@"parked"], @"rotation lost scoped data or logical state");
+    Check(![store restoreBundle:BID idfv:B saveCurrent:YES error:&error], @"consumed environment accepted for a second restore");
+    NSDictionary *active = [store queryCatalogBundle:BID query:@{} error:&error][@"currentSnapshot"];
+    Check([active[@"activeWithoutBackup"] boolValue] && ![active[@"unavailable"] boolValue] &&
+          [active[@"idfv"] isEqual:B] && [active[@"size"] isEqual:@0], @"consumed active environment displayed as damaged");
+    Check([store editBundle:BID idfv:B metadata:@{@"title":@"Parked again", @"note":@""} error:&error],
+          @"active environment metadata could not be edited");
+    Check([store restoreBundle:BID idfv:A saveCurrent:YES error:&error] != nil, [NSString stringWithFormat:@"switch back: %@",error]);
+    Check(FileInode(live, @"Documents/live") == aDocs && FileInode(shared, leaf) == aCookie &&
+          FileInode(b, @"data/containers/data/Documents/parked") == bDocs && [backend.preferences[@"theme"] isEqual:@"live"],
+          @"repeated switching lost a previously parked environment");
+    store.usesDirectoryBackups = NO;
+    backend.fingerprint = FP(C, @"legacy", YES);
+    Put(live, @"Documents/legacy", Bytes(@"legacy document"));
+    Check([store backupBundle:BID metadata:nil error:&error] != nil, @"legacy rotation fixture");
+    Check([NSFileManager.defaultManager removeItemAtPath:[live stringByAppendingPathComponent:@"Documents/legacy"] error:&error], @"remove legacy document fixture");
+    backend.fingerprint = FP(A, @"live", YES);
+    store.usesDirectoryBackups = YES;
+    NSString *legacySlot = [snapshots stringByAppendingPathComponent:C];
+    NSString *legacyArchive = [legacySlot stringByAppendingPathComponent:@"data.tar.zst"];
+    NSData *legacyBytes = [NSData dataWithContentsOfFile:legacyArchive];
+    NSMutableData *damaged = [legacyBytes mutableCopy];
+    Check(damaged.length > 0, @"read legacy archive fixture");
+    ((uint8_t *)damaged.mutableBytes)[damaged.length / 2] ^= 1;
+    Check([damaged writeToFile:legacyArchive options:0 error:&error], @"damage legacy archive fixture");
+    Check(![store restoreBundle:BID idfv:C saveCurrent:YES error:&error] &&
+          ![error.userInfo[@"stateMayBePartial"] boolValue] && FileInode(live, @"Documents/live") == aDocs &&
+          FileInode(shared, leaf) == aCookie, @"invalid legacy archive reached live exchange");
+    Check([legacyBytes writeToFile:legacyArchive options:0 error:&error], @"repair legacy archive fixture");
+    // Fail before the first exchange, after the converted directory is published.
+    // Explicit recheck must work from metadata produced while extracting.
+    store.progressHandler = ^(NSDictionary *event) {
+        if ([event[@"stage"] isEqual:@"exchange"])
+            @throw [NSException exceptionWithName:@"Fixture" reason:@"interrupt after conversion" userInfo:nil];
+    };
+    Check(![store restoreBundle:BID idfv:C saveCurrent:YES error:&error] &&
+          FileInode(live, @"Documents/live") == aDocs &&
+          ![NSFileManager.defaultManager fileExistsAtPath:legacyArchive], @"legacy staging did not finish before exchange");
+    store.progressHandler = nil;
+    // Inspect the converted backup directly while the journal is pending.
+    NSDictionary *converted = [NSDictionary dictionaryWithContentsOfFile:[legacySlot stringByAppendingPathComponent:@"manifest.plist"]];
+    Check([converted[@"archiveInfo"][@"fileChecksums"] isEqual:@"none"] &&
+          [SHDWStateArchive verifyDirectoryPath:[legacySlot stringByAppendingPathComponent:@"data"]
+              info:converted[@"archiveInfo"] progress:nil error:&error],
+          [NSString stringWithFormat:@"staged tar metadata differs from extracted data: %@", error]);
+    Reset(backend);
+    Check([store restoreBundle:BID idfv:C saveCurrent:NO error:&error] != nil, [NSString stringWithFormat:@"mixed-format switch: %@",error]);
+    Check([[NSCountedSet setWithArray:backend.calls] countForObject:@"stop"] == 1, @"legacy resume stopped the application twice");
+    Check(![NSFileManager.defaultManager fileExistsAtPath:cookie] &&
+          ![NSFileManager.defaultManager fileExistsAtPath:[legacySlot stringByAppendingPathComponent:@"data.tar.zst"]] &&
+          FileInode(a, [@"data/containers/external-0000" stringByAppendingPathComponent:leaf]) == aCookie &&
+          [ReadData(live, @"Documents/legacy") isEqual:Bytes(@"legacy document")], @"legacy switch mixed directory environments or repeated the archived data");
+    Put(shared, leaf, Bytes(@"before reset"));
+    ino_t resetCookie = FileInode(shared, leaf), resetDocument = FileInode(live, @"Documents/legacy");
+    ino_t documentsRoot = FileInode(live, @"Documents");
+    NSString *flagged = [live stringByAppendingPathComponent:@"Documents"];
+    Check(!chflags(flagged.fileSystemRepresentation, UF_IMMUTABLE), @"mark the exchanged directory immutable");
+    Check(![store backupAndResetBundle:BID expectedIDFV:C reset:^NSDictionary *(NSDictionary *target, NSError **failure) {
+        (void)target; (void)failure; Check(NO, @"clean reached an immutable file"); return nil;
+    } error:&error] && ![error.userInfo[@"stateMayBePartial"] boolValue] &&
+        FileInode(live, @"Documents/legacy") == resetDocument, @"immutable renaming failed after parking began");
+    Check(!chflags(flagged.fileSystemRepresentation, 0), @"clear immutable fixture");
+    Check(![store backupAndResetBundle:BID expectedIDFV:C reset:^NSDictionary *(NSDictionary *target, NSError **failure) {
+        (void)target;
+        Check(![NSFileManager.defaultManager fileExistsAtPath:cookie] &&
+              ![NSFileManager.defaultManager fileExistsAtPath:[live stringByAppendingPathComponent:@"Documents/legacy"]] &&
+              FileInode(legacySlot, [@"data/containers/external-0000" stringByAppendingPathComponent:leaf]) == resetCookie &&
+              FileInode(legacySlot, @"data/containers/data/Documents/legacy") == resetDocument &&
+              FileInode(legacySlot, @"data/containers/data/Documents") == documentsRoot &&
+              FileInode(live, @"Documents") != documentsRoot,
+              @"reset started without parking the original live files");
+        if (failure) *failure = Problem(@"Reset interrupted");
+        return nil;
+    } error:&error], @"interrupted directory reset succeeded");
+    Check([NSFileManager.defaultManager fileExistsAtPath:[legacySlot stringByAppendingPathComponent:@"data"]] &&
+          [store restoreBundle:BID idfv:C saveCurrent:NO error:&error] != nil &&
+          FileInode(shared, leaf) == resetCookie && FileInode(live, @"Documents/legacy") == resetDocument &&
+          [ReadData(shared, leaf) isEqual:Bytes(@"before reset")], [NSString stringWithFormat:@"interrupted directory reset recovery: %@",error]);
+    // Interrupt the first backup for an IDFV while its data is still staged.
+    backend.fingerprint = FP(@"44444444-4444-4444-8444-444444444444", @"fresh", YES);
+    NSString *fresh = backend.fingerprint[@"data"][@"VendorIdentifier"];
+    __block NSUInteger resetSteps = 0;
+    store.progressHandler = ^(NSDictionary *event) {
+        if ([event[@"stage"] isEqual:@"exchange"] && ++resetSteps == 2)
+            @throw [NSException exceptionWithName:@"Fixture" reason:@"interrupt parking" userInfo:nil];
+    };
+    Check(![store backupAndResetBundle:BID expectedIDFV:fresh reset:^NSDictionary *(NSDictionary *target, NSError **failure) {
+        (void)target; (void)failure; Check(NO, @"reset before parking completed"); return nil;
+    } error:&error] && [error.userInfo[@"stateMayBePartial"] boolValue], @"parking failure did not retain recovery");
+    store.progressHandler = nil;
+    NSDictionary *page = [store queryCatalogBundle:BID query:@{@"search":@"no matching title", @"offset":@10} error:&error];
+    Check(![page[@"items"] count] && [page[@"recoverySnapshot"][@"idfv"] isEqual:fresh] &&
+          [page[@"recoverySnapshot"][@"resetPending"] boolValue] && [page[@"restorePending"] boolValue],
+          @"catalog filters hid the first interrupted parking recovery entry");
+    Check([store restoreBundle:BID idfv:fresh saveCurrent:NO error:&error] != nil &&
+          FileInode(shared, leaf) == resetCookie && FileInode(live, @"Documents/legacy") == resetDocument,
+          [NSString stringWithFormat:@"resume interrupted parking and recover environment: %@",error]);
+    NSDictionary *cleaned = [store backupAndResetBundle:BID expectedIDFV:fresh reset:^NSDictionary *(NSDictionary *target, NSError **failure) {
+        (void)target; (void)failure;
+        backend.fingerprint = FP(@"55555555-5555-4555-8555-555555555555", @"clean", YES);
+        return @{@"verified":@YES};
+    } error:&error];
+    Check([cleaned[@"verified"] boolValue] && [cleaned[@"current_idfv"] isEqual:@"55555555-5555-4555-8555-555555555555"] &&
+          FileInode([snapshots stringByAppendingPathComponent:fresh], @"data/containers/data/Documents/legacy") == resetDocument &&
+          ![NSFileManager.defaultManager fileExistsAtPath:cookie] && FileInode(live, @"Library/SplashBoard/system") == splash &&
+          ![[store queryCatalogBundle:BID query:@{} error:&error][@"restorePending"] boolValue], @"completed backup and clean did not publish the new environment");
+    Check([store recheckBundle:BID idfv:fresh error:&error] && [store recheckBundle:BID idfv:A error:&error],
+          [NSString stringWithFormat:@"parked metadata failed explicit recheck: %@", error]);
+    Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error] &&
+          [store restoreBundle:BID idfv:fresh saveCurrent:NO error:&error] &&
+          ![NSFileManager.defaultManager fileExistsAtPath:a],
+          [NSString stringWithFormat:@"discarded active metadata left a backup row: %@", error]);
+    puts("directory rotation: inode-preserving scoped exchange, protected paths, interrupted cursor and state replay, legacy and reset recovery passed");
+}
+int main(int argc,const char *argv[]){@autoreleasepool{Check(argc==3,@"fixture arguments");NSString *base=[NSString stringWithUTF8String:argv[1]];Mk(base);if(!strcmp(argv[2],"stress"))Stress(base);else{DirectoryRotationTests(base);SettleTimingTests(base);ArchiveTests(base);RestoredMtimeTests(base);ResetBaselineArchiveTests(base);BackupResetTests(base);RestoreCurrentBackupTests(base);DiscardResetTests(base);StatePreferenceReplayTests(base);HardlinkTests(base);ReinstallationTests(base);StateTests(base);RecoveryAndCatalogTests(base);}return 0;}}
 '''
 
 
@@ -862,7 +1163,7 @@ def archive_prefix():
 
 def main():
     prefix = archive_prefix()
-    sources = [ROOT / "src/AppState/Archive.m", ROOT / "src/AppState/State.m", ROOT / "src/AppState/Index.m"]
+    sources = [ROOT / "src/AppState/Archive.m", ROOT / "src/AppState/State.m", ROOT / "src/AppState/Index.m", ROOT / "src/AppState/DirectoryExchange.c"]
     missing = [str(path) for path in sources if not path.exists()]
     if missing:
         raise SystemExit("Production sources not available yet: " + ", ".join(missing))

@@ -257,7 +257,8 @@ static BOOL SignalProcess(NSNumber *pid, NSDictionary *record) {
     return YES;
 }
 static BOOL TargetStopped(NSDictionary *target) { return TargetProcesses(target).count == 0; }
-static NSDictionary *Stop(NSDictionary *target) {
+static NSDictionary *StopAndSettle(NSDictionary *target, double quietDuration, void (^checkAuthority)(void)) {
+    if (checkAuthority) checkAuthority();
     NSMutableDictionary *tracked = [TargetProcesses(target) mutableCopy];
     NSUInteger apps = 0, web = 0;
     NSMutableSet *signalled = [NSMutableSet new];
@@ -267,6 +268,7 @@ static NSDictionary *Stop(NSDictionary *target) {
     }
     double started = MonotonicSeconds(), quietSince = 0;
     while (MonotonicSeconds() - started < 15.0) {
+        if (checkAuthority) checkAuthority();
         NSDictionary *current = TargetProcessesWithTracked(target, tracked);
         for (NSNumber *pid in current) {
             if (![tracked[pid][@"identity"] isEqual:current[pid][@"identity"]]) {
@@ -290,13 +292,14 @@ static NSDictionary *Stop(NSDictionary *target) {
         }
         if (!alive && !current.count) {
             if (!quietSince) quietSince = MonotonicSeconds();
-            if (MonotonicSeconds() - quietSince >= 1.0)
+            if (MonotonicSeconds() - quietSince >= quietDuration)
                 return @{@"applicationProcesses":@(apps), @"webKitProcesses":@(web), @"waitSeconds":@(MonotonicSeconds() - started)};
         } else quietSince = 0;
         usleep(100000);
     }
     Fail(@"Application or WebKit processes did not exit; no application data was cleared"); return nil;
 }
+static NSDictionary *Stop(NSDictionary *target) { return StopAndSettle(target, 1.0, nil); }
 
 static void VerifyStoppedTarget(NSDictionary *target, void (^checks)(void)) {
     Require(TargetStopped(target), @"Target application restarted before final verification");

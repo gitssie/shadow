@@ -48,13 +48,16 @@
     self.view.accessibilityIdentifier = @"backup.actions-sheet";
     UIStackView *card = [UIStackView new]; card.axis = UILayoutConstraintAxisVertical; card.backgroundColor = UIColor.whiteColor; card.layer.cornerRadius = 16; card.clipsToBounds = YES;
     BOOL recoverySource = [self.snapshot[@"recoverySource"] boolValue], unavailable = [self.snapshot[@"unavailable"] boolValue];
+    BOOL pending = [self.snapshot[@"restorePending"] boolValue];
+    BOOL activeWithoutBackup = [self.snapshot[@"activeWithoutBackup"] boolValue];
     BOOL sameIDFV = self.currentIDFV.length && [[[[NSUUID alloc] initWithUUIDString:self.currentIDFV] UUIDString] isEqual:[[[NSUUID alloc] initWithUUIDString:self.snapshot[@"idfv"]] UUIDString]];
     NSArray *actions = @[@"restore", @"edit", @"editBusiness", @"recheck", @"delete"];
     NSArray *titles = @[SHDWBackupFinalizationOnly(self.snapshot, sameIDFV) ? @"Finish verification" : (recoverySource ? @"Retry restore" : @"Restore backup"), @"Edit backup", @"Edit business status", @"Recheck backup", @"Delete backup"];
     NSArray *symbols = @[@"arrow.counterclockwise", @"square.and.pencil", @"tag", @"checkmark.shield", @"trash"];
     for (NSUInteger index = 0; index < actions.count; index++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom]; button.tag = index;
-        BOOL deleting = [actions[index] isEqual:@"delete"], editing = [@[@"edit", @"editBusiness"] containsObject:actions[index]];
+        BOOL deleting = [actions[index] isEqual:@"delete"];
+        BOOL rechecking = [actions[index] isEqual:@"recheck"];
         UIColor *color = deleting ? SHDWDestructiveColor() : SHDWAccent();
         UIImageView *icon = [[UIImageView alloc] initWithImage:SHDWSymbol(symbols[index], 18)]; icon.tintColor = color; icon.contentMode = UIViewContentModeScaleAspectFit;
         UILabel *title = [UILabel new]; title.text = SHDWText(titles[index]); title.textColor = color; title.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont systemFontOfSize:16]]; title.adjustsFontForContentSizeCategory = YES; title.numberOfLines = 0;
@@ -62,7 +65,8 @@
         button.accessibilityLabel = title.text;
         [NSLayoutConstraint activateConstraints:@[[icon.leadingAnchor constraintEqualToAnchor:button.leadingAnchor constant:16], [icon.centerYAnchor constraintEqualToAnchor:button.centerYAnchor], [icon.widthAnchor constraintEqualToConstant:20], [icon.heightAnchor constraintEqualToConstant:20], [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12], [title.trailingAnchor constraintEqualToAnchor:button.trailingAnchor constant:-16], [title.topAnchor constraintEqualToAnchor:button.topAnchor constant:12], [title.bottomAnchor constraintEqualToAnchor:button.bottomAnchor constant:-12]]];
         button.accessibilityIdentifier = [@"backup.action." stringByAppendingString:actions[index]];
-        button.enabled = index == 0 ? SHDWBackupCanRestore(self.snapshot, sameIDFV) : (deleting ? !recoverySource : (!unavailable && (!editing || !recoverySource))); button.alpha = button.enabled ? 1 : 0.4;
+        button.enabled = index == 0 ? SHDWBackupCanRestore(self.snapshot, sameIDFV) :
+            (!pending && (deleting || (!unavailable && !(rechecking && activeWithoutBackup)))); button.alpha = button.enabled ? 1 : 0.4;
         if (!SHDWBackupPhoneOwned(self.snapshot)) { button.enabled = NO; button.alpha = 0.4; }
         if (deleting) self.deleteButton = button;
         [button addTarget:self action:@selector(selectAction:) forControlEvents:UIControlEventTouchUpInside]; [button.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES; [card addArrangedSubview:button];
@@ -118,10 +122,11 @@
 }
 - (void)updateDeleteLock {
     BOOL locked = [self.snapshot[@"deleteLocked"] boolValue];
-    self.lockButton.selected = locked; self.lockButton.enabled = !self.lockSaving;
+    BOOL pending = [self.snapshot[@"restorePending"] boolValue];
+    self.lockButton.selected = locked; self.lockButton.enabled = !pending && !self.lockSaving;
     self.lockButton.tintColor = locked ? SHDWAccent() : UIColor.secondaryLabelColor;
     self.lockButton.accessibilityLabel = SHDWText(locked ? @"Unlock backup" : @"Lock backup");
-    self.deleteButton.enabled = SHDWBackupPhoneOwned(self.snapshot) && ![self.snapshot[@"recoverySource"] boolValue] && !locked && !self.lockSaving;
+    self.deleteButton.enabled = SHDWBackupPhoneOwned(self.snapshot) && !pending && !locked && !self.lockSaving;
     self.deleteButton.alpha = self.deleteButton.enabled ? 1 : 0.4;
     self.actionsCard.userInteractionEnabled = !self.lockSaving;
     self.closeButton.enabled = !self.lockSaving; self.modalInPresentation = self.lockSaving;

@@ -76,7 +76,7 @@ enum { UIAccessibilityAnnouncementNotification };
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion { (void)animated; self.dismissed=YES; self.dismissal=completion; }
 - (void)finishDismissal { void (^done)(void)=self.dismissal; self.dismissal=nil; if(done)done(); }
 '''
-prefix = prefix.replace("#include <assert.h>", "#include <assert.h>\n" + bounds)
+prefix = prefix.replace("#include <assert.h>", "#include <assert.h>\n" + bounds + "\n" + method(editor, "static NSArray<NSString *> *EditableBusinessStatuses("))
 source = prefix + "\n".join(method(editor, signature) for signature in [
     "- (void)selectStatus:", "- (void)dateEnabledChanged", "- (void)saveBusiness"
 ]) + method(sheet[sheet.rindex("- (void)close {"):], "- (void)close {") + r'''
@@ -89,7 +89,7 @@ static Editor *Fixture(void) {
     return editor;
 }
 static void Select(Editor *editor, NSString *status) {
-    Control *sender=[Control new]; sender.tag=[SHDWAppStateBusinessStatuses() indexOfObject:status]; [editor selectStatus:sender];
+    Control *sender=[Control new]; sender.tag=[EditableBusinessStatuses() indexOfObject:status]; [editor selectStatus:sender];
 }
 static NSDate *Date(NSString *value) {
     return [[NSISO8601DateFormatter new] dateFromString:value];
@@ -112,11 +112,12 @@ int main(void) { @autoreleasepool {
     assert([springWeek[@"orderedTo"] doubleValue]-[springWeek[@"orderedFrom"] doubleValue]==167*3600);
     assert(!SHDWBackupOrderDateBounds(@"all",NSDate.date,calendar).count);
     Editor *editor=Fixture(); NSTimeInterval start=NSDate.date.timeIntervalSince1970;
+    assert(![EditableBusinessStatuses() containsObject:@"unset"] && [EditableBusinessStatuses() indexOfObject:@"printed"] == [EditableBusinessStatuses() indexOfObject:@"ordered"] + 1);
     Select(editor,@"ordered");
     assert([editor.businessStatus isEqual:@"ordered"] && editor.hasOrderDate.on && !editor.orderDate.hidden && editor.suggestedOrderDate);
     assert(editor.orderDate.date.timeIntervalSince1970>=start && editor.orderDate.date.timeIntervalSince1970<=NSDate.date.timeIntervalSince1970);
-    NSDate *first=editor.orderDate.date; Select(editor,@"ordered"); assert(editor.orderDate.date==first);
-    for(NSString *status in @[@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"dead",@"unset"]){
+    NSDate *first=editor.orderDate.date; Select(editor,@"ordered"); assert([editor.businessStatus isEqual:@"unset"] && editor.orderDate.date==first);
+    for(NSString *status in @[@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"dead"]){
         Select(editor,status); assert(editor.hasOrderDate.on && editor.orderDate.date==first);
     }
     editor.hasOrderDate.on=NO; [editor dateEnabledChanged]; assert(editor.orderDate.hidden);

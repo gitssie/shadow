@@ -108,11 +108,7 @@
                    directory:(SHDWStateDirectory *)directory
                     previous:(NSDictionary *)previous {
   NSError *failure = nil;
-  NSDictionary *manifest = [self manifest:bundle
-                                     idfv:idfv
-                                directory:directory
-                                   verify:NO
-                                    error:&failure];
+  NSDictionary *manifest = [self previousActiveManifest:bundle idfv:idfv directory:directory error:&failure];
   NSMutableDictionary *entry;
   if (manifest) {
     entry = SHDWAppStateCatalogEntry(manifest, NULL);
@@ -164,11 +160,14 @@
 }
 - (NSDictionary *)decorateIndexEntry:(NSDictionary *)entry
                              pending:(NSDictionary *)pending
+                             current:(NSString *)current
                            directory:(SHDWStateDirectory *)directory {
   NSMutableDictionary *item = [entry mutableCopy];
   [item removeObjectForKey:@"Fingerprint_Data"];
-  BOOL source = Same(pending[@"idfv"], item[@"idfv"]);
-  item[@"restorePending"] = @(pending.count > 0);
+  if (ResetParking(pending) && Same(pending[@"idfv"], item[@"idfv"])) return ResetRecoveryEntry(pending);
+  BOOL importing = StateImportPending(pending);
+  BOOL source = !importing && Same(pending[@"idfv"], item[@"idfv"]);
+  item[@"restorePending"] = @(pending.count > 0 && !importing);
   item[@"recoverySource"] = @(source);
   item[@"resetPending"] = @(source && [pending[@"resetRecovery"] boolValue] &&
                             !Same(pending[@"phase"], @"identity-committed"));
@@ -187,17 +186,31 @@
   struct stat info;
   safe = safe && fd >= 0 && !fstat(fd, &info) &&
          PrivateNode(info, YES, self.ownerUID, self.ownerGID);
+  BOOL activeWithoutBackup = NO;
+  if (safe) {
+    SHDWDataLayout layout = SHDWReadDataLayout(fd, &info);
+    BOOL metadataOnly = layout == SHDWDataInvalid && RotationMetadataOnly(fd);
+    activeWithoutBackup = metadataOnly && !source && Same(current, item[@"idfv"]);
+    safe = (metadataOnly && ((source && RotationPending(pending)) || activeWithoutBackup)) ||
+           (layout != SHDWDataInvalid &&
+            PrivateNode(info, layout == SHDWDataDirectory, self.ownerUID, self.ownerGID));
+  }
   for (NSString *name in
-       @[ @"manifest.plist", @"data.tar.zst", @"state.tar.zst" ])
+       @[ @"manifest.plist", @"state.tar.zst" ])
     if (safe && (fstatat(fd, name.fileSystemRepresentation, &info,
                          AT_SYMLINK_NOFOLLOW) ||
                  !PrivateNode(info, NO, self.ownerUID, self.ownerGID)))
       safe = NO;
   if (fd >= 0)
     close(fd);
-  if (!safe) {
+  if (safe && activeWithoutBackup) {
+    item[@"activeWithoutBackup"] = @YES;
+    item[@"size"] = @0;
+  }
+  if (!safe || (importing && Same(pending[@"idfv"], item[@"idfv"]))) {
     item[@"unavailable"] = @YES;
-    item[@"error"] = @"Snapshot is unavailable.";
+    item[@"error"] = importing && Same(pending[@"idfv"], item[@"idfv"])
+                         ? @"State import is incomplete." : @"Snapshot is unavailable.";
   }
   if (source && pending[@"phase"])
     item[@"status"] = pending[@"phase"];
@@ -264,6 +277,8 @@
         snapshots = fdopendir(dup(source.snapshots));
         if (!snapshots)
           return POSIXFail(error, @"Cannot enumerate existing snapshots.");
+        NSDictionary *pending = [self pending:source error:error];
+        if (!pending) return NO;
         NSSet *previousIDs = [index identifiersForBundle:bundle error:error];
         if (!previousIDs)
           return NO;
@@ -280,6 +295,7 @@
           if (!Same(idfv, UUIDValue(idfv)))
             continue;
           [found addObject:idfv];
+          if (StateImportPending(pending) && Same(pending[@"idfv"], idfv)) continue;
           NSDictionary *previous =
               [index entryForBundle:bundle idfv:idfv error:error];
           if (error && *error)
@@ -383,6 +399,7 @@
     for (NSDictionary *entry in page[@"items"])
       [items addObject:[self decorateIndexEntry:entry
                                         pending:pending
+                                        current:current
                                       directory:directory]];
     NSMutableDictionary *result = [page mutableCopy];
     result[@"items"] = items;
@@ -395,9 +412,21 @@
     result[@"currentSnapshot"] = active.count
                                      ? [self decorateIndexEntry:active
                                                         pending:pending
+                                                        current:current
                                                       directory:directory]
                                      : @{};
-    result[@"restorePending"] = @(pending.count > 0);
+    if (pending.count && !StateImportPending(pending)) {
+      if (ResetParking(pending)) {
+        result[@"recoverySnapshot"] = ResetRecoveryEntry(pending);
+      } else {
+        NSString *idfv = pending[@"idfv"];
+        NSDictionary *source = [index entryForBundle:bundleID idfv:idfv error:error];
+        if (error && *error) return nil;
+        if (!source.count) source = [self indexEntry:bundleID idfv:idfv directory:directory previous:nil];
+        result[@"recoverySnapshot"] = [self decorateIndexEntry:source pending:pending current:current directory:directory];
+      }
+    }
+    result[@"restorePending"] = @(pending.count > 0 && !StateImportPending(pending));
     return [self checkDirectory:directory error:error] ? result : nil;
   } @finally {
     [index close];

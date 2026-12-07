@@ -52,7 +52,7 @@ static NSString *Physical(NSString *path) {
     return [NSString stringWithUTF8String:value];
 }
 static BOOL Excluded(NSString *prefix, NSString *relative) {
-    if ([@[@".com.apple.mobile_container_manager.metadata.plist", @".com.apple.mobile_container_manager.acl.plist"] containsObject:relative]) return YES;
+    if (![relative containsString:@"/"] && [relative hasPrefix:@".com.apple.mobile_container_manager."]) return YES;
     return [prefix isEqual:@"containers/data"] && ([relative isEqual:@"Library/SplashBoard"] || Below(relative, @"Library/SplashBoard"));
 }
 static void Progress(SHDWStateProgress progress, NSString *phase, unsigned long long bytes, NSUInteger entries) {
@@ -224,8 +224,13 @@ static BOOL IntegralNumber(id value) {
     return [value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) && [value compare:@([value longLongValue])] == NSOrderedSame;
 }
 static NSDictionary *InfoEntries(NSDictionary *info) {
-    Check([info isKindOfClass:NSDictionary.class] && [info[@"format"] isEqual:@"pax"] && [info[@"compression"] isEqual:@"zstd"] &&
-        [info[@"entries"] isKindOfClass:NSArray.class] && [info[@"entries"] count] <= 1000000 && [info[@"sha256"] isKindOfClass:NSString.class] && [info[@"sha256"] length] == 64 && [info[@"archiveSize"] isKindOfClass:NSNumber.class], @"Invalid archive information");
+    Check([info isKindOfClass:NSDictionary.class], @"Invalid archive information");
+    BOOL directory = [info[@"format"] isEqual:@"directory"];
+    Check([info[@"entries"] isKindOfClass:NSArray.class] && [info[@"entries"] count] <= 1000000 &&
+        (directory ? IntegralNumber(info[@"logicalSize"]) && [info[@"logicalSize"] longLongValue] >= 0 :
+        [info[@"format"] isEqual:@"pax"] && [info[@"compression"] isEqual:@"zstd"] &&
+        [info[@"sha256"] isKindOfClass:NSString.class] && [info[@"sha256"] length] == 64 &&
+        [info[@"archiveSize"] isKindOfClass:NSNumber.class]), @"Invalid archive information");
     Check(!info[@"fileChecksums"] || [info[@"fileChecksums"] isEqual:@"none"], @"Unknown file checksum policy");
     BOOL legacyChecksums = !info[@"fileChecksums"];
     NSMutableDictionary *result = [NSMutableDictionary new];
@@ -263,18 +268,41 @@ static NSDictionary *InfoEntries(NSDictionary *info) {
     return result;
 }
 typedef void (^ReadEvent)(NSDictionary *, const void *, size_t, BOOL);
+typedef struct {
+    int fd;
+    unsigned char *buffer;
+    unsigned long long bytes;
+    CC_SHA256_CTX hash;
+} ArchiveInput;
+
+static la_ssize_t ReadCompressedChunk(struct archive *reader, void *client, const void **buffer) {
+    ArchiveInput *input = client;
+    ssize_t count;
+    do { count = read(input->fd, input->buffer, Chunk); } while (count < 0 && errno == EINTR);
+    if (count < 0) archive_set_error(reader, errno, "Cannot read compressed archive");
+    if (count > 0) {
+        input->bytes += (unsigned long long)count;
+        CC_SHA256_Update(&input->hash, input->buffer, (CC_LONG)count);
+    }
+    *buffer = input->buffer;
+    return count;
+}
+
 static void ReadArchive(NSString *path, NSDictionary *info, SHDWStateProgress progress, ReadEvent event) {
     NSDictionary *expected = InfoEntries(info);
+    Check([info[@"format"] isEqual:@"pax"], @"Expected a compressed archive");
     int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); Check(fd >= 0, @"Cannot open compressed archive");
     struct archive *reader = NULL; locale_t locale = NULL, previous = NULL;
+    ArchiveInput input = {.fd = fd};
     @try {
         locale = ArchiveUTF8Locale(&previous);
         struct stat before, after, named; Check(!fstat(fd, &before) && S_ISREG(before.st_mode) && before.st_nlink == 1, @"Archive is not a private regular file");
-        unsigned long long size = 0; __block unsigned long long consumed = 0;
-        NSString *digest = HashFDProgress(fd, &size, ^(size_t count) { consumed += count; Progress(progress, @"verify_archive", consumed, 0); });
-        Check([digest isEqual:info[@"sha256"]] && [@(size) isEqual:info[@"archiveSize"]] && !fstat(fd, &after) && SameStat(before, after) && lseek(fd, 0, SEEK_SET) == 0, @"Archive checksum or size differs");
+        Check([@(before.st_size) isEqual:info[@"archiveSize"]], @"Archive checksum or size differs");
+        input.buffer = malloc(Chunk);
+        Check(input.buffer != NULL, @"Cannot allocate compressed archive buffer");
+        CC_SHA256_Init(&input.hash);
         reader = archive_read_new(); Check(reader != NULL, @"Cannot allocate archive reader");
-        Check(archive_read_support_filter_zstd(reader) == ARCHIVE_OK && archive_read_support_format_tar(reader) == ARCHIVE_OK && archive_read_open_fd(reader, fd, Chunk) == ARCHIVE_OK, @"Cannot read tar.zst archive");
+        Check(archive_read_support_filter_zstd(reader) == ARCHIVE_OK && archive_read_support_format_tar(reader) == ARCHIVE_OK && archive_read_open(reader, &input, NULL, ReadCompressedChunk, NULL) == ARCHIVE_OK, @"Cannot read tar.zst archive");
         NSMutableSet *seen = [NSMutableSet new]; struct archive_entry *header; int status; unsigned long long bytes = 0;
         while ((status = archive_read_next_header(reader, &header)) == ARCHIVE_OK) {
             Check(archive_filter_code(reader, 0) == ARCHIVE_FILTER_ZSTD && (archive_format(reader) & ARCHIVE_FORMAT_BASE_MASK) == ARCHIVE_FORMAT_TAR, @"Unexpected archive format or compression");
@@ -314,9 +342,17 @@ static void ReadArchive(NSString *path, NSDictionary *info, SHDWStateProgress pr
             if (event) event(entry, NULL, 0, YES);
         }
         Check(status == ARCHIVE_EOF && seen.count == expected.count, @"Archive is truncated or has missing entries");
+        // The tar reader may stop before the physical EOF. Include any tail in the file digest.
+        const void *tail;
+        la_ssize_t remaining;
+        do { remaining = ReadCompressedChunk(reader, &input, &tail); } while (remaining > 0);
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &input.hash);
+        Check(!remaining && [@(input.bytes) isEqual:info[@"archiveSize"]] &&
+              [Hex(digest, sizeof(digest)) isEqual:info[@"sha256"]], @"Archive checksum or size differs");
         Check(archive_read_close(reader) == ARCHIVE_OK, @"Cannot finish compressed archive validation"); Progress(progress, @"verify", bytes, seen.count);
         Check(!fstat(fd, &after) && SameStat(before, after) && !lstat(path.fileSystemRepresentation, &named) && SameStat(before, named), @"Archive file changed during validation");
-    } @finally { if (reader) archive_read_free(reader); close(fd); RestoreArchiveLocale(locale, previous); }
+    } @finally { if (reader) archive_read_free(reader); free(input.buffer); close(fd); RestoreArchiveLocale(locale, previous); }
 }
 static ArchiveRoot *RootForPath(NSString *path, NSArray<ArchiveRoot *> *roots, NSString **relative) {
     for (ArchiveRoot *root in roots) if ([path isEqual:root.prefix] || Below(path, root.prefix)) { if (relative) *relative = [path isEqual:root.prefix] ? @"" : [path substringFromIndex:root.prefix.length + 1]; return root; }
@@ -443,7 +479,343 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
     (*completed)++; Progress(progress, @"synchronize", 0, *completed);
 }
 
+static void CaptureDirectoryEntry(ArchiveRoot *root, int source, int destination, int dataFD,
+                                  NSString *name, NSString *relative, NSMutableArray *entries,
+                                  NSMutableDictionary *inodes, unsigned long long *bytes,
+                                  SHDWStateProgress progress) {
+    [root pin];
+    const char *leaf = name.fileSystemRepresentation;
+    struct stat before, after;
+    Check(!fstatat(source, leaf, &before, AT_SYMLINK_NOFOLLOW) && before.st_dev == root.device,
+          @"Directory backup source changed");
+    NSString *path = relative.length ? [root.prefix stringByAppendingPathComponent:relative] : root.prefix;
+    NSMutableDictionary *entry = [StatEntry(path, before) mutableCopy];
+    [entries addObject:entry];
+    Progress(progress, @"capture", *bytes, entries.count);
+    if (S_ISDIR(before.st_mode)) {
+        int input = OpenDirectoryAt(source, name, root.device), output = -1;
+        @try {
+            Check(!fstat(input, &after) && SameStat(before, after), @"Source directory was replaced");
+            if (destination >= 0) {
+                if (relative.length) Check(!mkdirat(destination, leaf, 0700), @"Cannot create backup directory");
+                output = openat(destination, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                Check(output >= 0, @"Cannot open backup directory");
+            }
+            for (NSString *child in Names(input)) {
+                NSString *next = relative.length ? [relative stringByAppendingPathComponent:child] : child;
+                if (!Excluded(root.prefix, next))
+                    CaptureDirectoryEntry(root, input, output, dataFD, child, next, entries, inodes, bytes, progress);
+            }
+            if (output >= 0) {
+                MetadataFD(output, entry, YES);
+                Check(!fsync(output), @"Cannot synchronize backup directory");
+            }
+        } @finally {
+            if (output >= 0) close(output);
+            close(input);
+        }
+    } else if (S_ISLNK(before.st_mode)) {
+        NSString *target = ReadLink(source, name);
+        entry[@"target"] = target;
+        if (destination >= 0) {
+            Check(!symlinkat(target.fileSystemRepresentation, destination, leaf), @"Cannot create backup link");
+            struct stat created, pinned, named;
+            Check(!fstatat(destination, leaf, &created, AT_SYMLINK_NOFOLLOW) && S_ISLNK(created.st_mode),
+                  @"Cannot inspect backup link");
+            int fd = openat(destination, leaf, O_RDONLY | O_SYMLINK | O_CLOEXEC);
+            Check(fd >= 0, @"Cannot open backup link metadata");
+            @try {
+                Check(!fstat(fd, &pinned) && SameStat(created, pinned), @"Backup link was replaced");
+                Check(!fchownat(destination, leaf, before.st_uid, before.st_gid, AT_SYMLINK_NOFOLLOW) &&
+                      !fchmodat(destination, leaf, before.st_mode & 07777, AT_SYMLINK_NOFOLLOW),
+                      @"Cannot preserve backup link permissions");
+                struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, before.st_mtimespec};
+                Check(!utimensat(destination, leaf, times, AT_SYMLINK_NOFOLLOW), @"Cannot preserve backup link time");
+                CreationTimeFD(fd, entry);
+                Check(!fstatat(destination, leaf, &named, AT_SYMLINK_NOFOLLOW) && S_ISLNK(named.st_mode) &&
+                      named.st_dev == pinned.st_dev && named.st_ino == pinned.st_ino, @"Backup link changed during capture");
+            } @finally { close(fd); }
+        }
+    } else {
+        NSDictionary *first = inodes[InodeKey(before)];
+        if (first) {
+            for (NSString *key in @[@"mode", @"uid", @"gid", @"mtime", @"mtimeNsec", @"birthtime", @"birthtimeNsec"])
+                Check([entry[key] isEqual:first[key]], @"Source hardlink metadata changed");
+            Check((uint64_t)before.st_size == [first[@"size"] unsignedLongLongValue], @"Source hardlink size changed");
+            const char *original = [first[@"path"] fileSystemRepresentation];
+            if (destination >= 0) Check(!linkat(dataFD, original, destination, leaf, 0), @"Cannot preserve backup hard link");
+            entry[@"hardlink"] = first[@"path"];
+            entry[@"size"] = first[@"size"];
+            if (first[@"sha256"]) entry[@"sha256"] = first[@"sha256"];
+        } else if (destination < 0) {
+            Check(before.st_size >= 0, @"Invalid directory backup file size");
+            entry[@"size"] = @(before.st_size);
+            entry[@"sourceLinkCount"] = @(before.st_nlink);
+            inodes[InodeKey(before)] = entry;
+            *bytes += (uint64_t)before.st_size;
+        } else {
+            int input = openat(source, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), output = -1;
+            Check(input >= 0, @"Cannot open directory backup source file");
+            unsigned char *buffer = NULL;
+            @try {
+                Check(!fstat(input, &after) && SameStat(before, after), @"Source file was replaced");
+                if (destination >= 0) {
+                    output = openat(destination, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                    Check(output >= 0, @"Cannot create directory backup file");
+                }
+                // This walker is recursive; keep the file buffer off its stack.
+                buffer = malloc(Chunk);
+                Check(buffer != NULL, @"Cannot allocate directory backup file buffer");
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256_CTX hash;
+                CC_SHA256_Init(&hash);
+                uint64_t size = 0;
+                for (;;) {
+                    ssize_t count = read(input, buffer, Chunk);
+                    if (count < 0 && errno == EINTR) continue;
+                    Check(count >= 0, @"Cannot read directory backup file");
+                    if (!count) break;
+                    for (ssize_t offset = 0; output >= 0 && offset < count;) {
+                        ssize_t written = write(output, buffer + offset, (size_t)(count - offset));
+                        if (written < 0 && errno == EINTR) continue;
+                        Check(written > 0, @"Cannot write directory backup file");
+                        offset += written;
+                    }
+                    CC_SHA256_Update(&hash, buffer, (CC_LONG)count);
+                    size += (uint64_t)count;
+                    *bytes += (uint64_t)count;
+                    Progress(progress, @"capture", *bytes, entries.count);
+                }
+                Check(size == (uint64_t)before.st_size, @"Directory backup file size changed");
+                CC_SHA256_Final(digest, &hash);
+                entry[@"size"] = @(size);
+                entry[@"sha256"] = Hex(digest, sizeof(digest));
+                if (output >= 0) {
+                    MetadataFD(output, entry, YES);
+                    Check(!fsync(output), @"Cannot synchronize directory backup file");
+                }
+                inodes[InodeKey(before)] = entry;
+            } @finally {
+                free(buffer);
+                if (output >= 0) close(output);
+                close(input);
+            }
+        }
+    }
+    Check(!fstatat(source, leaf, &after, AT_SYMLINK_NOFOLLOW) && SameStat(before, after),
+          @"Source entry changed during directory backup");
+}
+
+static BOOL ExternalPrefix(NSString *prefix) {
+    return SafePath(prefix) && [prefix hasPrefix:@"containers/external-"] &&
+           [prefix.stringByDeletingLastPathComponent isEqual:@"containers"];
+}
+
+static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD,
+                                 NSMutableArray *entries, NSMutableDictionary *inodes,
+                                 unsigned long long *bytes, SHDWStateProgress progress) {
+    for (NSString *prefix in [paths.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *path = paths[prefix];
+        Check(ExternalPrefix(prefix) && path.isAbsolutePath && SafePath([path substringFromIndex:1]),
+              @"Invalid external storage scope");
+        NSString *parent = path.stringByDeletingLastPathComponent, *name = path.lastPathComponent;
+        struct stat st; int result = lstat(parent.fileSystemRepresentation, &st);
+        BOOL missing = result && errno == ENOENT;
+        Check(missing || (!result && S_ISDIR(st.st_mode)), @"External storage parent is unsafe");
+        ArchiveRoot *root = missing ? nil : OpenRoots(@{prefix:parent}).firstObject;
+        int output = -1;
+        @try {
+            if (containers >= 0) {
+                NSString *leaf = prefix.lastPathComponent;
+                Check(!mkdirat(containers, leaf.fileSystemRepresentation, 0700), @"Cannot create external backup storage");
+                output = openat(containers, leaf.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                Check(output >= 0, @"Cannot open external backup storage");
+            }
+            if (root) {
+                int status = fstatat(root.fd, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW);
+                Check(!status || errno == ENOENT, @"Cannot inspect external application data");
+                if (!status) {
+                    CaptureDirectoryEntry(root, root.fd, output, dataFD, name, name, entries, inodes, bytes, progress);
+                }
+            }
+            if (output >= 0) {
+                Check(!fstat(output, &st) && !fsync(output), @"Cannot synchronize external backup storage");
+                [entries addObject:StatEntry(prefix, st)];
+            }
+        } @finally { if (output >= 0) close(output); }
+    }
+}
+
+@interface SHDWStateArchive ()
++ (BOOL)verifyRoots:(NSDictionary *)roots info:(NSDictionary *)info rootPins:(NSDictionary *)pins
+            progress:(SHDWStateProgress)progress error:(NSError **)error;
+@end
+
 @implementation SHDWStateArchive
++ (NSDictionary *)directoryEntryAtPath:(NSString *)path name:(NSString *)name error:(NSError **)error {
+    struct stat st;
+    if (!lstat(path.fileSystemRepresentation, &st) && S_ISDIR(st.st_mode)) return StatEntry(name, st);
+    if (error) *error = [NSError errorWithDomain:SHDWStateArchiveErrorDomain code:1
+        userInfo:@{NSLocalizedDescriptionKey:@"Cannot inspect backup directory metadata."}];
+    return nil;
+}
++ (NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *,NSString *> *)roots
+                                   progress:(SHDWStateProgress)progress error:(NSError **)error {
+    return [self inventoryDirectoryRoots:roots externalPaths:@{} progress:progress error:error];
+}
++ (NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *,NSString *> *)roots
+                             externalPaths:(NSDictionary<NSString *,NSString *> *)external
+                                  progress:(SHDWStateProgress)progress error:(NSError **)error {
+    @try {
+        NSArray<ArchiveRoot *> *opened = OpenRoots(roots);
+        Check(opened.count > 0, @"Directory backup has no roots");
+        NSMutableArray *entries = [NSMutableArray new];
+        NSMutableDictionary *inodes = [NSMutableDictionary new];
+        unsigned long long bytes = 0;
+        for (ArchiveRoot *root in opened) {
+            Check([root.prefix.stringByDeletingLastPathComponent isEqual:@"containers"], @"Invalid directory backup root");
+            CaptureDirectoryEntry(root, root.fd, -1, -1, @".", @"", entries, inodes, &bytes, progress);
+        }
+        CaptureExternalPaths(external, -1, -1, entries, inodes, &bytes, progress);
+        NSMutableDictionary *seen = [NSMutableDictionary new];
+        for (NSDictionary *entry in entries) {
+            if (![entry[@"type"] isEqual:@"file"]) continue;
+            NSString *identity = entry[@"hardlink"] ?: entry[@"path"];
+            seen[identity] = @([seen[identity] unsignedIntegerValue] + 1);
+        }
+        for (NSMutableDictionary *entry in inodes.allValues) {
+            Check([entry[@"sourceLinkCount"] isEqual:seen[entry[@"path"]]],
+                  @"Cannot move an environment file linked outside its container scope");
+            [entry removeObjectForKey:@"sourceLinkCount"];
+        }
+        NSMutableDictionary *sources = [roots mutableCopy];
+        [sources addEntriesFromDictionary:external];
+        return @{@"format": @"directory", @"entries":entries, @"logicalSize":@(bytes), @"sourceRoots":sources, @"fileChecksums":@"none"};
+    } @catch (NSException *exception) {
+        PublishError(error, exception);
+        return nil;
+    }
+}
++ (BOOL)verifyDirectoryPath:(NSString *)path info:(NSDictionary *)info progress:(SHDWStateProgress)progress error:(NSError **)error {
+    int dataFD = -1, containersFD = -1;
+    @try {
+        Check([info[@"format"] isEqual:@"directory"] && [Physical(path) isEqual:path], @"Invalid directory backup");
+        NSDictionary *entries = InfoEntries(info);
+        NSDictionary *sources = info[@"sourceRoots"];
+        NSMutableDictionary *roots = [NSMutableDictionary new];
+        NSMutableSet *names = [NSMutableSet new];
+        for (NSString *prefix in sources) {
+            Check([prefix.stringByDeletingLastPathComponent isEqual:@"containers"], @"Invalid directory backup root");
+            roots[prefix] = [path stringByAppendingPathComponent:prefix];
+            [names addObject:prefix.lastPathComponent];
+        }
+        Check(roots.count > 0, @"Directory backup has no roots");
+        uint64_t size = 0;
+        for (NSString *name in entries) {
+            BOOL covered = NO;
+            for (NSString *prefix in roots) if ([name isEqual:prefix] || Below(name, prefix)) {
+                if (ExternalPrefix(prefix) && ![name isEqual:prefix]) {
+                    NSString *leaf = [prefix stringByAppendingPathComponent:[sources[prefix] lastPathComponent]];
+                    Check([name isEqual:leaf] || Below(name, leaf), @"Directory backup contains another application's external data");
+                }
+                covered = YES; break;
+            }
+            Check(covered, @"Directory backup entry is outside its roots");
+            NSDictionary *entry = entries[name];
+            if ([entry[@"type"] isEqual:@"file"] && !entry[@"hardlink"]) {
+                uint64_t length = [entry[@"size"] unsignedLongLongValue];
+                Check(length <= UINT64_MAX - size, @"Directory backup size overflows");
+                size += length;
+            }
+        }
+        Check([info[@"logicalSize"] isEqual:@(size)], @"Directory backup size differs");
+        dataFD = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        Check(dataFD >= 0 && [Names(dataFD) isEqual:@[@"containers"]], @"Unexpected directory backup layout");
+        containersFD = openat(dataFD, "containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        Check(containersFD >= 0 && [[NSSet setWithArray:Names(containersFD)] isEqual:names], @"Directory backup roots differ");
+        struct stat dataIdentity, containersIdentity;
+        Check(!fstat(dataFD, &dataIdentity) && !fstat(containersFD, &containersIdentity) &&
+              dataIdentity.st_dev == containersIdentity.st_dev, @"Directory backup crosses a filesystem boundary");
+        NSMutableDictionary *pins = [NSMutableDictionary new];
+        for (NSString *prefix in roots) {
+            NSString *name = prefix.lastPathComponent;
+            struct stat root;
+            Check(!fstatat(containersFD, name.fileSystemRepresentation, &root, AT_SYMLINK_NOFOLLOW) &&
+                  S_ISDIR(root.st_mode) && root.st_dev == dataIdentity.st_dev, @"Directory backup root is unsafe");
+            pins[prefix] = [NSData dataWithBytes:&root length:sizeof(root)];
+        }
+        void (^pin)(void) = ^{
+            struct stat actual;
+            Check(!lstat(path.fileSystemRepresentation, &actual) && SameStat(dataIdentity, actual),
+                  @"Directory backup path changed");
+            Check(!fstatat(dataFD, "containers", &actual, AT_SYMLINK_NOFOLLOW) && SameStat(containersIdentity, actual),
+                  @"Directory backup container storage changed");
+            for (NSString *prefix in pins) {
+                struct stat expected;
+                [pins[prefix] getBytes:&expected length:sizeof(expected)];
+                Check(!fstatat(containersFD, prefix.lastPathComponent.fileSystemRepresentation, &actual, AT_SYMLINK_NOFOLLOW) &&
+                      SameStat(expected, actual), @"Directory backup root changed");
+            }
+        };
+        pin();
+        BOOL valid = [self verifyRoots:roots info:info rootPins:pins progress:progress error:error];
+        pin();
+        return valid;
+    } @catch (NSException *exception) {
+        PublishError(error, exception);
+        return NO;
+    } @finally {
+        if (containersFD >= 0) close(containersFD);
+        if (dataFD >= 0) close(dataFD);
+    }
+}
++ (NSDictionary *)captureDirectoryRoots:(NSDictionary<NSString *,NSString *> *)roots
+                                  toPath:(NSString *)path progress:(SHDWStateProgress)progress error:(NSError **)error {
+    return [self captureDirectoryRoots:roots externalPaths:@{} toPath:path progress:progress error:error];
+}
++ (NSDictionary *)captureDirectoryRoots:(NSDictionary<NSString *,NSString *> *)roots
+                           externalPaths:(NSDictionary<NSString *,NSString *> *)external
+                                  toPath:(NSString *)path progress:(SHDWStateProgress)progress error:(NSError **)error {
+    int dataFD = -1, containersFD = -1;
+    @try {
+        NSArray<ArchiveRoot *> *opened = OpenRoots(roots);
+        NSString *parent = path.stringByDeletingLastPathComponent;
+        Check(opened.count && [Physical(parent) isEqual:parent] && SafePath(path.lastPathComponent),
+              @"Invalid directory backup destination");
+        for (ArchiveRoot *root in opened) {
+            Check(![path isEqual:root.path] && !Below(path, root.path), @"Backup destination overlaps its source");
+            Check([root.prefix.stringByDeletingLastPathComponent isEqual:@"containers"], @"Invalid directory backup root");
+        }
+        Check(!mkdir(path.fileSystemRepresentation, 0700), @"Cannot create private data directory");
+        dataFD = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        Check(dataFD >= 0 && !mkdirat(dataFD, "containers", 0700), @"Cannot create directory backup container storage");
+        containersFD = openat(dataFD, "containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        Check(containersFD >= 0, @"Cannot open directory backup container storage");
+        NSMutableArray *entries = [NSMutableArray new];
+        NSMutableDictionary *inodes = [NSMutableDictionary new];
+        unsigned long long bytes = 0;
+        for (ArchiveRoot *root in opened) {
+            NSString *leaf = root.prefix.lastPathComponent;
+            Check(!mkdirat(containersFD, leaf.fileSystemRepresentation, 0700), @"Cannot create directory backup root");
+            int destination = openat(containersFD, leaf.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            Check(destination >= 0, @"Cannot open directory backup root");
+            @try {
+                CaptureDirectoryEntry(root, root.fd, destination, dataFD, @".", @"", entries, inodes, &bytes, progress);
+            } @finally { close(destination); }
+        }
+        CaptureExternalPaths(external, containersFD, dataFD, entries, inodes, &bytes, progress);
+        Check(!fsync(containersFD) && !fsync(dataFD), @"Cannot synchronize directory backup");
+        NSMutableDictionary *sources = [roots mutableCopy];
+        [sources addEntriesFromDictionary:external];
+        return @{@"format": @"directory", @"entries": entries, @"logicalSize": @(bytes), @"sourceRoots": sources};
+    } @catch (NSException *exception) {
+        PublishError(error, exception);
+        return nil;
+    } @finally {
+        if (containersFD >= 0) close(containersFD);
+        if (dataFD >= 0) close(dataFD);
+    }
+}
 + (NSDictionary *)captureRoots:(NSDictionary<NSString *,NSString *> *)roots payloads:(NSDictionary<NSString *,NSData *> *)payloads toPath:(NSString *)path progress:(SHDWStateProgress)progress error:(NSError **)error {
     struct archive *writer = NULL; int fd = -1; BOOL created = NO, complete = NO; locale_t locale = NULL, previous = NULL;
     @try {
@@ -488,17 +860,35 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
     } @catch (NSException *exception) { PublishError(error, exception); return nil; }
 }
 + (BOOL)restorePath:(NSString *)path info:(NSDictionary *)info roots:(NSDictionary<NSString *,NSString *> *)roots progress:(SHDWStateProgress)progress error:(NSError **)error {
+    return [self extractPath:path info:info roots:roots linkRoots:roots stagedEntries:nil progress:progress error:error];
+}
++ (NSArray<NSDictionary *> *)stageArchiveAtPath:(NSString *)path info:(NSDictionary *)info roots:(NSDictionary<NSString *,NSString *> *)roots
+          linkRoots:(NSDictionary<NSString *,NSString *> *)linkRoots progress:(SHDWStateProgress)progress error:(NSError **)error {
+    NSMutableArray *entries = [NSMutableArray new];
+    return [self extractPath:path info:info roots:roots linkRoots:linkRoots stagedEntries:entries progress:progress error:error] ? entries : nil;
+}
++ (BOOL)extractPath:(NSString *)path info:(NSDictionary *)info roots:(NSDictionary *)roots
+          linkRoots:(NSDictionary *)linkRoots stagedEntries:(NSMutableArray *)staged progress:(SHDWStateProgress)progress error:(NSError **)error {
     __block int current = -1;
     @try {
         NSDictionary *expected = InfoEntries(info);
-        NSArray<ArchiveRoot *> *opened = OpenRoots(roots); Check([[NSSet setWithArray:roots.allKeys] isEqual:[NSSet setWithArray:[info[@"sourceRoots"] allKeys]]], @"Restore root scope differs");
-        ReadArchive(path, info, progress, nil);
+        NSArray<ArchiveRoot *> *opened = OpenRoots(roots);
+        NSSet *keys = [NSSet setWithArray:roots.allKeys];
+        Check([keys isEqual:[NSSet setWithArray:[info[@"sourceRoots"] allKeys]]] &&
+              [keys isEqual:[NSSet setWithArray:linkRoots.allKeys]], @"Restore root scope differs");
+        if (!staged) ReadArchive(path, info, progress, nil);
         NSMutableArray *directories = [NSMutableArray new], *links = [NSMutableArray new]; __block unsigned long long written = 0; __block NSUInteger completed = 0;
         ReadArchive(path, info, nil, ^(NSDictionary *entry, const void *bytes, size_t length, BOOL finished) {
             NSString *relative = nil; ArchiveRoot *root = RootForPath(entry[@"path"], opened, &relative); if (!root) return; [root pin];
             Progress(progress, @"restore", written, completed);
             if (length) { Check(current >= 0, @"No restored file is open"); const unsigned char *cursor = bytes; size_t remaining = length; while (remaining) { ssize_t count = write(current, cursor, remaining); if (count < 0 && errno == EINTR) continue; Check(count > 0, @"Cannot write restored file"); cursor += count; remaining -= (size_t)count; written += (unsigned long long)count; } Progress(progress, @"restore", written, completed); return; }
             if (finished) { if (current >= 0) { MetadataFD(current, entry, YES); Check(!fsync(current), @"Cannot flush restored file"); close(current); current = -1; } completed++; return; }
+            if (staged) {
+                NSMutableDictionary *saved = [entry mutableCopy];
+                if ([entry[@"type"] isEqual:@"symlink"])
+                    saved[@"target"] = RelocatedLink(entry[@"target"], info[@"sourceRoots"], linkRoots, expected);
+                [staged addObject:saved];
+            }
             NSString *type = entry[@"type"];
             if ([type isEqual:@"symlink"]) { [links addObject:entry]; return; }
             if ([type isEqual:@"directory"]) {
@@ -526,7 +916,7 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
             Progress(progress, @"restore", written, completed);
             NSString *relative = nil; ArchiveRoot *root = RootForPath(entry[@"path"], opened, &relative); [root pin]; Check(relative.length, @"Invalid root symbolic link"); NSString *leaf = nil; int parent = ParentFD(root, relative, NO, &leaf);
             @try {
-                NSString *target = RelocatedLink(entry[@"target"], info[@"sourceRoots"], roots, expected); Check(!symlinkat(target.fileSystemRepresentation, parent, leaf.fileSystemRepresentation), @"Cannot create restored symbolic link");
+                NSString *target = RelocatedLink(entry[@"target"], info[@"sourceRoots"], linkRoots, expected); Check(!symlinkat(target.fileSystemRepresentation, parent, leaf.fileSystemRepresentation), @"Cannot create restored symbolic link");
                 struct stat st; Check(!fstatat(parent, leaf.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW), @"Cannot inspect restored link");
                 uid_t uid = [entry[@"uid"] unsignedIntValue]; gid_t gid = [entry[@"gid"] unsignedIntValue]; if (st.st_uid != uid || st.st_gid != gid) Check(!fchownat(parent, leaf.fileSystemRepresentation, uid, gid, AT_SYMLINK_NOFOLLOW), @"Cannot restore symbolic link ownership");
                 Check(!fchmodat(parent, leaf.fileSystemRepresentation, [entry[@"mode"] unsignedIntValue], AT_SYMLINK_NOFOLLOW), @"Cannot restore symbolic link mode");
@@ -546,7 +936,10 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
             NSString *relative = nil; ArchiveRoot *root = RootForPath(entry[@"path"], opened, &relative); [root pin]; int fd;
             if (!relative.length) fd = dup(root.fd);
             else { NSString *leaf = nil; int parent = ParentFD(root, relative, NO, &leaf); @try { fd = OpenDirectoryAt(parent, leaf, root.device); } @finally { close(parent); } }
-            Check(fd >= 0, @"Cannot open restored directory metadata"); @try { MetadataFD(fd, entry, relative.length > 0); } @finally { close(fd); }
+            Check(fd >= 0, @"Cannot open restored directory metadata"); @try {
+                MetadataFD(fd, entry, relative.length > 0);
+                if (staged) Check(!fsync(fd), @"Cannot synchronize extracted directory");
+            } @finally { close(fd); }
         }
         for (ArchiveRoot *root in opened) [root pin]; Progress(progress, @"restore", written, completed); return YES;
     } @catch (NSException *exception) { PublishError(error, exception); return NO; }
@@ -562,8 +955,29 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
     } @catch (NSException *exception) { PublishError(error, exception); return NO; }
 }
 + (BOOL)verifyRoots:(NSDictionary<NSString *,NSString *> *)roots info:(NSDictionary *)info progress:(SHDWStateProgress)progress error:(NSError **)error {
+    return [self verifyRoots:roots info:info rootPins:nil progress:progress error:error];
+}
++ (BOOL)verifyRoots:(NSDictionary *)roots info:(NSDictionary *)info rootPins:(NSDictionary *)pins
+            progress:(SHDWStateProgress)progress error:(NSError **)error {
     @try {
         NSDictionary *expected = InfoEntries(info); NSArray<ArchiveRoot *> *opened = OpenRoots(roots); Check([[NSSet setWithArray:roots.allKeys] isEqual:[NSSet setWithArray:[info[@"sourceRoots"] allKeys]]], @"Verification root scope differs");
+        BOOL storedDirectory = [info[@"format"] isEqual:@"directory"];
+        for (ArchiveRoot *root in opened) if (pins) {
+            struct stat pinned, actual;
+            NSData *identity = pins[root.prefix];
+            Check(identity.length == sizeof(pinned), @"Missing directory backup root identity");
+            [identity getBytes:&pinned length:sizeof(pinned)];
+            Check(!fstat(root.fd, &actual) && SameStat(pinned, actual), @"Directory backup verification root was replaced");
+        }
+        NSMutableDictionary *linkCounts = [NSMutableDictionary new];
+        if (storedDirectory) {
+            for (NSString *path in expected) {
+                NSDictionary *entry = expected[path];
+                if (![entry[@"type"] isEqual:@"file"]) continue;
+                NSString *identity = entry[@"hardlink"] ?: path;
+                linkCounts[identity] = @([linkCounts[identity] unsignedIntegerValue] + 1);
+            }
+        }
         NSMutableSet *seen = [NSMutableSet new]; NSMutableDictionary *identities = [NSMutableDictionary new], *inodePaths = [NSMutableDictionary new], *verifiedStats = [NSMutableDictionary new], *verifiedHashes = [NSMutableDictionary new]; __block unsigned long long bytes = 0;
         __block void (^visit)(ArchiveRoot *, int, NSString *, NSString *);
         __block __weak void (^recurse)(ArchiveRoot *, int, NSString *, NSString *);
@@ -573,21 +987,31 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
             NSString *path = relative.length ? [root.prefix stringByAppendingPathComponent:relative] : root.prefix; NSDictionary *entry = expected[path], *actual = StatEntry(path, st);
             Check(entry && ![seen containsObject:path], @"Restored root contains an extra entry"); [seen addObject:path];
             for (NSString *key in @[@"type", @"mode", @"uid", @"gid", @"birthtime", @"birthtimeNsec"]) {
-                if (!relative.length && [@[@"birthtime", @"birthtimeNsec"] containsObject:key]) continue;
+                if (!storedDirectory && !relative.length && [@[@"birthtime", @"birthtimeNsec"] containsObject:key]) continue;
                 Check([actual[key] isEqual:entry[key]], @"Restored entry metadata differs");
             }
+            if (storedDirectory)
+                Check([actual[@"mtime"] isEqual:entry[@"mtime"]] && [actual[@"mtimeNsec"] isEqual:entry[@"mtimeNsec"]],
+                      @"Stored directory backup modification time differs");
             if (S_ISDIR(st.st_mode)) {
                 int fd = OpenDirectoryAt(parent, name, root.device);
                 @try {
                     struct stat openedStat, finalStat, namedStat; Check(!fstat(fd, &openedStat) && SameStat(st, openedStat), @"Restored directory changed before verification");
-                    for (NSString *child in Names(fd)) { NSString *next = relative.length ? [relative stringByAppendingPathComponent:child] : child; if (!Excluded(root.prefix, next)) recurse(root, fd, child, next); }
+                    for (NSString *child in Names(fd)) { NSString *next = relative.length ? [relative stringByAppendingPathComponent:child] : child; if (storedDirectory || !Excluded(root.prefix, next)) recurse(root, fd, child, next); }
                     Check(!fstat(fd, &finalStat) && SameStat(st, finalStat) && !fstatat(parent, name.fileSystemRepresentation, &namedStat, AT_SYMLINK_NOFOLLOW) && SameStat(st, namedStat), @"Restored directory changed during verification");
                 } @finally { close(fd); }
             }
-            else if (S_ISLNK(st.st_mode)) Check([ReadLink(parent, name) isEqual:RelocatedLink(entry[@"target"], info[@"sourceRoots"], roots, expected)], @"Restored symbolic link target differs");
+            else if (S_ISLNK(st.st_mode)) {
+                Check([ReadLink(parent, name) isEqual:(storedDirectory ? entry[@"target"] : RelocatedLink(entry[@"target"], info[@"sourceRoots"], roots, expected))], @"Restored symbolic link target differs");
+                struct stat named;
+                Check(!fstatat(parent, name.fileSystemRepresentation, &named, AT_SYMLINK_NOFOLLOW) &&
+                      SameStat(st, named), @"Symbolic link changed during verification");
+            }
             else {
                 Check((unsigned long long)st.st_size == [entry[@"size"] unsignedLongLongValue], @"Restored file size differs");
                 NSString *identity = entry[@"hardlink"] ?: path, *inode = InodeKey(st);
+                if (storedDirectory)
+                    Check(st.st_nlink == [linkCounts[identity] unsignedIntegerValue], @"File has a hardlink outside its backup");
                 Check(!identities[identity] || [identities[identity] isEqual:inode], @"Restored hardlink identity differs");
                 Check(!inodePaths[inode] || [inodePaths[inode] isEqual:identity], @"Unexpected restored file alias");
                 identities[identity] = inode; inodePaths[inode] = identity; int fd = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); Check(fd >= 0, @"Cannot verify restored file");

@@ -17,7 +17,7 @@ NSString *SHDWBackupRegionIndicator(NSDictionary *snapshot) {
 }
 NSString *SHDWBackupBusinessStatusTitle(NSString *status) {
     NSDictionary *titles = @{@"unset":@"Not set", @"listing":@"Listing", @"listed":@"Listed", @"ordered":@"Order received",
-        @"shipped":@"Shipped", @"awaiting_inspection":@"Awaiting inspection", @"withdrawing":@"Withdrawing",
+        @"printed":@"Printed", @"shipped":@"Shipped", @"awaiting_inspection":@"Awaiting inspection", @"withdrawing":@"Withdrawing",
         @"completed":@"Completed", @"dead":@"Dead account"};
     return SHDWLocalizedText(titles[status ?: @"unset"] ?: @"Not set");
 }
