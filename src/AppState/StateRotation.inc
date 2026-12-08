@@ -93,6 +93,46 @@ static int RotationOpen(int parent, NSString *name) {
     return openat(parent, name.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
+static int OpenRotationMainContainer(NSDictionary *context, struct stat *st, NSError **error) {
+    NSString *path = context[@"roots"][@"containers/data"];
+    NSDictionary *pin = context[@"pins"][@"containers/data"];
+    int fd = RotationOpen(AT_FDCWD, path);
+    if (fd < 0 || fstat(fd, st)) {
+        POSIXFail(error, @"Cannot read the main container directory.");
+    } else if ((uint64_t)st->st_dev == [pin[@"device"] unsignedLongLongValue] &&
+               (uint64_t)st->st_ino == [pin[@"inode"] unsignedLongLongValue]) {
+        return fd;
+    } else {
+        Fail(error, @"The main container directory changed.");
+    }
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+static BOOL RestoreRotationMainContainerMtime(NSDictionary *context, id savedMtime, NSError **error) {
+    if (![savedMtime isKindOfClass:NSArray.class] || [savedMtime count] != 2 ||
+        ![savedMtime[0] isKindOfClass:NSNumber.class] || ![savedMtime[1] isKindOfClass:NSNumber.class])
+        return Fail(error, @"The saved main container modification time is invalid.");
+    struct timespec mtime = {.tv_sec = [savedMtime[0] longLongValue], .tv_nsec = [savedMtime[1] longValue]};
+    if (mtime.tv_nsec < 0 || mtime.tv_nsec >= 1000000000)
+        return Fail(error, @"The saved main container modification time is invalid.");
+
+    struct stat st;
+    int fd = OpenRotationMainContainer(context, &st, error);
+    if (fd < 0) return NO;
+    @try {
+        // APFS can lower the birth time when setting an earlier mtime.
+        struct timespec birth = st.st_birthtimespec;
+        if (mtime.tv_sec < birth.tv_sec ||
+            (mtime.tv_sec == birth.tv_sec && mtime.tv_nsec < birth.tv_nsec)) return YES;
+        struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, mtime};
+        BOOL changed = st.st_mtimespec.tv_sec != mtime.tv_sec || st.st_mtimespec.tv_nsec != mtime.tv_nsec;
+        if ((changed && futimens(fd, times)) || fsync(fd))
+            return POSIXFail(error, @"Cannot preserve the main container modification time.");
+        return YES;
+    } @finally { close(fd); }
+}
+
 static BOOL ContainerRegistration(NSString *name) {
     return [name hasPrefix:@".com.apple.mobile_container_manager."];
 }
@@ -446,6 +486,13 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
         [self event:@"restore" stage:@"stop"];
         if (![self stopAndSettleTarget:target error:error] ||
             ![self guard:context directory:directory refresh:YES error:error]) return nil;
+        NSArray *mainContainerMtime = nil;
+        if (!resuming) {
+            int fd = OpenRotationMainContainer(context, &st, error);
+            if (fd < 0) return nil;
+            close(fd);
+            mainContainerMtime = @[@(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec)];
+        }
         [self event:@"restore" stage:@"validate-state"];
         if (!resuming && !resetRecovery && ![self.backend flushPreferencesForTarget:target error:error]) return nil;
         NSArray *outgoingKeys = nil;
@@ -509,7 +556,7 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
                 @"idfv":incoming, @"outgoing":outgoing, @"transaction":transaction, @"phase":@"exchanging",
                 @"date":NSDate.date, @"steps":steps, @"cursor":@0, @"move":move, @"publish":publish,
                 @"stateArchiveSHA":source[@"stateArchiveInfo"][@"sha256"], @"saveCurrent":@(saveCurrent),
-                @"targetToken":target[@"token"]} mutableCopy];
+                @"targetToken":target[@"token"], @"mainContainerMtime":mainContainerMtime} mutableCopy];
             if (resetRecovery) journal[@"resetRecovery"] = @YES;
             if (!saveCurrent && previous) journal[@"discardOutgoingMetadata"] = @YES;
             if (!WritePlistAt(directory.fd, @"pending.plist", journal, error)) {
@@ -606,6 +653,10 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
             [self removeIndexBundle:bundle idfv:outgoing];
         }
         [self recordIndexStatus:SHDWBackupStatusRestored bundle:bundle idfv:incoming];
+        // Older journals did not capture the pre-exchange timestamp.
+        if (journal[@"mainContainerMtime"] &&
+            (![self guard:context directory:directory refresh:NO error:error] ||
+             !RestoreRotationMainContainerMtime(context, journal[@"mainContainerMtime"], error))) return nil;
         if (unlinkat(directory.fd, "pending.plist", 0) || fsync(directory.fd)) {
             POSIXFail(error, @"Cannot finish the environment switch.");
             if (fstatat(directory.fd, "pending.plist", &st, AT_SYMLINK_NOFOLLOW))

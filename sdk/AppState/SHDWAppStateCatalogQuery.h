@@ -6,6 +6,7 @@
 
 static const NSUInteger SHDWAppStateCatalogPageSize = 100;
 static const NSUInteger SHDWAppStateCatalogMaximumPageSize = 200;
+static NSString *const SHDWAppStateCatalogBusinessStatusSet = @"set";
 
 static inline NSArray<NSString *> *SHDWAppStateCatalogQueryKeys(void) {
   return @[
@@ -60,7 +61,8 @@ static inline NSString *SHDWAppStateCatalogQueryError(id query) {
   if (dateOrder && ![@[@"asc", @"desc"] containsObject:dateOrder])
     return @"Invalid backup date order.";
   id businessStatus = query[@"businessStatus"];
-  if (businessStatus && ![SHDWAppStateBusinessStatuses() containsObject:businessStatus])
+  if (businessStatus && ![businessStatus isEqual:SHDWAppStateCatalogBusinessStatusSet] &&
+      ![SHDWAppStateBusinessStatuses() containsObject:businessStatus])
     return @"Invalid backup business status.";
   id sortBy = query[@"sortBy"];
   if (sortBy && ![@[@"date", @"orderedAt"] containsObject:sortBy])

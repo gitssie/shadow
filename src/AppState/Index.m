@@ -688,7 +688,9 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         [where appendString:@" AND json_extract(Fingerprint_Config,'$.Localization.Region')=?"];
         [values addObject:region];
     }
-    if (query[@"businessStatus"]) {
+    if ([query[@"businessStatus"] isEqual:SHDWAppStateCatalogBusinessStatusSet]) {
+        [where appendString:@" AND businessStatus<>'unset'"];
+    } else if (query[@"businessStatus"]) {
         [where appendString:@" AND businessStatus=?"];
         [values addObject:query[@"businessStatus"]];
     }

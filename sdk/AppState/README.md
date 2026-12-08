@@ -117,6 +117,7 @@ replay the mutation after a lost response.
 Catalog queries accept optional `dateOrder: "asc" | "desc"` (default `"desc"`),
 `sortBy: "date" | "orderedAt"` (default `"date"`), `businessStatus`, and
 `orderedFrom`/`orderedTo` Unix seconds (inclusive start, exclusive end).
+Use `businessStatus: "set"` to include all backups with an assigned status.
 The current IDFV remains first; missing order dates sort last after that pin,
 and equal dates use IDFV ascending. Search also matches `businessNote`.
 

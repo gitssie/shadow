@@ -15,21 +15,25 @@ SOURCE = ROOT / "src/Shadow.app/Screens/Backup/BackupViewController.m"
 
 def method(source, signature):
     start = source.index(signature)
-    end = source.find("\n- (", start + len(signature))
-    if end == -1:
-        end = source.index("\n@end", start)
+    end = source.index("\n@end", start)
+    next_method = source.find("\n- (", start + len(signature), end)
+    if next_method != -1:
+        end = next_method
     return source[start:end]
 
 
 PRELUDE = r'''
 #import <Foundation/Foundation.h>
+#import "SHDWAppStateCatalogQuery.h"
 #import "Services/BackupPolicy.h"
 #import "Services/RegionPresentation.h"
 #include <stdio.h>
 #include <stdlib.h>
 enum { UIControlStateNormal, UIAccessibilityAnnouncementNotification };
+enum { UIAccessibilityTraitButton=1, UIAccessibilityTraitSelected=2 };
 static void UIAccessibilityPostNotification(int value, id message) { (void)value; (void)message; }
 static NSString *SHDWText(NSString *value) { return value; }
+static NSString *SHDWBackupBusinessStatusTitle(NSString *value) { return value; }
 static id __attribute__((unused)) SHDWRegionFilterSymbol(NSString *region) { return [@"region-filter-" stringByAppendingString:region ?: @"none"]; }
 static id __attribute__((unused)) SHDWSymbol(NSString *name, CGFloat size) { (void)size; return name; }
 static id SHDWAccent(void) { return @"accent"; }
@@ -44,7 +48,30 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 + (id)systemRedColor { return @"red"; }
 + (id)secondaryLabelColor { return @"secondary"; }
 @end
+enum { UIMenuElementStateOff, UIMenuElementStateOn };
+@interface UIAction : NSObject
+@property NSInteger state;
+@property(copy) void (^handler)(UIAction *);
++ (instancetype)actionWithTitle:(NSString *)title image:(id)image identifier:(id)identifier handler:(void (^)(UIAction *))handler;
+@end
+@implementation UIAction
++ (instancetype)actionWithTitle:(NSString *)title image:(id)image identifier:(id)identifier handler:(void (^)(UIAction *))handler {
+    (void)title; (void)image; (void)identifier;
+    UIAction *action=[self new]; action.handler=handler; return action;
+}
+@end
+@interface UIMenu : NSObject
+@property(copy) NSArray *children;
++ (instancetype)menuWithTitle:(NSString *)title children:(NSArray *)children;
+@end
+@implementation UIMenu
++ (instancetype)menuWithTitle:(NSString *)title children:(NSArray *)children {
+    (void)title;
+    UIMenu *menu=[self new]; menu.children=children; return menu;
+}
+@end
 @interface UIView : NSObject
+@property NSUInteger accessibilityTraits;
 @property BOOL enabled, hidden, userInteractionEnabled, dragging, decelerating, animating, on;
 @property double constant, alpha;
 @property CGPoint contentOffset;
@@ -53,6 +80,7 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @property UIEdgeInsets adjustedContentInset;
 @property(copy) NSString *text, *bundleIdentifier, *accessibilityLabel, *accessibilityValue, *title;
 @property(strong) id textColor, tableFooterView, image, tintColor;
+@property(strong) UIMenu *menu;
 @property(strong) UIView *symbol;
 - (void)setImage:(id)image forState:(NSInteger)state;
 - (void)setWorking:(BOOL)value;
@@ -118,11 +146,13 @@ typedef struct { CGFloat top, left, bottom, right; } UIEdgeInsets;
 @property(copy) NSDictionary *currentBackup, *recoverySnapshot;
 @property(copy) NSString *liveIDFV, *regionFilter, *businessFilter, *orderDateFilter;
 @property(strong) NSNumber *orderedFrom, *orderedTo;
-@property BOOL sortByOrderDate;
+@property BOOL sortByOrderDate, onlyWithBusinessStatus;
 @property BOOL loading, loadingMore, working, queryPending, catalogFailed, refreshCatalog, reloadPending, restorePending, hasMore, catalogErrorVisible, dateAscending;
 @property NSUInteger loadGeneration, nextOffset;
 - (void)loadCatalog;
 - (void)toggleDateOrder;
+- (void)toggleBusinessStatusFilter;
+- (void)updateBusinessFilterMenu;
 - (void)toggleRegion;
 - (void)loadMore;
 - (void)loadMoreIfNeeded;
@@ -148,8 +178,12 @@ RESTORE = r'''
 @property(strong) Service *service;
 @property(copy) void (^completion)(void);
 @property BOOL dismissed, retryCatalog, sameIDFV, requiresRecovery, requiresCurrentBackup, savePreference, completed;
-@property(strong) UIView *action, *saveCurrent, *status, *saveRow, *hint;
+@property BOOL modalInPresentation;
+@property(strong) UIView *action, *saveCurrent, *status, *saveRow, *hint, *closeButton;
+@property(weak) RestoreController *presentingViewController, *presentedViewController;
 @property(copy) NSDictionary *snapshot;
+- (BOOL)isBeingDismissed;
+- (void)restore;
 - (void)refreshRecoveryState;
 - (void)updateTitle;
 - (void)requestSheetLayout;
@@ -157,7 +191,13 @@ RESTORE = r'''
 - (void)close;
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion;
 @end
+static dispatch_block_t restoreDismissal;
+static void ScheduleRestoreDismissal(dispatch_time_t time, dispatch_queue_t queue, dispatch_block_t block) {
+    (void)time; (void)queue; restoreDismissal = [block copy];
+}
+#define dispatch_after ScheduleRestoreDismissal
 @implementation RestoreController
+- (BOOL)isBeingDismissed { return self.dismissed; }
 - (void)updateTitle {}
 - (void)requestSheetLayout {}
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion {
@@ -192,6 +232,21 @@ int main(void) { @autoreleasepool {
     restore.service.running=NO; [restore close];
     Check(restore.dismissed && refreshes==1,@"restore close refreshes without waiting for animation completion");
     [restore close]; Check(refreshes==1,@"restore close refreshes only once");
+    RestoreController *restored=[RestoreController new], *presenter=[RestoreController new];
+    restored.service=[Service new]; restored.action=[UIView new]; restored.action.symbol=[UIView new];
+    restored.closeButton=[UIView new]; restored.hint=[UIView new]; restored.status=[UIView new];
+    restored.snapshot=@{@"idfv":@"saved"}; restored.completion=^{refreshes++;};
+    restored.presentingViewController=presenter; presenter.presentedViewController=restored;
+    [restored restore];
+    void (^finishRestore)(id,NSError *)=restored.service.operationCompletion;
+    restored.service.operationCompletion=nil; finishRestore(@{},nil);
+    Check(!restored.dismissed && refreshes==1 && [restored.action.text isEqual:@"Restore completed"] &&
+          [restored.action.symbol.image isEqual:@"checkmark.circle"] && restored.hint.hidden,
+          @"restore shows the completion button before dismissal");
+    Check(restoreDismissal!=nil,@"successful restore schedules dismissal");
+    if(restoreDismissal) restoreDismissal();
+    Check(restored.dismissed && refreshes==2,@"timed dismissal refreshes the catalog once");
+    restoreDismissal=nil;
     Controller *c=Fixture(); Service *s=c.service;
     NSDictionary *first=@{@"idfv":@"one"}, *second=@{@"idfv":@"two"};
     NSError *error=[NSError errorWithDomain:@"fixture" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Temporary query failure"}];
@@ -302,6 +357,32 @@ int main(void) { @autoreleasepool {
     Check(s.offset==0 && [s.businessStatus isEqual:@"dead"] && [s.orderedFrom isEqual:@1750000000] && [c.catalog isEqual:@[first]],@"changed business filter rejects a stale append and restarts at page zero");
     [s finishPage:Page(@[second],1,NO) error:nil];
     Check([c.catalog isEqual:@[second]] && c.businessFilterButton.enabled,@"new business query replaces stale results");
+    [c toggleBusinessStatusFilter];
+    Check([s.businessStatus isEqual:SHDWAppStateCatalogBusinessStatusSet] && s.offset==0 &&
+          [s.orderedFrom isEqual:@1750000000] && s.byOrder && [s.search isEqual:c.searchField.text],
+          @"quick filter replaces exact status and keeps the other filters");
+    Check([c.businessFilterButton.image hasSuffix:@".fill"] && [c.businessFilterButton.tintColor isEqual:SHDWAccent()],
+          @"active quick filter uses the filled accent icon");
+    Check(c.businessFilterButton.accessibilityTraits & UIAccessibilityTraitSelected,@"active shortcut exposes native selected state");
+    [s finishPage:Page(@[first],1,YES) error:nil]; [c loadMore];
+    Check([s.businessStatus isEqual:SHDWAppStateCatalogBusinessStatusSet] && s.offset==1,@"quick filter survives pagination");
+    [s finishPage:Page(@[second],2,NO) error:nil];
+    [c toggleBusinessStatusFilter];
+    Check(![c.businessFilterButton.image hasSuffix:@".fill"] && [s.businessStatus isEqual:@"dead"],
+          @"turning off the shortcut restores the previous exact status");
+    [s finishPage:Page(@[second],1,NO) error:nil];
+    [c toggleBusinessStatusFilter]; [s finishPage:Page(@[first],1,NO) error:nil];
+    UIMenu *stateMenu=c.businessFilterButton.menu.children.firstObject;
+    UIAction *allStatuses=stateMenu.children.firstObject;
+    Check(allStatuses.state==UIMenuElementStateOff,@"all statuses is unchecked during shortcut");
+    UIAction *orderedChoice=stateMenu.children[[SHDWAppStateBusinessStatuses() indexOfObject:@"ordered"]+1];
+    orderedChoice.handler(orderedChoice);
+    Check(!c.onlyWithBusinessStatus && [s.businessStatus isEqual:@"ordered"],@"selecting a menu status exits shortcut mode");
+    [s finishPage:Page(@[second],1,NO) error:nil];
+    c.businessFilter=nil; c.orderedFrom=nil; c.orderedTo=nil; c.sortByOrderDate=NO;
+    [c updateBusinessFilterMenu];
+    Check([c.businessFilterButton.tintColor isEqual:UIColor.secondaryLabelColor],@"inactive filter uses the existing gray tint");
+    c.businessFilter=@"dead"; c.orderedFrom=@1750000000; c.orderedTo=@1800000000; c.sortByOrderDate=YES;
     [c loadCatalog]; c.orderedTo=@1790000000; c.sortByOrderDate=NO;
     [s finishPage:Page(@[first],1,NO) error:nil];
     Check(!s.byOrder && [s.orderedTo isEqual:@1790000000] && s.offset==0,@"changed upper bound and date field reject a stale first page");
@@ -343,6 +424,15 @@ int main(void) { @autoreleasepool {
     Check([c.emptyIcon.accessibilityLabel isEqual:@"No matching backups"],@"empty search keeps an accessibility description");
     c.searchField.text=@""; [c loadCatalog]; [s finishPage:Page(@[],0,NO) error:nil];
     Check(!c.emptyIcon.hidden && [c.emptyIcon.accessibilityLabel isEqual:@"No backups yet"],@"empty catalog displays the icon");
+    c.onlyWithBusinessStatus=YES; [c updateControls];
+    Check([c.emptyIcon.accessibilityLabel isEqual:@"No matching backups"],@"empty shortcut results are described as filtered");
+    c.onlyWithBusinessStatus=NO; c.regionFilter=@"FR"; [c updateControls];
+    Check([c.emptyIcon.accessibilityLabel isEqual:@"No matching backups"],@"empty region results are described as filtered");
+    c.regionFilter=nil; c.orderedTo=@1800000000; [c updateControls];
+    Check([c.emptyIcon.accessibilityLabel isEqual:@"No matching backups"],@"empty order-date results are described as filtered");
+    c.orderedTo=nil; c.sortByOrderDate=YES; [c updateControls];
+    Check([c.emptyIcon.accessibilityLabel isEqual:@"No backups yet"],@"sort order alone is not a filter");
+    c.sortByOrderDate=NO;
     NSMutableDictionary *page = [Page(@[first],1,NO) mutableCopy];
     page[@"currentIDFV"] = @"unbacked";
     page[@"currentSnapshot"] = @{};
@@ -381,6 +471,7 @@ def main():
     source = SOURCE.read_text()
     signatures = [
         "- (void)setCatalog:", "- (void)toggleDateOrder {", "- (void)toggleRegion {", "- (void)loadCatalog {", "- (void)loadMore {",
+        "- (NSString *)effectiveBusinessFilter {", "- (void)toggleBusinessStatusFilter {", "- (void)updateBusinessFilterMenu {",
         "- (void)loadMoreIfNeeded {", "- (void)scrollViewDidScroll:",
         "- (void)scrollViewWillBeginDragging:",
         "- (void)updateRelativeOrderDateFilter", "- (void)loadPage:", "- (NSDictionary *)currentSnapshot",
@@ -397,7 +488,8 @@ def main():
     prelude = PRELUDE.replace("#include <stdlib.h>", "#include <stdlib.h>\n" + bounds)
     code = (prelude + "\n".join(method(source, s) for s in signatures)
             + RESTORE + method(source, "- (void)notifyCompletion {")
-            + method(source, "- (void)close {") + method(source, "- (void)refreshRecoveryState {") + SCENARIOS)
+            + method(source, "- (void)close {") + method(source, "- (void)refreshRecoveryState {")
+            + method(source, "- (void)restore {") + SCENARIOS)
     with tempfile.TemporaryDirectory(prefix="shadow-backup-pagination-") as directory:
         temp = Path(directory)
         harness = temp / "main.m"
@@ -406,6 +498,7 @@ def main():
         subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-O1",
                         "-framework", "Foundation", "-framework", "CoreGraphics", "-I" + str(ROOT / "src/Shadow.app"),
+                        "-I" + str(ROOT / "sdk/AppState"),
                         str(harness), str(ROOT / "src/Shadow.app/Services/RegionPresentation.m"), "-o", str(binary)], check=True)
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
                    UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")

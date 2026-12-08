@@ -43,6 +43,7 @@ static NSString *const KeychainPayload = @"keychain/records.plist";
 static NSString *const PreferencesPayload = @"preferences/records.plist";
 static NSUInteger const MaximumPlistSize = 64 * 1024 * 1024;
 static NSUInteger const MaximumPayloadSize = 16 * 1024 * 1024;
+static NSTimeInterval const BackupStopSettleDuration = 2.0;
 
 static BOOL FailCode(NSError **error, NSString *machineCode, NSString *message) {
     if (error) *error = [NSError errorWithDomain:SHDWAppStateErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey: message,@"errorCode":machineCode}];
@@ -489,9 +490,9 @@ static int RotationOpen(int parent, NSString *name);
 - (void)event:(NSString *)phase stage:(NSString *)stage { if (self.progressHandler) self.progressHandler(@{ @"phase": phase, @"stage": stage }); }
 - (BOOL)stopAndSettleTarget:(NSDictionary *)target error:(NSError **)error {
     if ([self.backend respondsToSelector:@selector(stopTarget:settleFor:error:)])
-        return [self.backend stopTarget:target settleFor:3.0 error:error];
+        return [self.backend stopTarget:target settleFor:BackupStopSettleDuration error:error];
     return [self.backend stopTarget:target error:error] &&
-           [self.backend waitForStoppedTarget:target duration:3.0 error:error];
+           [self.backend waitForStoppedTarget:target duration:BackupStopSettleDuration error:error];
 }
 - (SHDWStateProgress)archiveProgressForPhase:(NSString *)phase {
     return ^(NSDictionary *event) {
@@ -1351,7 +1352,7 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
             [self event:@"restore" stage:@"stop"];
             if (![self.backend stopTarget:target error:error] || ![self guard:context directory:directory refresh:YES error:error] || ![self.backend validateKeychain:payloads[@"keychain"] target:target error:error] || ![self.backend validateFingerprint:payloads[@"fingerprint"] target:target error:error] || ![self.backend validatePreferences:payloads[@"preferences"] target:target error:error]) return nil;
             if ((!saveCurrent || finalizing) &&
-                (![self.backend waitForStoppedTarget:target duration:3.0 error:error] ||
+                (![self.backend waitForStoppedTarget:target duration:BackupStopSettleDuration error:error] ||
                  ![self guard:context directory:directory refresh:YES error:error])) return nil;
             CollectAbandonedSnapshots(directory.fd);
             if (finalizing) {

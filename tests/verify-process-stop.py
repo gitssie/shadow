@@ -77,6 +77,8 @@ static Class ProcessClass(NSString *name) {
     return NSClassFromString(name);
 }
 static void Tick(void) {
+    if (now >= 0.7 && [processes[@200][@"home"] isEqual:@"/data/target"] &&
+        (!processes[@200][@"exit"] || [processes[@200][@"exit"] doubleValue] > 0.7)) lateWrite=YES;
     for (NSNumber *pid in [processes.allKeys copy]) {
         NSDictionary *p=processes[pid];
         if (p[@"exit"] && [p[@"exit"] doubleValue] <= now) [processes removeObjectForKey:pid];
@@ -87,8 +89,7 @@ static void Tick(void) {
     if (reused && now >= 0.2 && processes[@200]) {
         processes[@200]=[@{@"path":@"/other/tool",@"home":@"/other",@"start":@2} mutableCopy];
     }
-    if(reuseDuringIdentityGap&&now>=0.2&&processes[@100]) { processes[@100]=[@{@"path":@"/other/tool",@"home":@"/other",@"start":@2,@"bundleID":@"other.app",@"identityUnknownUntil":@0.4} mutableCopy];reuseDuringIdentityGap=NO; }
-    if (now >= 0.7 && processes[@200] && [processes[@200][@"home"] isEqual:@"/data/target"]) lateWrite=YES;
+    if(reuseDuringIdentityGap&&now>=0.2&&processes[@100]) { processes[@100]=[@{@"path":@"/other/tool",@"home":@"/other",@"start":@2,@"bundleID":@"other.app",@"identityUnknownUntil":@0.9} mutableCopy];reuseDuringIdentityGap=NO; }
 }
 static int List(void *out,int size) { Tick();NSArray *ids=processes.allKeys;if (!out) return (int)ids.count;Require(size >= (int)(ids.count*sizeof(pid_t)),@"fixture buffer");pid_t *p=out;for (NSUInteger i=0;i<ids.count;i++)p[i]=[ids[i] intValue];return (int)ids.count; }
 static int PathForPID(int pid,void *out,uint32_t size) { Tick();[pathReads addObject:@(pid)];if((unreadable&&pid==100)||[processes[@(pid)][@"unreadable"] boolValue]){errno=ENOENT;return 0;}NSString *p=processes[@(pid)][@"path"];if(!p)return 0;strlcpy(out,p.UTF8String,size);return (int)p.length; }
@@ -139,7 +140,7 @@ static int Sysctl(int *m,u_int count,void *out,size_t *size,void *input,size_t i
 - (id)bundle { FixtureProcessBundle *bundle=[FixtureProcessBundle new];bundle.identifier=self.hostBundleID;return bundle; }
 @end
 static int Kill(pid_t pid,int signal) { Tick();if(!processes[@(pid)]){errno=ESRCH;return -1;}if(!signal)return 0;Require(signal==SIGTERM,@"unsafe termination signal");[signals addObject:@(pid)];if(exitIdentityGap&&pid==100){processes[@100][@"identityUnknownUntil"]=@(now+0.4);processes[@100][@"exit"]=@(now+0.6);return 0;}if(persistentIdentityGap&&pid==100){processes[@100][@"identityUnknownForever"]=@YES;return 0;}if(reuseOwnedWebKit&&pid==200){reuseOwnedWebKit=NO;processes[@200][@"start"]=@2;return 0;}if(!(stuck&&pid==200))processes[@(pid)][@"exit"]=@(now+0.2);return 0; }
-static int Sleep(useconds_t delay) { now+=delay/1000000.0;Tick();return 0; }
+static int Sleep(useconds_t delay) { Require(delay==500000,@"process checks must use 500 ms intervals");now+=delay/1000000.0;Tick();return 0; }
 static char *Realpath(const char *path,char *out) { for(NSDictionary *p in processes.allValues)if([p[@"badCanonical"] boolValue]&&[p[@"path"] isEqual:@(path)]){errno=ENOENT;return NULL;}strlcpy(out,path,PATH_MAX);return out; }
 static NSDictionary *Fixture(BOOL natural) {
     respawnDuringQuiet=NO;
@@ -161,14 +162,14 @@ int main(void) { @autoreleasepool {
     Require(!respawnDuringQuiet&&[signals isEqual:@[@100,@100]]&&now>=1.9,@"reappearing target did not restart one-second quiet window");Unrelated();
     quietTarget=Fixture(YES);[processes removeObjectForKey:@200];respawnDuringQuiet=YES;
     __block NSUInteger authorityChecks=0;
-    StopAndSettle(quietTarget,3.0,^{ authorityChecks++; });
-    Require(!respawnDuringQuiet&&[signals isEqual:@[@100,@100]]&&now>=3.9&&now<4.2&&authorityChecks>=30,
-            @"combined stop did not wait for one three-second window after a respawn");Unrelated();
+    StopAndSettle(quietTarget,2.0,^{ authorityChecks++; });
+    Require(!respawnDuringQuiet&&[signals isEqual:@[@100,@100]]&&now==3.5&&authorityChecks==9,
+            @"combined stop did not wait for one two-second window after a respawn");Unrelated();
     quietTarget=Fixture(YES);[processes removeObjectForKey:@200];
     BOOL lostAuthority=NO;
-    @try { StopAndSettle(quietTarget,3.0,^{ Require(now<0.7,@"authority lost"); }); }
+    @try { StopAndSettle(quietTarget,2.0,^{ Require(now<0.7,@"authority lost"); }); }
     @catch(NSException *e) { lostAuthority=[e.reason isEqual:@"authority lost"]; }
-    Require(lostAuthority&&now<1.0,@"combined stop ignored authority loss during its quiet window");
+    Require(lostAuthority&&now==1.0,@"combined stop ignored authority loss during its quiet window");
     NSDictionary *target=Fixture(YES);Require(!TargetStopped(target),@"live target accepted");NSDictionary *result=Stop(target);Require(TargetStopped(target),@"stopped target rejected");
     Require(lateWrite&&now>=1.3&&[result[@"webKitProcesses"] intValue]==1,@"did not wait for late writer");
     Require([signals isEqual:@[@100]],@"natural WebKit exit interrupted");Unrelated();

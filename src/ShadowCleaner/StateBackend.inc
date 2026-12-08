@@ -236,7 +236,7 @@ static void RequireStateTargetAuthority(NSDictionary *authority) {
             if (![self assertStopped:target error:error]) return NO;
             NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
             if (remaining <= 0) return YES;
-            [NSThread sleepForTimeInterval:MIN(0.25, remaining)];
+            [NSThread sleepForTimeInterval:MIN(0.5, remaining)];
         }
     } @catch (NSException *exception) { return StateFailure(error, exception); }
 }

@@ -131,7 +131,7 @@ static NSError *Problem(NSString *message) { return [NSError errorWithDomain:@"f
 - (BOOL)stopTarget:(NSDictionary *)target error:(NSError **)error { (void)target;(void)error;[self.calls addObject:@"stop"];self.stopped=YES;return YES; }
 - (BOOL)assertStopped:(NSDictionary *)target error:(NSError **)error { (void)target;[self.calls addObject:@"assert"];Check(self.stopped,@"assert before stop");if(self.restarted){if(error)*error=Problem(@"target restarted");return NO;}return YES; }
 - (BOOL)waitForStoppedTarget:(NSDictionary *)target duration:(NSTimeInterval)duration error:(NSError **)error {
-    Check(duration==1 || duration==3,@"unexpected settle duration");
+    Check(duration==1 || duration==2,@"unexpected settle duration");
     [self.calls addObject:[NSString stringWithFormat:@"wait:%.0f",duration]];
     self.waitCount++;
     if(self.reappearWait==self.waitCount)Put(target[@"containers"][@"data"],@"Documents/reappeared",Bytes(@"late system write"));
@@ -648,7 +648,7 @@ static void SettleTimingTests(NSString *base) {
         Put(data,@"Library/Caches/Cache.db-shm",[NSMutableData dataWithLength:32]);
         FakeBackend *backend=TimingBackend(data);NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];Check(store!=nil,@"timing store");
         TimingCalls=backend.calls;Check([store backupBundle:BID metadata:nil error:&error]!=nil,@"timing source backup");
-        OrderedCalls(backend.calls,@[@"stop",@"wait:3",@"flush",@"capture-keychain",@"archive:capture",@"archive:captured"]);
+        OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"flush",@"capture-keychain",@"archive:capture",@"archive:captured"]);
         Check(![backend.calls containsObject:@"archive:verify-path"],@"backup repeated archive verification");
         TimingCalls=nil;backend.fingerprint=FP(B,@"current",YES);Put(data,@"Documents/value",Bytes(@"current"));Reset(backend);
         if(scenario==8)backend.reappearWait=2;
@@ -659,8 +659,8 @@ static void SettleTimingTests(NSString *base) {
         NSDictionary *reply=[store restoreBundle:BID idfv:A saveCurrent:save error:&error];TimingCalls=nil;TimingMutateRestoredCache=NO;store.progressHandler=nil;
         if(scenario<2) {
             Check(reply!=nil,[NSString stringWithFormat:@"settled restore %@",error]);
-            if(save)OrderedCalls(backend.calls,@[@"stop",@"wait:3",@"archive:captured",@"wait:1",@"stage:clear"]);
-            else OrderedCalls(backend.calls,@[@"stop",@"wait:3",@"stage:clear"]);
+            if(save)OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"archive:captured",@"wait:1",@"stage:clear"]);
+            else OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"stage:clear"]);
             OrderedCalls(backend.calls,@[@"stage:clear",@"archive:synced",@"wait:1",@"archive:restore",@"archive:restored",@"archive:synced",@"wait:1",@"restore-preferences"]);
             Check(![backend.calls containsObject:@"archive:verify"],@"restore rehashed live container files");
             Check([Get(data,@"Documents/value")isEqual:Bytes(@"source")],@"settled restore contents");
@@ -676,7 +676,7 @@ static void SettleTimingTests(NSString *base) {
                 Check([continuation writeToFile:pending atomically:NO]&&!chmod(pending.fileSystemRepresentation,0600),@"timing finalization fixture");
                 Reset(backend);TimingCalls=backend.calls;
                 Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,@"settled verify-only finalization");TimingCalls=nil;
-                OrderedCalls(backend.calls,@[@"stop",@"wait:3",@"capture-keychain"]);
+                OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"capture-keychain"]);
                 Check(![backend.calls containsObject:@"archive:verify"],@"finalization rehashed live container files");
                 Check(![backend.calls containsObject:@"archive:restore"]&&![backend.calls containsObject:@"archive:capture"],@"finalization replayed capture or restore");
             }
@@ -698,11 +698,11 @@ static void SettleTimingTests(NSString *base) {
     FakeBackend *backend=TimingBackend(data);NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];
     TimingCalls=backend.calls;
     NSDictionary *reply=[store backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;[backend.calls addObject:@"reset-callback"];backend.fingerprint=FP(B,@"reset",YES);return @{@"verified":@YES};} error:&error];TimingCalls=nil;
-    Check(reply!=nil,@"settled backup/reset");OrderedCalls(backend.calls,@[@"stop",@"wait:3",@"archive:captured",@"wait:1",@"reset-callback"]);
+    Check(reply!=nil,@"settled backup/reset");OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"archive:captured",@"wait:1",@"reset-callback"]);
     Reset(backend);backend.failWait=2;__block BOOL resetCalled=NO;TimingCalls=backend.calls;
     reply=[store backupAndResetBundle:BID expectedIDFV:B reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;resetCalled=YES;return @{@"verified":@YES};} error:&error];TimingCalls=nil;
     Check(!reply&&!resetCalled,@"failed post-backup settle still invoked reset callback");
-    OrderedCalls(backend.calls,@[@"stop",@"wait:3",@"archive:captured",@"wait:1"]);
+    OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"archive:captured",@"wait:1"]);
     Check([store recheckBundle:BID idfv:B error:&error],@"failed reset settle lost completed backup");
 
     puts("settle timing: real capture/clear/sync/restore boundaries, changed shared-memory headers, no live-file rehash, save-current/reset sequencing and interrupted/restarted waits retain recovery passed");
@@ -856,7 +856,7 @@ static ino_t FileInode(NSString *root, NSString *relative) {
 @end
 @implementation CapturedKeychainBackend
 - (BOOL)stopTarget:(NSDictionary *)target settleFor:(NSTimeInterval)duration error:(NSError **)error {
-    Check(duration == 3.0, @"combined stop requires a three-second quiet window");
+    Check(duration == 2.0, @"combined stop requires a two-second quiet window");
     [self.calls addObject:@"combined-stop"];
     return [super stopTarget:target error:error] && [self assertStopped:target error:error];
 }
@@ -945,15 +945,17 @@ static void DirectoryRotationTests(NSString *base) {
           ![error.userInfo[@"stateMayBePartial"] boolValue] && FileInode(live, @"Documents/live") == aDocs &&
           FileInode(b, @"data/containers/data/Documents/parked") == bDocs, @"unsupported outgoing permissions reached a live exchange");
     Check(!chmod(docs.fileSystemRepresentation, 0775), @"restore normal directory mode");
+    NSDictionary *originalRootTimes = HistoricalTimes(live, 1200000000);
     Reset(backend);
     __block NSUInteger steps = 0;
     store.progressHandler = ^(NSDictionary *event) {
         if ([event[@"stage"] isEqual:@"exchange"] && ++steps == 2) @throw [NSException exceptionWithName:@"Fixture" reason:@"interrupt after first exchange" userInfo:nil];
     };
     Check(![store restoreBundle:BID idfv:B saveCurrent:YES error:&error] && [error.userInfo[@"stateMayBePartial"] boolValue], [NSString stringWithFormat:@"first interrupted switch did not stay pending: %@",error]);
+    Check(![Times(live)[@"mtime"] isEqual:originalRootTimes[@"mtime"]], @"interrupted exchange did not exercise a changed root mtime");
     NSCountedSet *preExchangeCalls = [NSCountedSet setWithArray:backend.calls];
     Check([preExchangeCalls countForObject:@"combined-stop"] == 1 &&
-          [preExchangeCalls countForObject:@"wait:3"] == 0,
+          [preExchangeCalls countForObject:@"wait:2"] == 0,
           @"directory rotation added a second wait after the combined stop");
     Check([preExchangeCalls countForObject:@"capture-keychain"] == 1 &&
           [preExchangeCalls countForObject:@"validate-captured-keychain"] == 1,
@@ -974,6 +976,7 @@ static void DirectoryRotationTests(NSString *base) {
     backend.failFingerprintRestore = YES;
     Reset(backend);
     Check([store restoreBundle:BID idfv:B saveCurrent:NO error:&error] != nil, [NSString stringWithFormat:@"resume directory switch: %@",error]);
+    Check([Times(live) isEqual:originalRootTimes], @"retry did not preserve the original container root dates");
     backend.failFingerprintRestore = NO;
     Check(FileInode(live, @"Documents/parked") == bDocs && FileInode(a, @"data/containers/data/Documents/live") == aDocs &&
           FileInode(shared, leaf) == bCookie && FileInode(a, [@"data/containers/external-0000" stringByAppendingPathComponent:leaf]) == aCookie,
@@ -990,7 +993,17 @@ static void DirectoryRotationTests(NSString *base) {
           [active[@"idfv"] isEqual:B] && [active[@"size"] isEqual:@0], @"consumed active environment displayed as damaged");
     Check([store editBundle:BID idfv:B metadata:@{@"title":@"Parked again", @"note":@""} error:&error],
           @"active environment metadata could not be edited");
+    HistoricalTimes(live, 1200000100);
+    SetBirth(live, 1200000100, 987654321);
+    NSDictionary *switchBackRootTimes = Times(live);
+    Check([switchBackRootTimes[@"birthtime"] isEqual:switchBackRootTimes[@"mtime"]] &&
+          [switchBackRootTimes[@"birthtimeNsec"] longValue] > [switchBackRootTimes[@"mtimeNsec"] longValue],
+          @"expected root modification time earlier than creation within the same second");
     Check([store restoreBundle:BID idfv:A saveCurrent:YES error:&error] != nil, [NSString stringWithFormat:@"switch back: %@",error]);
+    NSDictionary *afterSwitchBack = Times(live);
+    Check(SameBirth(switchBackRootTimes, afterSwitchBack) &&
+          ![afterSwitchBack[@"mtime"] isEqual:switchBackRootTimes[@"mtime"]],
+          @"fresh switch did not prioritize creation time over an earlier modification time");
     Check(FileInode(live, @"Documents/live") == aDocs && FileInode(shared, leaf) == aCookie &&
           FileInode(b, @"data/containers/data/Documents/parked") == bDocs && [backend.preferences[@"theme"] isEqual:@"live"],
           @"repeated switching lost a previously parked environment");
@@ -1012,6 +1025,7 @@ static void DirectoryRotationTests(NSString *base) {
           ![error.userInfo[@"stateMayBePartial"] boolValue] && FileInode(live, @"Documents/live") == aDocs &&
           FileInode(shared, leaf) == aCookie, @"invalid legacy archive reached live exchange");
     Check([legacyBytes writeToFile:legacyArchive options:0 error:&error], @"repair legacy archive fixture");
+    NSDictionary *legacyRootTimes = HistoricalTimes(live, 1200000200);
     // Fail before the first exchange, after the converted directory is published.
     // Explicit recheck must work from metadata produced while extracting.
     store.progressHandler = ^(NSDictionary *event) {
@@ -1030,6 +1044,7 @@ static void DirectoryRotationTests(NSString *base) {
           [NSString stringWithFormat:@"staged tar metadata differs from extracted data: %@", error]);
     Reset(backend);
     Check([store restoreBundle:BID idfv:C saveCurrent:NO error:&error] != nil, [NSString stringWithFormat:@"mixed-format switch: %@",error]);
+    Check([Times(live) isEqual:legacyRootTimes], @"legacy conversion and restore did not preserve container root dates");
     Check([[NSCountedSet setWithArray:backend.calls] countForObject:@"stop"] == 1, @"legacy resume stopped the application twice");
     Check(![NSFileManager.defaultManager fileExistsAtPath:cookie] &&
           ![NSFileManager.defaultManager fileExistsAtPath:[legacySlot stringByAppendingPathComponent:@"data.tar.zst"]] &&

@@ -12,7 +12,7 @@
 #import "Appearance/Theme.h"
 #import <Shadow/Fingerprint.h>
 #import "../../../AppState/BackupStatus.h"
-#import "../../../../sdk/AppState/SHDWAppStateBusiness.h"
+#import "../../../../sdk/AppState/SHDWAppStateCatalogQuery.h"
 
 static NSString *const SelectedApplicationKey = @"SelectedApplicationBundleIdentifier";
 static NSString *CanonicalIDFV(NSString *value) { return [value isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:value].UUIDString : nil; }
@@ -93,7 +93,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
     if (completion) completion();
 }
 - (void)close {
-    if (self.service.running) return;
+    if (self.service.running || self.isBeingDismissed) return;
     [self notifyCompletion];
     [self dismissViewControllerAnimated:YES completion:nil];
 }
@@ -179,9 +179,19 @@ static NSString *ProgressTitle(NSDictionary *event) {
         self.saveCurrent.enabled = !self.completed && !self.sameIDFV && !self.requiresRecovery && !self.requiresCurrentBackup;
         self.status.textColor = UIColor.systemRedColor; self.status.hidden = error == nil;
         self.status.text = error.localizedDescription;
+        if (error) {
+            [self updateTitle]; [self refreshRecoveryState];
+        } else {
+            [self.action setTitle:SHDWText(@"Restore completed") forState:UIControlStateNormal];
+            self.action.symbol.image = SHDWSymbol(@"checkmark.circle", 20);
+            self.hint.hidden = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                typeof(self) self = weakSelf;
+                if (self.completed && self.presentingViewController.presentedViewController == self && !self.isBeingDismissed)
+                    [self close];
+            });
+        }
         [self requestSheetLayout]; UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, error ? error.localizedDescription : SHDWText(@"Restore completed"));
-        if (error) { [self updateTitle]; [self refreshRecoveryState]; }
-        else [self close];
     }];
 }
 @end
@@ -245,6 +255,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
 @property(nonatomic, copy) NSString *regionFilter;
 @property(nonatomic, strong) UIButton *businessFilterButton;
 @property(nonatomic, copy) NSString *businessFilter;
+@property(nonatomic) BOOL onlyWithBusinessStatus;
 @property(nonatomic, strong) NSNumber *orderedFrom;
 @property(nonatomic, strong) NSNumber *orderedTo;
 @property(nonatomic, copy) NSString *orderDateFilter;
@@ -290,9 +301,9 @@ static NSString *ProgressTitle(NSDictionary *event) {
     [self.regionButton setImage:SHDWRegionFilterSymbol(nil) forState:UIControlStateNormal]; [self.regionButton addTarget:self action:@selector(toggleRegion) forControlEvents:UIControlEventTouchUpInside];
     self.regionButton.tintColor = SHDWAccent(); self.regionButton.accessibilityLabel = SHDWText(@"Region"); self.regionButton.accessibilityIdentifier = @"backup.region.toggle";
     self.businessFilterButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.businessFilterButton setImage:SHDWSymbol(@"line.3.horizontal.decrease.circle", 16) forState:UIControlStateNormal];
     self.businessFilterButton.accessibilityLabel = SHDWText(@"Filter backups"); self.businessFilterButton.accessibilityIdentifier = @"backup.business-filter";
-    self.businessFilterButton.showsMenuAsPrimaryAction = YES; [self updateBusinessFilterMenu];
+    [self.businessFilterButton addTarget:self action:@selector(toggleBusinessStatusFilter) forControlEvents:UIControlEventTouchUpInside];
+    self.businessFilterButton.showsMenuAsPrimaryAction = NO; [self updateBusinessFilterMenu];
     UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[self.regionButton, self.businessFilterButton, self.sortButton, searchButton]]; tools.spacing = 0; tools.alignment = UIStackViewAlignmentCenter;
     for (UIButton *button in tools.arrangedSubviews) { [button.widthAnchor constraintEqualToConstant:32].active = YES; [button.heightAnchor constraintEqualToConstant:44].active = YES; }
     [tools.widthAnchor constraintEqualToConstant:128].active = YES; [tools.heightAnchor constraintEqualToConstant:44].active = YES;
@@ -313,15 +324,25 @@ static NSString *ProgressTitle(NSDictionary *event) {
     self.sortButton.accessibilityLabel = SHDWText(self.dateAscending ? @"Oldest first" : @"Newest first");
     [self loadCatalog];
 }
+- (NSString *)effectiveBusinessFilter {
+    return self.onlyWithBusinessStatus ? SHDWAppStateCatalogBusinessStatusSet : self.businessFilter;
+}
+- (void)toggleBusinessStatusFilter {
+    if (self.loading || self.working || [SHDWOperationCoordinator isRunning]) return;
+    self.onlyWithBusinessStatus = !self.onlyWithBusinessStatus;
+    [self updateBusinessFilterMenu];
+    [self loadCatalog];
+}
 - (void)updateBusinessFilterMenu {
     __weak typeof(self) weakSelf = self;
     NSMutableArray *statuses = [NSMutableArray new];
     for (NSString *status in [@[@""] arrayByAddingObjectsFromArray:SHDWAppStateBusinessStatuses()]) {
         UIAction *choice = [UIAction actionWithTitle:status.length ? SHDWBackupBusinessStatusTitle(status) : SHDWText(@"All statuses") image:nil identifier:nil handler:^(__unused UIAction *action) {
             typeof(self) self = weakSelf; if (!self || self.loading || self.working || [SHDWOperationCoordinator isRunning]) return;
+            self.onlyWithBusinessStatus = NO;
             self.businessFilter = status.length ? status : nil; [self updateBusinessFilterMenu]; [self loadCatalog];
         }];
-        choice.state = [(self.businessFilter ?: @"") isEqual:status] ? UIMenuElementStateOn : UIMenuElementStateOff; [statuses addObject:choice];
+        choice.state = !self.onlyWithBusinessStatus && [(self.businessFilter ?: @"") isEqual:status] ? UIMenuElementStateOn : UIMenuElementStateOff; [statuses addObject:choice];
     }
     NSMutableArray *dates = [NSMutableArray new];
     for (NSString *period in @[@"all", @"today", @"week"]) {
@@ -346,9 +367,14 @@ static NSString *ProgressTitle(NSDictionary *event) {
         [UIMenu menuWithTitle:SHDWText(@"Order date") children:dates],
         [UIMenu menuWithTitle:SHDWText(@"Sort backups") children:sorts]
     ]];
-    BOOL filtered = self.businessFilter.length || self.orderedFrom || self.sortByOrderDate;
+    BOOL filtered = self.effectiveBusinessFilter.length || self.orderedFrom || self.sortByOrderDate;
+    NSString *symbol = self.onlyWithBusinessStatus ? @"line.3.horizontal.decrease.circle.fill" : @"line.3.horizontal.decrease.circle";
+    [self.businessFilterButton setImage:SHDWSymbol(symbol, 16) forState:UIControlStateNormal];
     self.businessFilterButton.tintColor = filtered ? SHDWAccent() : UIColor.secondaryLabelColor;
-    self.businessFilterButton.accessibilityValue = self.businessFilter.length ? SHDWBackupBusinessStatusTitle(self.businessFilter) : SHDWText(@"All statuses");
+    self.businessFilterButton.accessibilityTraits = UIAccessibilityTraitButton |
+        (self.onlyWithBusinessStatus ? UIAccessibilityTraitSelected : 0);
+    self.businessFilterButton.accessibilityValue = self.onlyWithBusinessStatus ? nil :
+        (self.businessFilter.length ? SHDWBackupBusinessStatusTitle(self.businessFilter) : SHDWText(@"All statuses"));
 }
 - (void)updateRelativeOrderDateFilter {
     if (!self.orderDateFilter) return;
@@ -431,7 +457,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
     self.loading = YES; self.loadingMore = append; self.queryPending = NO; self.catalogFailed = NO;
     NSString *search = self.searchField.text ?: @"";
     NSString *region = self.regionFilter;
-    NSString *business = self.businessFilter;
+    NSString *business = self.effectiveBusinessFilter;
     NSNumber *orderedFrom = self.orderedFrom, *orderedTo = self.orderedTo;
     BOOL byOrder = self.sortByOrderDate, ascending = self.dateAscending;
     NSUInteger offset = append ? self.nextOffset : 0;
@@ -444,7 +470,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
         self.loading = NO; self.loadingMore = NO;
         if (self.reloadPending && !self.working && ![SHDWOperationCoordinator isRunning]) { [self reloadApplications]; return; }
         if (self.queryPending || ![search isEqualToString:self.searchField.text ?: @""] || ![(region ?: @"") isEqualToString:(self.regionFilter ?: @"")] ||
-            ![(business ?: @"") isEqualToString:self.businessFilter ?: @""] || ![(orderedFrom ?: NSNull.null) isEqual:self.orderedFrom ?: NSNull.null] ||
+            ![(business ?: @"") isEqualToString:self.effectiveBusinessFilter ?: @""] || ![(orderedFrom ?: NSNull.null) isEqual:self.orderedFrom ?: NSNull.null] ||
             ![(orderedTo ?: NSNull.null) isEqual:self.orderedTo ?: NSNull.null] || byOrder != self.sortByOrderDate || ascending != self.dateAscending) { [self loadCatalog]; return; }
         self.catalogFailed = error != nil && !append;
         if (page) {
@@ -489,7 +515,9 @@ static NSString *ProgressTitle(NSDictionary *event) {
     self.listBackground.hidden = self.visibleCatalog.count > 0;
     if (self.loading && !self.listBackground.hidden) [self.listSpinner startAnimating]; else [self.listSpinner stopAnimating];
     self.emptyIcon.hidden = self.loading || self.catalogFailed || self.visibleCatalog.count > 0;
-    self.emptyIcon.accessibilityLabel = SHDWText(self.searchField.text.length ? @"No matching backups" : @"No backups yet");
+    BOOL filtered = self.searchField.text.length || self.regionFilter.length ||
+        self.effectiveBusinessFilter.length || self.orderedFrom || self.orderedTo;
+    self.emptyIcon.accessibilityLabel = SHDWText(filtered ? @"No matching backups" : @"No backups yet");
 }
 - (void)activityChanged { if (self.reloadPending && !self.loading && !self.working && ![SHDWOperationCoordinator isRunning]) [self reloadApplications]; else if (self.queryPending && !self.loading && !self.working && ![SHDWOperationCoordinator isRunning]) [self loadCatalog]; else [self updateControls]; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { (void)tableView; (void)section; return self.visibleCatalog.count; }
@@ -532,12 +560,28 @@ static NSString *ProgressTitle(NSDictionary *event) {
     UIImageView *fingerprint = [[UIImageView alloc] initWithImage:SHDWSymbol(@"touchid", 12)]; fingerprint.tintColor = [SHDWAccent() colorWithAlphaComponent:0.65]; fingerprint.contentMode = UIViewContentModeScaleAspectFit;
     UILabel *digest = [UILabel new]; digest.text = Abbreviate(item[@"digest"]); digest.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular]; digest.textColor = UIColor.secondaryLabelColor;
     [digest setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    UILabel *detail = [UILabel new]; detail.font = [UIFont systemFontOfSize:10]; detail.textColor = UIColor.secondaryLabelColor; detail.textAlignment = NSTextAlignmentRight; detail.text = [NSString stringWithFormat:@"%@ · %@", BackupDate(item[@"date"]), [NSByteCountFormatter stringFromByteCount:[item[@"size"] longLongValue] countStyle:NSByteCountFormatterCountStyleFile]];
+    UILabel *detail = [UILabel new]; detail.font = [UIFont systemFontOfSize:10]; detail.textColor = UIColor.secondaryLabelColor; detail.textAlignment = NSTextAlignmentRight;
+    NSString *backupDate = BackupDate(item[@"date"]);
+    BOOL activeWithoutBackup = [item[@"activeWithoutBackup"] boolValue];
+    BOOL unavailable = [item[@"unavailable"] boolValue];
     NSString *workflow = [@[SHDWBackupStatusBackedUp, SHDWBackupStatusRestored,
         SHDWBackupStatusResetting, SHDWBackupStatusResetCompleted] containsObject:item[@"status"] ?: @""] ? nil : SHDWBackupStatusTitle(item[@"status"]);
-    if (workflow.length) { detail.numberOfLines = 2; detail.text = [NSString stringWithFormat:@"%@\n%@", workflow, detail.text]; }
-    if ([item[@"activeWithoutBackup"] boolValue]) detail.text = nil;
-    if ([item[@"unavailable"] boolValue]) { detail.text = SHDWText(@"Backup unavailable"); detail.textColor = UIColor.systemRedColor; }
+    UIImageView *storageIcon = [[UIImageView alloc] initWithImage:SHDWSymbol(@"externaldrive", 10)];
+    storageIcon.tintColor = SHDWAccent();
+    storageIcon.contentMode = UIViewContentModeScaleAspectFit;
+    storageIcon.hidden = !activeWithoutBackup || unavailable;
+    UIStackView *details = [[UIStackView alloc] initWithArrangedSubviews:@[storageIcon, detail]];
+    details.spacing = 4;
+    details.alignment = UIStackViewAlignmentCenter;
+    if (unavailable) {
+        detail.text = SHDWText(@"Backup unavailable"); detail.textColor = UIColor.systemRedColor;
+    } else if (activeWithoutBackup) {
+        detail.text = [item[@"date"] isKindOfClass:NSDate.class] ? backupDate : nil;
+    } else {
+        NSString *size = [NSByteCountFormatter stringFromByteCount:[item[@"size"] longLongValue] countStyle:NSByteCountFormatterCountStyleFile];
+        detail.text = [NSString stringWithFormat:@"%@ · %@", backupDate, size];
+        if (workflow.length) { detail.numberOfLines = 2; detail.text = [NSString stringWithFormat:@"%@\n%@", workflow, detail.text]; }
+    }
     NSString *businessStatus = item[@"businessStatus"] ?: @"unset";
     BOOL hasBusinessStatus = ![businessStatus isEqual:@"unset"];
     NSString *businessTitle = hasBusinessStatus ? SHDWBackupBusinessStatusTitle(businessStatus) : @"";
@@ -558,8 +602,8 @@ static NSString *ProgressTitle(NSDictionary *event) {
     UILabel *ordered = [UILabel new]; ordered.text = hasOrderDate ? BackupDate(item[@"orderedAt"]) : @""; ordered.font = [UIFont monospacedDigitSystemFontOfSize:8 weight:UIFontWeightRegular]; ordered.textColor = UIColor.secondaryLabelColor; ordered.textAlignment = NSTextAlignmentRight;
     ordered.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", SHDWText(@"Order date"), ordered.text]; ordered.accessibilityIdentifier = [@"backup.ordered-at." stringByAppendingString:item[@"idfv"]];
     UIButton *more = [UIButton buttonWithType:UIButtonTypeSystem]; [more setImage:SHDWSymbol(@"ellipsis", 17) forState:UIControlStateNormal]; more.tintColor = SHDWInk(); more.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", item[@"title"], SHDWText(@"Backup actions")]; more.accessibilityIdentifier = [@"backup.actions." stringByAppendingString:item[@"idfv"]]; [more addTarget:self action:@selector(showActions:) forControlEvents:UIControlEventTouchUpInside];
-    for (UIView *view in @[name, fingerprint, digest, detail, ordered, business, more]) { view.translatesAutoresizingMaskIntoConstraints = NO; [cell.contentView addSubview:view]; }
-    [NSLayoutConstraint activateConstraints:@[[name.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [name.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10], [name.trailingAnchor constraintEqualToAnchor:ordered.leadingAnchor constant:-6], [business.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [business.widthAnchor constraintEqualToConstant:businessWidth], [business.heightAnchor constraintEqualToConstant:16], [business.trailingAnchor constraintEqualToAnchor:more.leadingAnchor constant:-2], [ordered.widthAnchor constraintEqualToConstant:hasOrderDate ? 56 : 0], [ordered.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [ordered.trailingAnchor constraintEqualToAnchor:business.leadingAnchor constant:hasOrderDate ? -6 : 0], [owner.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [owner.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.leadingAnchor constraintEqualToAnchor:regionAnchor.trailingAnchor constant:6], [fingerprint.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.widthAnchor constraintEqualToConstant:12], [fingerprint.heightAnchor constraintEqualToConstant:12], [digest.leadingAnchor constraintEqualToAnchor:fingerprint.trailingAnchor constant:6], [digest.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:5], [detail.leadingAnchor constraintGreaterThanOrEqualToAnchor:digest.trailingAnchor constant:8], [detail.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16], [detail.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [more.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-6], [more.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor], [more.widthAnchor constraintEqualToConstant:44], [more.heightAnchor constraintEqualToConstant:32]]]; cell.accessibilityIdentifier = [@"backup.snapshot." stringByAppendingString:item[@"idfv"]]; return cell;
+    for (UIView *view in @[name, fingerprint, digest, details, ordered, business, more]) { view.translatesAutoresizingMaskIntoConstraints = NO; [cell.contentView addSubview:view]; }
+    [NSLayoutConstraint activateConstraints:@[[name.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [name.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10], [name.trailingAnchor constraintEqualToAnchor:ordered.leadingAnchor constant:-6], [business.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [business.widthAnchor constraintEqualToConstant:businessWidth], [business.heightAnchor constraintEqualToConstant:16], [business.trailingAnchor constraintEqualToAnchor:more.leadingAnchor constant:-2], [ordered.widthAnchor constraintEqualToConstant:hasOrderDate ? 56 : 0], [ordered.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [ordered.trailingAnchor constraintEqualToAnchor:business.leadingAnchor constant:hasOrderDate ? -6 : 0], [owner.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [owner.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.leadingAnchor constraintEqualToAnchor:regionAnchor.trailingAnchor constant:6], [fingerprint.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.widthAnchor constraintEqualToConstant:12], [fingerprint.heightAnchor constraintEqualToConstant:12], [digest.leadingAnchor constraintEqualToAnchor:fingerprint.trailingAnchor constant:6], [digest.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:5], [details.leadingAnchor constraintGreaterThanOrEqualToAnchor:digest.trailingAnchor constant:8], [details.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16], [details.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [more.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-6], [more.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor], [more.widthAnchor constraintEqualToConstant:44], [more.heightAnchor constraintEqualToConstant:32]]]; cell.accessibilityIdentifier = [@"backup.snapshot." stringByAppendingString:item[@"idfv"]]; return cell;
 }
 - (void)applyUpdatedSnapshot:(NSDictionary *)snapshot {
     NSMutableArray *items = [self.catalog mutableCopy];

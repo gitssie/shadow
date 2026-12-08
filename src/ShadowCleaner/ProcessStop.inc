@@ -295,7 +295,7 @@ static NSDictionary *StopAndSettle(NSDictionary *target, double quietDuration, v
             if (MonotonicSeconds() - quietSince >= quietDuration)
                 return @{@"applicationProcesses":@(apps), @"webKitProcesses":@(web), @"waitSeconds":@(MonotonicSeconds() - started)};
         } else quietSince = 0;
-        usleep(100000);
+        usleep(500000);
     }
     Fail(@"Application or WebKit processes did not exit; no application data was cleared"); return nil;
 }

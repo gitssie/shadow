@@ -85,9 +85,10 @@
         self.currentIDFV = result[@"currentIDFV"];
         self.restorePending = [result[@"restorePending"] boolValue];
         self.canDiscard = result && !error && (self.currentIDFV.length ? ![result[@"currentSnapshot"] count] : !profile.count);
-        NSError *visibleError = self.operationError ?: error;
-        if (visibleError) { self.message.textColor = UIColor.systemRedColor; self.message.text = visibleError.localizedDescription; }
-        else { self.message.textColor = UIColor.secondaryLabelColor; self.message.text = SHDWText(self.restorePending ? @"Retry the interrupted restore without backing up partial data." : @"Cleaning removes current app data. Back up first to keep it."); }
+        if (!self.operationError) {
+            if (error) { self.message.textColor = UIColor.systemRedColor; self.message.text = error.localizedDescription; }
+            else { self.message.textColor = UIColor.secondaryLabelColor; self.message.text = SHDWText(self.restorePending ? @"Retry the interrupted restore without backing up partial data." : @"Cleaning removes current app data. Back up first to keep it."); }
+        }
         [self updateControls]; [self.presentationController.containerView setNeedsLayout];
     }];
 }
@@ -95,16 +96,20 @@
     _working = working; self.modalInPresentation = working || self.cleanupCompleted; self.closeButton.enabled = !working; [self updateControls];
     self.closeButton.alpha = working ? 0.45 : 1;
     self.actionIcon.hidden = working || self.operationError != nil;
-    [self setActionLabel:self.cleanupCompleted ? @"Done" : @"Backup and clean"];
+    self.actionTitle.hidden = self.cleanupCompleted;
+    [self setActionLabel:self.cleanupCompleted ? @"Backup and cleanup complete" : (self.operationError ? @"Try again" : @"Backup and clean")];
 }
 - (void)setActionLabel:(NSString *)title {
     self.actionTitle.text = SHDWText(title);
     self.action.accessibilityLabel = self.actionTitle.text;
 }
-- (void)showProgressStep:(NSString *)step {
-    NSUInteger next = [self.progressRows indexOfObjectPassingTest:^BOOL(SHDWCleanupRow *row, NSUInteger index, BOOL *stop) {
+- (NSUInteger)indexForProgressStep:(NSString *)step {
+    return [self.progressRows indexOfObjectPassingTest:^BOOL(SHDWCleanupRow *row, NSUInteger index, BOOL *stop) {
         (void)index; (void)stop; return [row.step isEqual:step];
     }];
+}
+- (void)showProgressStep:(NSString *)step {
+    NSUInteger next = [self indexForProgressStep:step];
     if (next == NSNotFound || (self.activeProgressIndex != NSNotFound && next <= self.activeProgressIndex)) return;
     if (self.activeProgressIndex != NSNotFound)
         [self.progressRows[self.activeProgressIndex] showState:@"completed" message:nil];
@@ -137,21 +142,38 @@
         self.cleanupCompleted = error == nil;
         self.operationError = error;
         self.working = NO;
-        self.message.hidden = NO;
         if (error) {
-            if (self.activeProgressIndex != NSNotFound)
-                [self.progressRows[self.activeProgressIndex] showState:@"failed" message:nil];
-            [self refreshCatalog]; self.message.textColor = UIColor.systemRedColor; self.message.text = error.localizedDescription;
-            [self requestSheetLayout]; UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, error.localizedDescription);
-        }
-        else {
+            NSString *step = error.userInfo[@"step"];
+            NSUInteger index = [self indexForProgressStep:step];
+            if (index == NSNotFound) index = self.activeProgressIndex;
+            if (self.activeProgressIndex != NSNotFound && index > self.activeProgressIndex)
+                [self.progressRows[self.activeProgressIndex] showState:@"completed" message:nil];
+            SHDWCleanupRow *failedRow = index == NSNotFound ? nil : self.progressRows[index];
+            if (failedRow) {
+                [failedRow showState:@"failed" message:error.localizedDescription];
+            } else {
+                self.progressCard.hidden = YES;
+                self.message.hidden = NO;
+                self.message.textColor = UIColor.systemRedColor;
+                self.message.text = error.localizedDescription;
+            }
+            [self refreshCatalog];
+            [self requestSheetLayout];
+            [self.presentationController.containerView layoutIfNeeded];
+            [self scrollToView:failedRow ?: self.message animated:!UIAccessibilityIsReduceMotionEnabled()];
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, error.localizedDescription);
+        } else {
             for (SHDWCleanupRow *row in self.progressRows) [row showState:@"completed" message:nil];
             self.actionIcon.image = SHDWSymbol(@"checkmark.circle", 20);
-            self.message.text = SHDWText(@"Backup and cleanup complete");
             [self requestSheetLayout];
             [self.presentationController.containerView layoutIfNeeded];
             [self scrollToView:self.action animated:NO];
-            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, self.message.text);
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, self.action.accessibilityLabel);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                typeof(self) self = weakSelf;
+                if (self.cleanupCompleted && self.presentingViewController.presentedViewController == self && !self.isBeingDismissed)
+                    [self close];
+            });
         }
     }];
 }

@@ -105,6 +105,11 @@ int main(int argc,char **argv){@autoreleasepool{
  assert(([index setBusiness:@{@"businessStatus":@"shipped",@"businessNote":@"",@"orderedAt":[NSDate dateWithTimeIntervalSince1970:200.75]} bundle:@"app.one" idfv:@"B" error:NULL]));
  NSDictionary *salePage=[index queryBundle:@"app.one" query:@{@"businessStatus":@"ordered"} currentIDFV:nil error:&error];
  assert([salePage[@"total"]intValue]==1&&[salePage[@"items"][0][@"idfv"]isEqual:@"A"]);
+ NSDictionary *setPage=[index queryBundle:@"app.one" query:@{@"businessStatus":@"set",@"region":@"FR",@"limit":@1} currentIDFV:@"C" error:&error];
+ assert([setPage[@"total"]intValue]==2&&[setPage[@"hasMore"]boolValue]&&[setPage[@"items"][0][@"idfv"]isEqual:@"B"]);
+ setPage=[index queryBundle:@"app.one" query:@{@"businessStatus":@"set",@"limit":@1,@"offset":setPage[@"nextOffset"]} currentIDFV:@"C" error:&error];
+ assert([setPage[@"total"]intValue]==2&&![setPage[@"hasMore"]boolValue]&&[setPage[@"items"][0][@"idfv"]isEqual:@"A"]);
+ assert((![index setBusiness:@{@"businessStatus":@"set",@"businessNote":@""} bundle:@"app.one" idfv:@"A" error:NULL]));
  salePage=[index queryBundle:@"app.one" query:@{@"search":@"Dispatch only"} currentIDFV:nil error:&error];assert([salePage[@"total"]intValue]==1);
  salePage=[index queryBundle:@"app.one" query:@{@"orderedFrom":@100.125,@"orderedTo":@200.75} currentIDFV:nil error:&error];assert([salePage[@"total"]intValue]==1&&[salePage[@"items"][0][@"idfv"]isEqual:@"A"]);
  for(NSString *order in @[@"asc",@"desc"]){

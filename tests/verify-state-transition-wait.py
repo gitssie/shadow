@@ -106,7 +106,7 @@ static void Run(NSString *name, NSTimeInterval duration, NSTimeInterval restartA
         Check([error.domain isEqual:restartAt >= 0 ? @"fixture-restart" : @"fixture-authority"],@"native wait lost the actual failure");
         NSTimeInterval injected=restartAt >= 0 ? restartAt : authorityAt;
         Check(elapsed >= injected,@"failure reported before its injection");
-        // The native implementation checks in <=250ms steps; permit host
+        // The native implementation checks in <=500ms steps; permit host
         // scheduler noise, while rejecting a full-duration sleep before checks.
         Check(elapsed < 1.0 && elapsed < duration,@"wait did not fail promptly after restart/authority loss");
         if (injected > 0) Check(backend.stoppedChecks > 0 && AuthorityChecks > 1,@"no valid initial interval before injected failure");
@@ -114,13 +114,13 @@ static void Run(NSString *name, NSTimeInterval duration, NSTimeInterval restartA
     printf("PASS %s: %.3fs, process checks=%lu, authority checks=%lu\n",name.UTF8String,elapsed,(unsigned long)backend.stoppedChecks,(unsigned long)AuthorityChecks);
 }
 int main(void) { @autoreleasepool {
-    Run(@"minimum stop settle",3.0,-1,-1);
+    Run(@"minimum stop settle",2.0,-1,-1);
     Run(@"minimum transition settle",1.0,-1,-1);
-    Run(@"restart during stop settle",3.0,.1,-1);
+    Run(@"restart during stop settle",2.0,.1,-1);
     Run(@"restart during transition settle",1.0,.1,-1);
-    Run(@"authority loss during settle",3.0,-1,.1);
-    Run(@"already restarted",3.0,0,-1);
-    Run(@"authority already lost",3.0,-1,0);
+    Run(@"authority loss during settle",2.0,-1,.1);
+    Run(@"already restarted",2.0,0,-1);
+    Run(@"authority already lost",2.0,-1,0);
     return 0;
 } }
 '''
