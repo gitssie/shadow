@@ -6,7 +6,7 @@
 static inline NSArray<NSString *> *SHDWAppStateBusinessStatuses(void) {
   return @[
     @"unset", @"listing", @"listed", @"ordered", @"printed", @"shipped",
-    @"awaiting_inspection", @"withdrawing", @"completed", @"dead"
+    @"awaiting_inspection", @"withdrawing", @"completed", @"item_verification", @"dead"
   ];
 }
 

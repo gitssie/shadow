@@ -79,6 +79,28 @@
     UIFont *font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1] scaledFontForFont:[UIFont systemFontOfSize:12]];
     UILabel *text = [UILabel new]; text.font = font; text.adjustsFontForContentSizeCategory = YES; text.numberOfLines = 0;
     NSString *value = field[@"value"];
+    if ([field[@"selectable"] boolValue]) {
+        text.text = [field[@"label"] stringByAppendingString:@":"];
+        text.textColor = UIColor.secondaryLabelColor;
+
+        UITextView *note = [UITextView new];
+        note.text = value;
+        note.font = font;
+        note.adjustsFontForContentSizeCategory = YES;
+        note.textColor = SHDWInk();
+        note.tintColor = SHDWAccent();
+        note.backgroundColor = UIColor.clearColor;
+        note.editable = NO;
+        note.selectable = YES;
+        note.scrollEnabled = NO;
+        note.textContainerInset = UIEdgeInsetsZero;
+        note.textContainer.lineFragmentPadding = 0;
+
+        UIStackView *column = [[UIStackView alloc] initWithArrangedSubviews:@[text, note]];
+        column.axis = UILayoutConstraintAxisVertical;
+        column.spacing = 3;
+        return column;
+    }
     BOOL name = field[@"owner"] != nil;
     NSString *prefix = name ? @"" : [NSString stringWithFormat:@"%@: ", field[@"label"]];
     NSMutableAttributedString *content = [[NSMutableAttributedString alloc] initWithString:prefix attributes:@{NSForegroundColorAttributeName:UIColor.secondaryLabelColor}];

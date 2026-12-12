@@ -78,6 +78,7 @@ static NSArray<NSString *> *EditableBusinessStatuses(void) {
             [button.heightAnchor constraintGreaterThanOrEqualToConstant:32].active = YES;
             [choices addArrangedSubview:button]; [self.statusButtons addObject:button];
         }
+        while (choices.arrangedSubviews.count < 3) [choices addArrangedSubview:[UIView new]];
         [card addArrangedSubview:choices];
     }
     UILabel *dateLabel = [self fieldLabel:@"Order date"];

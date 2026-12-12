@@ -2,6 +2,7 @@
 #import "Services/IPSwitchService.h"
 #import "Services/IPSwitchConfiguration.h"
 #import "Services/OperationCoordinator.h"
+#import "Screens/Settings/SettingsViewController.h"
 #import "Appearance/Theme.h"
 #include <arpa/inet.h>
 #include <string.h>
@@ -34,6 +35,12 @@ static BOOL IPChanged(NSString *before, NSString *current) {
 @property(nonatomic) BOOL attemptedSwitch;
 @end
 @implementation SHDWIPSwitchDialogViewController
++ (void)presentFromViewController:(UIViewController *)controller {
+    if ([SHDWOperationCoordinator isRunning] || SHDWIPSwitchService.sharedService.running) return;
+    NSArray *entries = SHDWIPSwitchConfiguration.configurations;
+    if (!entries.count) { [controller.navigationController pushViewController:[SHDWIPSwitchSettingsViewController new] animated:YES]; return; }
+    [controller presentViewController:[[self alloc] initWithEntries:entries] animated:YES completion:nil];
+}
 - (instancetype)initWithEntries:(NSArray<NSDictionary<NSString *,NSString *> *> *)entries {
     if ((self = [super init])) { _entries = [entries copy]; _entry = _entries.firstObject; } return self;
 }

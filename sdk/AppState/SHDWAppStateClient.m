@@ -22,7 +22,20 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
 @property(nonatomic, copy) NSString *helperPath;
 - (BOOL)validateHelperAtPath:(NSString *)path error:(NSError **)error;
 @end
+@interface SHDWAppStateCookieJar ()
+@property(nonatomic, strong) SHDWAppStateClient *client;
+@property(nonatomic, copy) NSString *bundleIdentifier;
+@property(nonatomic, copy) NSString *idfv;
+@end
 @implementation SHDWAppStateClient
+- (SHDWAppStateCookieJar *)cookieJarForBundleIdentifier:(NSString *)bundleIdentifier idfv:(NSString *)idfv {
+    SHDWAppStateCookieJar *jar = [SHDWAppStateCookieJar new];
+    jar.client = self;
+    jar.requester = @"phone";
+    jar.bundleIdentifier = bundleIdentifier;
+    jar.idfv = idfv;
+    return jar;
+}
 - (instancetype)initWithHelperPath:(NSString *)helperPath {
     if ((self = [super init])) { _helperPath = [helperPath copy]; _timeout = 30 * 60; }
     return self;
@@ -37,8 +50,8 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
 }
 - (id)invokeAction:(NSString *)action bundleIdentifier:(NSString *)bundleIdentifier request:(NSDictionary *)request progress:(SHDWAppStateClientProgress)progress error:(NSError **)error {
     if (error) *error = nil;
-    BOOL external = [@[@"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership"] containsObject:action];
-    NSArray *allowed = @[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck", @"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership"];
+    BOOL external = [@[@"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership", @"cookieGet", @"cookieSet"] containsObject:action];
+    NSArray *allowed = @[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck", @"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership", @"cookieGet", @"cookieSet"];
     if (![allowed containsObject:action] || ![bundleIdentifier isKindOfClass:NSString.class] || !bundleIdentifier.length ||
         [bundleIdentifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"] invertedSet]].location != NSNotFound ||
         ![request isKindOfClass:NSDictionary.class] || !isfinite(self.timeout) || self.timeout <= 0) {
@@ -57,7 +70,7 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
         if (reason) { if (error) *error = BackupError(2, reason, NO); return nil; }
     }
     NSUInteger frameLimit = external ? 130 * 1024 * 1024 : MaximumFrame;
-    BOOL useInput = [action isEqual:@"importState"];
+    BOOL useInput = [@[@"importState", @"cookieGet", @"cookieSet"] containsObject:action];
     NSString *path = [self helperPath];
     if (![self validateHelperAtPath:path error:error]) return nil;
     if (![NSPropertyListSerialization propertyList:request isValidForFormat:NSPropertyListBinaryFormat_v1_0]) {
@@ -148,7 +161,7 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
     if (invalid || !exited) { kill(-child, SIGKILL); kill(child, SIGKILL); }
     if (!exited) while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     BOOL partial = [@[@"restore",@"backupAndReset",@"discardAndReset"] containsObject:action];
-    BOOL mutating=[@[@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"edit",@"editBusiness", @"setDeleteLocked",@"delete",@"externalEdit",@"externalDelete",@"importState",@"externalClaim",@"externalRelease"] containsObject:action];
+    BOOL mutating=[@[@"cookieSet", @"backup",@"backupAndReset",@"discardAndReset",@"restore",@"edit",@"editBusiness", @"setDeleteLocked",@"delete",@"externalEdit",@"externalDelete",@"importState",@"externalClaim",@"externalRelease"] containsObject:action];
     if (invalid || buffer.length || !terminal) {
         if (error) { *error = BackupError(4, @"The backup operation was interrupted. Check its status before trying again.", partial); if (mutating) *error = UnknownError(*error); }
         return nil;
@@ -183,5 +196,26 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
         return nil;
     }
     return result;
+}
+@end
+
+
+@implementation SHDWAppStateCookieJar
+- (NSDictionary *)invoke:(NSString *)action URL:(NSURL *)url headers:(NSArray *)headers error:(NSError **)error {
+    NSMutableDictionary *request = [@{@"idfv":self.idfv, @"url":url.absoluteString ?: @"", @"requester":self.requester} mutableCopy];
+    if (headers) request[@"setCookies"] = headers;
+    return [self.client invokeAction:action bundleIdentifier:self.bundleIdentifier request:request progress:nil error:error];
+}
+- (NSArray *)getCookies:(NSURL *)url error:(NSError **)error {
+    return [self invoke:@"cookieGet" URL:url headers:nil error:error][@"cookies"];
+}
+- (NSString *)getCookieString:(NSURL *)url error:(NSError **)error {
+    return [self invoke:@"cookieGet" URL:url headers:nil error:error][@"cookieString"];
+}
+- (BOOL)setCookie:(NSString *)header URL:(NSURL *)url error:(NSError **)error {
+    return [self setCookies:@[header] URL:url error:error];
+}
+- (BOOL)setCookies:(NSArray *)headers URL:(NSURL *)url error:(NSError **)error {
+    return [self invoke:@"cookieSet" URL:url headers:headers error:error] != nil;
 }
 @end

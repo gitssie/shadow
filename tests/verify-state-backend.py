@@ -14,6 +14,7 @@ HARNESS = r'''
 #include <sys/stat.h>
 #include <grp.h>
 #include <xlocale.h>
+static BOOL fixtureMobileStateContext;
 static int FixtureSetGroups(int count,const gid_t *groups);
 static int FixtureSetGID(gid_t group);
 #define setgroups(count,groups) FixtureSetGroups(count,groups)
@@ -25,10 +26,17 @@ static OSStatus FixtureDelete(CFDictionaryRef query);
 static OSStatus FixtureAdd(CFDictionaryRef attributes,CFTypeRef *result);
 static OSStatus FixtureUpdate(CFDictionaryRef query,CFDictionaryRef attributes);
 static void *FixtureSymbol(void *handle,const char *name);
+static CFArrayRef FixturePermissionCopy(CFStringRef identifier);
+static Boolean FixturePermissionReset(CFStringRef service, CFStringRef identifier);
+static Boolean FixturePermissionSet(CFStringRef service, CFStringRef identifier, Boolean granted);
+static void FixturePermissionStates(CFStringRef service, NSArray **allowed, NSArray **limited, NSArray **denied);
+
 static CFDictionaryRef FixturePreferencesCopy(CFArrayRef,CFStringRef,CFStringRef,CFStringRef,CFStringRef);
 static void FixturePreferencesSet(CFStringRef,CFPropertyListRef,CFStringRef,CFStringRef,CFStringRef,CFStringRef);
 static Boolean FixturePreferencesSync(CFStringRef,CFStringRef,CFStringRef,CFStringRef);
 static void FixturePreferencesFlush(CFStringRef,CFStringRef);
+static void FixturePreferenceNotification(CFNotificationCenterRef center,CFNotificationName name,const void *object,CFDictionaryRef userInfo,Boolean deliverImmediately);
+#define CFNotificationCenterPostNotification FixturePreferenceNotification
 #define SecItemCopyMatching FixtureCopy
 #define SecItemDelete FixtureDelete
 #define SecItemAdd FixtureAdd
@@ -40,7 +48,7 @@ static CFDictionaryRef FixtureExternalMultiple(CFArrayRef,CFStringRef,CFStringRe
 #define CFPreferencesCopyValue FixtureExternalCopy
 #define CFPreferencesSynchronize FixtureExternalSync
 #define CFPreferencesCopyMultiple FixtureExternalMultiple
-static NSArray *FixtureExternalPaths(void);
+static NSArray *FixtureExternalPaths(void) __attribute__((unused));
 #define SHDW_STATE_IDENTITY_PATHS() FixtureExternalPaths()
 #define SHADOW_STATE_SUPPORT 1
 #import "__CLEANER__"
@@ -48,8 +56,9 @@ static NSArray *FixtureExternalPaths(void);
 #undef lstat
 #undef setgroups
 #undef setgid
+#undef CFNotificationCenterPostNotification
 static int FixtureSetGID(gid_t group){if(group!=501||getuid()!=501||geteuid()!=501)abort();return 0;}
-static int FixtureSetGroups(int count,const gid_t *groups){if(count!=0||groups!=NULL||getuid()!=501||geteuid()!=501)abort();return 0;}
+static int FixtureSetGroups(int count,const gid_t *groups){if(count!=0||groups!=NULL||getuid()!=501||geteuid()!=501)abort();fixtureMobileStateContext=YES;return 0;}
 static NSDictionary *fixtureOwners;
 static NSString *fixtureRoot;
 static int FixtureLstat(const char *path,struct stat *value){int result=lstat(path,value);if(!result){NSString *name=[NSString stringWithUTF8String:path];NSNumber *owner=fixtureOwners[name];if(owner){if(![name hasPrefix:[fixtureRoot stringByAppendingString:@"/"]])abort();value->st_uid=(uid_t)owner.unsignedIntValue;}}return result;}
@@ -74,11 +83,73 @@ static SecAccessControlRef FixtureDecodeACL(CFAllocatorRef allocator,CFDataRef v
 // Host credential fixtures inspect only their own process; process lifecycle is
 // covered separately by verify-process-stop.py and the iOS device run.
 static int FixtureProcessList(void *buffer,int size){if(!buffer)return 1;if(size<(int)sizeof(pid_t))abort();*(pid_t *)buffer=getpid();return 1;}
-static void *FixtureSymbol(void *handle,const char *name){if(!strcmp(name,"proc_listallpids"))return (void *)FixtureProcessList;if(!strcmp(name,"_CFPreferencesCopyMultipleWithContainer"))return (void *)FixturePreferencesCopy;if(!strcmp(name,"_CFPreferencesSetValueWithContainer"))return (void *)FixturePreferencesSet;if(!strcmp(name,"_CFPreferencesSynchronizeWithContainer"))return (void *)FixturePreferencesSync;if(!strcmp(name,"_CFPreferencesFlushCachesForIdentifier"))return (void *)FixturePreferencesFlush;if(!strcmp(name,"SecAccessControlCopyData"))return (void *)FixtureCopyACL;if(!strcmp(name,"SecAccessControlCreateFromData"))return (void *)FixtureDecodeACL;return dlsym(handle,name);}
+static void *FixtureSymbol(void *handle,const char *name){if(!strcmp(name,"TCCAccessCopyInformationForBundleId"))return (void *)FixturePermissionCopy;if(!strcmp(name,"TCCAccessResetForBundleId"))return (void *)FixturePermissionReset;if(!strcmp(name,"TCCAccessSetForBundleId"))return (void *)FixturePermissionSet;if(!strcmp(name,"PSGetAuthorizationStatesForService"))return (void *)FixturePermissionStates;if(!strcmp(name,"proc_listallpids"))return (void *)FixtureProcessList;if(!strcmp(name,"_CFPreferencesCopyMultipleWithContainer"))return (void *)FixturePreferencesCopy;if(!strcmp(name,"_CFPreferencesSetValueWithContainer"))return (void *)FixturePreferencesSet;if(!strcmp(name,"_CFPreferencesSynchronizeWithContainer"))return (void *)FixturePreferencesSync;if(!strcmp(name,"_CFPreferencesFlushCachesForIdentifier"))return (void *)FixturePreferencesFlush;if(!strcmp(name,"SecAccessControlCopyData"))return (void *)FixtureCopyACL;if(!strcmp(name,"SecAccessControlCreateFromData"))return (void *)FixtureDecodeACL;return dlsym(handle,name);}
+
+
+static NSMutableDictionary *permissionDatabase;
+static NSUInteger permissionWrites;
+static BOOL permissionReadFailure, permissionWriteFailure, permissionSilentWrite;
+static CFArrayRef FixturePermissionCopy(CFStringRef identifier) {
+    if(permissionReadFailure||fixtureMobileStateContext)return NULL;
+    NSMutableArray *result=[NSMutableArray new];
+    for(NSArray *key in permissionDatabase)if([key[0]isEqual:(__bridge NSString *)identifier])
+        [result addObject:@{@"kTCCInfoService":key[1],@"kTCCInfoGranted":@([permissionDatabase[key]intValue]==2)}];
+    return CFBridgingRetain(result);
+}
+static Boolean FixturePermissionReset(CFStringRef service,CFStringRef identifier) {
+    if(fixtureMobileStateContext)return false;permissionWrites++;if(permissionWriteFailure)return false;
+    if(!permissionSilentWrite)[permissionDatabase removeObjectForKey:@[(__bridge NSString *)identifier,(__bridge NSString *)service]];
+    return true;
+}
+static Boolean FixturePermissionSet(CFStringRef service,CFStringRef identifier,Boolean granted) {
+    if(fixtureMobileStateContext)return false;permissionWrites++;if(permissionWriteFailure)return false;
+    if(!permissionDatabase)permissionDatabase=[NSMutableDictionary new];
+    if(!permissionSilentWrite)permissionDatabase[@[(__bridge NSString *)identifier,(__bridge NSString *)service]]=granted?@2:@0;
+    return true;
+}
+static void FixturePermissionStates(CFStringRef service,NSArray **allowed,NSArray **limited,NSArray **denied) {
+    NSMutableArray *a=[NSMutableArray new],*l=[NSMutableArray new],*d=[NSMutableArray new];
+    for(NSArray *key in permissionDatabase)if([key[1]isEqual:(__bridge NSString *)service]) {
+        int state=[permissionDatabase[key]intValue];[(state==3?l:(state==2?a:d)) addObject:key[0]];
+    }
+    *allowed=a;*limited=l;*denied=d;
+}
+static void PermissionTests(void) {
+    NSString *app=@"local.fixture.app",*ext=@"local.fixture.app.extension",*other=@"other.fixture.app";
+    NSDictionary *target=@{@"identifiers":@[app,ext]};
+    NSArray *camera=@[app,@"kTCCServiceCamera"],*mic=@[ext,@"kTCCServiceMicrophone"],*photos=@[app,@"kTCCServicePhotos"],*paste=@[app,@"kTCCServicePasteboard"],*sibling=@[other,@"kTCCServiceCamera"];
+    permissionDatabase=[@{camera:@2,mic:@0,photos:@3,paste:@0,sibling:@2}mutableCopy];permissionWrites=0;
+    NSArray *saved=StateCapturePermissions(target);
+    Check(saved.count==3&&[StatePermissionMap(saved)[photos]isEqual:@YES]&&permissionWrites==0,@"capture lost denied/extension state or failed to normalize limited photos");
+    StateRestorePermissions(saved,target,YES);
+    Check([permissionDatabase[photos]isEqual:@2]&&[permissionDatabase[paste]isEqual:@2]&&[permissionDatabase[sibling]isEqual:@2],@"restore failed to grant full photos and paste or changed sibling");
+    NSUInteger writes=permissionWrites;StateRestorePermissions(saved,target,YES);
+    Check(writes==permissionWrites,@"unchanged permission states were rewritten");
+    StateRestorePermissions(@[],target,NO);
+    Check(StateCapturePermissions(target).count==0&&[permissionDatabase[paste]isEqual:@2]&&[permissionDatabase[sibling]isEqual:@2],@"cleanup touched clipboard/sibling or left target permissions");
+    permissionDatabase[camera]=@0;StateRestorePermissions(nil,target,YES);
+    Check([permissionDatabase[camera]isEqual:@0],@"legacy restore altered existing camera choice");
+    for(id bad in @[@[@{@"identifier":other,@"service":@"kTCCServiceCamera",@"granted":@YES}],@[@{@"identifier":app,@"service":@"kTCCServicePasteboard",@"granted":@YES}],@[@{@"identifier":app,@"service":@"kTCCServiceCamera",@"granted":@1}],[saved arrayByAddingObject:saved[0]]]) {
+        writes=permissionWrites;Check(Reject(^{StateRestorePermissions(bad,target,YES);})&&writes==permissionWrites,@"invalid/out-of-scope permission mutated state");
+    }
+    permissionReadFailure=YES;writes=permissionWrites;
+    Check(Reject(^{StateRestorePermissions(saved,target,YES);})&&writes==permissionWrites,@"query failure became empty permissions");
+    systemPreferencesEnabledForOperation=NO;
+    Check(StateCapturePermissions(target).count==0,@"disabled permission capture queried system");
+    StateRestorePermissions(@[@"unsupported"],target,YES);Check(permissionWrites==writes,@"disabled permission restore wrote state");
+    systemPreferencesEnabledForOperation=YES;permissionReadFailure=NO;
+    permissionWriteFailure=YES;Check(Reject(^{StateRestorePermissions(saved,target,YES);}),@"permission write error ignored");permissionWriteFailure=NO;
+    permissionSilentWrite=YES;Check(Reject(^{StateRestorePermissions(saved,target,YES);}),@"mismatched permission readback ignored");permissionSilentWrite=NO;
+    permissionDatabase=[NSMutableDictionary new];
+    puts("native permissions: target/extension isolation, allow/deny, limited-to-full photos, paste default, cleanup, legacy, switch and failure checks passed");
+}
 
 static NSMutableDictionary *nativePreferences;
 static NSUInteger nativePreferenceWrites;
 static BOOL nativePreferenceSyncFailure, nativePreferenceNullEmpty;
+static id externalSystemPreferenceSetting;
+static NSUInteger systemPreferenceNotifications;
+static void FixturePreferenceNotification(CFNotificationCenterRef center,CFNotificationName name,const void *object,CFDictionaryRef userInfo,Boolean deliverImmediately){Check(center==CFNotificationCenterGetDarwinNotifyCenter()&&CFEqual(name,CFSTR("kKeepAppsUpToDateEnabledChangedNotification"))&&!object&&!userInfo&&deliverImmediately,@"unexpected preference notification");systemPreferenceNotifications++;}
 static NSArray *PreferenceKey(CFStringRef domain,CFStringRef user,CFStringRef host,CFStringRef container){Check(CFEqual(user,CFSTR("mobile")),@"preferences did not use mobile domain");Check(container!=NULL,@"preference scope lost explicit container");Check(!PreferenceDomainAlias((__bridge NSString *)domain),@"reserved domain reached native preference API");return @[(__bridge NSString *)container,(__bridge NSString *)domain,CFEqual(host,kCFPreferencesCurrentHost)?@"current":@"any"];}
 static CFDictionaryRef FixturePreferencesCopy(CFArrayRef keys,CFStringRef domain,CFStringRef user,CFStringRef host,CFStringRef container){Check(keys==NULL,@"partial preference capture");NSDictionary *values=nativePreferences[PreferenceKey(domain,user,host,container)];if(!values.count&&nativePreferenceNullEmpty)return NULL;return CFBridgingRetain(values?:@{});}
 static void FixturePreferencesSet(CFStringRef key,CFPropertyListRef value,CFStringRef domain,CFStringRef user,CFStringRef host,CFStringRef container){nativePreferenceWrites++;NSArray *identity=PreferenceKey(domain,user,host,container);NSMutableDictionary *values=[nativePreferences[identity]mutableCopy]?:[NSMutableDictionary new];if(value)values[(__bridge NSString *)key]=(__bridge id)value;else[values removeObjectForKey:(__bridge NSString *)key];nativePreferences[identity]=values;}
@@ -102,6 +173,8 @@ static void NativePreferenceTests(NSString *root){
     for(NSString *name in [names arrayByAddingObject:@"主机 设置"])Check([queries containsObject:@{@"domain":name,@"container":path}],@"production discovery omitted a valid domain basename");
     NSDictionary *saved=StateCapturePreferences(target);Check([saved[@"records"]count]==10&&nativePreferenceWrites==0,@"native capture omitted exact global/host or container domain");
     nativePreferenceNullEmpty=YES;Check([StateCapturePreferences(target)isEqual:saved],@"NULL empty native domain not supported");nativePreferenceNullEmpty=NO;
+    NSMutableDictionary *unsupported=[saved mutableCopy];unsupported[@"systemPermissions"]=@[];
+    Check(Reject(^{StateRestorePreferences(unsupported,target);})&&nativePreferenceWrites==0,@"unsupported system permissions were silently ignored during restore");
     StateRestorePreferences(saved,target);Check(nativePreferenceWrites==0,@"equal preferences were rewritten, changing original plist timestamps");
     nativePreferences[globalAny]=@{@"new":@"delete"};nativePreferences[globalHost]=@{};nativePreferences[contained]=@{@"stale":@YES};
     for(NSString *name in names)nativePreferences[@[path,name,@"any"]]=@{@"stale":@YES};
@@ -153,6 +226,54 @@ static void NativePreferenceTests(NSString *root){
     uselocale(callerLocale);freelocale(cLocale);
     puts("native preferences: UTF-8/spaced/container/ByHost roundtrip; reserved aliases remain physical-only; unsafe scopes rejected before writes; exact global scope, added-extension upgrade and stale key removal passed");
 }
+static void SystemPreferenceTests(void) {
+    NSString *app=@"local.fixture.app",*extension=@"local.fixture.app.extension",*other=@"other.app";
+    NSDictionary *target=@{@"bundleID":app,@"identifiers":@[app,extension],@"containers":@[]};
+    NSArray *launch=@[@"kCFPreferencesNoContainer",@"com.apple.mt.lastLaunch",@"any"];
+    NSArray *refresh=@[@"kCFPreferencesNoContainer",@"com.apple.mt",@"any"];
+    NSDate *date=[NSDate dateWithTimeIntervalSince1970:123];
+    nativePreferences=[@{launch:@{@"launches":@{app:date,extension:@[@1,@{@"binary":[NSData dataWithBytes:"\0\xff" length:2]}],other:@"before"},@"unrelatedRoot":@42},refresh:@{@"KeepAppsUpToDateAppList":@{app:@NO,other:@YES}}}mutableCopy];
+    nativePreferenceWrites=0;systemPreferenceNotifications=0;
+    NSArray *saved=StateCaptureSystemPreferences(target);
+    Check(saved.count==3&&nativePreferenceWrites==0,@"system preferences capture omitted extension/host or mutated data");
+    StateRestoreSystemPreferences(saved,target);Check(nativePreferenceWrites==0&&systemPreferenceNotifications==0,@"equal system preferences were rewritten");
+    nativePreferences[launch]=@{@"launches":@{app:@"changed",extension:@0,other:@"new sibling"},@"unrelatedRoot":@43};
+    nativePreferences[refresh]=@{@"KeepAppsUpToDateAppList":@{app:@YES,other:@NO}};
+    StateRestoreSystemPreferences(saved,target);
+    Check([StateCaptureSystemPreferences(target)isEqual:saved],@"system preferences did not restore original date/binary/nested/boolean values");
+    Check([nativePreferences[launch][@"launches"][other]isEqual:@"new sibling"]&&[nativePreferences[launch][@"unrelatedRoot"]isEqual:@43]&&[nativePreferences[refresh][@"KeepAppsUpToDateAppList"][other]isEqual:@NO],@"system preference restore overwrote another application's current settings");
+    Check(systemPreferenceNotifications==1,@"background refresh change did not notify its system service");
+    NSUInteger before=nativePreferenceWrites;
+    NSMutableArray *bad=[saved mutableCopy];NSMutableDictionary *forged=[saved[0]mutableCopy];forged[@"identifier"]=other;bad[0]=forged;
+    Check(Reject(^{StateRestoreSystemPreferences(bad,target);})&&nativePreferenceWrites==before,@"system preferences accepted another application before validation");
+    forged=[saved[0]mutableCopy];forged[@"domain"]=@"com.apple.pasteboard";bad[0]=forged;
+    Check(Reject(^{StateRestoreSystemPreferences(bad,target);})&&nativePreferenceWrites==before,@"system preferences accepted an unsupported or clipboard domain");
+    bad=[saved mutableCopy];[bad addObject:saved[0]];
+    Check(Reject(^{StateRestoreSystemPreferences(bad,target);})&&nativePreferenceWrites==before,@"duplicate system preference accepted");
+    StateRestoreSystemPreferences(@[],target);
+    Check(StateCaptureSystemPreferences(target).count==0&&[nativePreferences[launch][@"launches"][other]isEqual:@"new sibling"]&&[nativePreferences[refresh][@"KeepAppsUpToDateAppList"][other]isEqual:@NO],@"system preference cleanup left target data or changed another application");
+    StateRestoreSystemPreferences(saved,target);
+    NSDictionary *modern=StateCapturePreferences(target);NSMutableDictionary *legacy=[modern mutableCopy];[legacy removeObjectForKey:@"system"];[legacy removeObjectForKey:@"permissions"];
+    nativePreferences[launch]=@{@"launches":@{app:@"keep for legacy",other:@"new sibling"}};
+    StateRestorePreferences(legacy,target);
+    Check([nativePreferences[launch][@"launches"][app]isEqual:@"keep for legacy"],@"legacy snapshot erased system preferences it never captured");
+    NSArray *invalidLayout=@[@"kCFPreferencesNoContainer",@"com.apple.osanalytics.addaily",@"any"];
+    nativePreferences[invalidLayout]=@{@"netUsageBaseline":@[@"unexpected layout"]};before=nativePreferenceWrites;
+    Check(Reject(^{StateRestoreSystemPreferences(saved,target);})&&nativePreferenceWrites==before,@"bad system layout was discovered only after mutation");
+    Check([StateCapturePreferencesIncludingSystem(target,NO)isEqual:legacy],@"legacy preference capture depended on new system layouts");
+    systemPreferencesEnabledForOperation=NO;NSUInteger disabledWrites=nativePreferenceWrites;
+    nativePreferenceSyncFailure=YES;
+    Check(!StateCaptureSystemPreferences(target).count,@"disabled system capture still read the system domains");
+    StateRestoreSystemPreferences(@[@"unsupported legacy system data"],target);
+    Check(nativePreferenceWrites==disabledWrites,@"disabled system restore or cleanup wrote preferences");nativePreferenceSyncFailure=NO;
+    Check(!StateCapturePreferences(target)[@"system"],@"disabled system backup still included system records");
+    StateRestorePreferences(modern,target);
+    Check([nativePreferences[launch][@"launches"][app]isEqual:@"keep for legacy"]&&[nativePreferences[invalidLayout][@"netUsageBaseline"]isKindOfClass:NSArray.class],@"disabled system preference restore changed current or unsupported system state");
+    systemPreferencesEnabledForOperation=YES;
+    [nativePreferences removeObjectForKey:invalidLayout];nativePreferenceSyncFailure=YES;
+    Check(Reject(^{StateCaptureSystemPreferences(target);}),@"system preference synchronization error became empty data");nativePreferenceSyncFailure=NO;
+    puts("system preferences: exact typed roundtrip, scoped cleanup, current siblings preserved, service notification, invalid scope/layout preflight and legacy isolation passed");
+}
 
 @interface FixtureDefaults:NSObject
 @property(nonatomic,strong) NSMutableDictionary *values;
@@ -196,7 +317,7 @@ static BOOL externalSyncFailure;
 static NSUInteger externalReads;
 static void ExternalScope(CFStringRef domain,CFStringRef user,CFStringRef host){Check(CFEqual(domain,CFSTR(SHADOW_PREFS_PLIST))&&CFEqual(user,CFSTR("mobile"))&&CFEqual(host,kCFPreferencesAnyHost),@"external identity must read Shadow absolute suite in mobile context");}
 static Boolean FixtureExternalSync(CFStringRef domain,CFStringRef user,CFStringRef host){ExternalScope(domain,user,host);return !externalSyncFailure;}
-static CFPropertyListRef FixtureExternalCopy(CFStringRef key,CFStringRef domain,CFStringRef user,CFStringRef host){ExternalScope(domain,user,host);Check(CFEqual(key,CFSTR("local.fixture.app")),@"unexpected identity bundle");externalReads++;return externalSettings?CFBridgingRetain(externalSettings):NULL;}
+static CFPropertyListRef FixtureExternalCopy(CFStringRef key,CFStringRef domain,CFStringRef user,CFStringRef host){ExternalScope(domain,user,host);if(CFEqual(key,(__bridge CFStringRef)SHDW_SYSTEM_PREFERENCES_KEY))return externalSystemPreferenceSetting?CFBridgingRetain(externalSystemPreferenceSetting):NULL;Check(CFEqual(key,CFSTR("local.fixture.app")),@"unexpected identity bundle");externalReads++;return externalSettings?CFBridgingRetain(externalSettings):NULL;}
 static CFDictionaryRef FixtureExternalMultiple(CFArrayRef keys,CFStringRef domain,CFStringRef user,CFStringRef host){ExternalScope(domain,user,host);Check([(__bridge NSArray *)keys count]==3,@"active query did not scope preference keys");return externalRoot?CFBridgingRetain(externalRoot):NULL;}
 @interface SavedOnlyFixture : NSObject
 @property(nonatomic)NSUInteger deletes,verifications;
@@ -209,24 +330,23 @@ static CFDictionaryRef FixtureExternalMultiple(CFArrayRef keys,CFStringRef domai
 - (BOOL)recheckBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error{(void)error;Check([bundle isEqual:@"local.fixture.app"]&&idfv.length==36,@"verify mapping changed identity");self.verifications++;return YES;}
 @end
 static void ExternalTests(NSString *base){
-    Check([StateExternalIdentityPaths(@"/var/jb",@SHADOW_PREFS_PLIST)isEqual:@[@"/var/jb/var/mobile/Library/Preferences/me.jjolano.shadow.plist",@SHADOW_PREFS_PLIST]],@"production persisted identity builder lost bootstrap prefix");
-    Check([StateExternalIdentityPaths(@"",@SHADOW_PREFS_PLIST)isEqual:@[@SHADOW_PREFS_PLIST]],@"rootful identity builder duplicated raw path");
-    Check([StateExternalIdentityPaths(@"/",@SHADOW_PREFS_PLIST)isEqual:@[@SHADOW_PREFS_PLIST]],@"root slash identity builder duplicated raw path");
-
+    externalSystemPreferenceSetting=nil;Check(StateSystemPreferenceSetting(),@"system preferences should default to enabled");
+    externalSystemPreferenceSetting=@NO;Check(!StateSystemPreferenceSetting(),@"system preference switch did not disable all operations");
+    externalSystemPreferenceSetting=@YES;Check(StateSystemPreferenceSetting(),@"system preference switch did not enable operations");externalSystemPreferenceSetting=nil;
+    StateApplySystemPreferenceSetting(@{@"systemPreferencesEnabled":@NO});externalSystemPreferenceSetting=@YES;
+    Check(StateSystemPreferenceSetting()&&!systemPreferencesEnabledForOperation,@"worker did not retain the parent operation's switch when the global setting changed");
+    Check(Reject(^{StateApplySystemPreferenceSetting(@{});})&&Reject(^{StateApplySystemPreferenceSetting(@{@"systemPreferencesEnabled":@1});}),@"worker accepted missing or nonboolean backup settings");
+    StateApplySystemPreferenceSetting(@{@"systemPreferencesEnabled":@YES});externalSystemPreferenceSetting=nil;
     NSString *bundle=@"local.fixture.app",*uuid=@"11111111-2222-3333-4444-555555555555";externalSettings=nil;externalReads=0;Check([StateReadExternalIdentity(bundle)isEqual:@""],@"missing identity is explicit empty wire value");
     externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":uuid}};Check([StateReadExternalIdentity(bundle)isEqual:uuid]&&externalReads==2,@"token-independent identity query");
     for(id malformed in @[@"bad",@{@"Fingerprint_Data":@"bad"},@{@"Fingerprint_Data":@{@"VendorIdentifier":@"bad"}},@{@"Fingerprint_Data":@{@"VendorIdentifier":@1}}]){externalSettings=malformed;Check(Reject(^{StateReadExternalIdentity(bundle);}),@"malformed identity accepted as absent");}
     externalSettings=nil;NSString *rooted=[base stringByAppendingPathComponent:@"rooted-identity.plist"],*stale=[base stringByAppendingPathComponent:@"stale-identity.plist"];
     NSDictionary *persisted=@{bundle:@{@"Fingerprint_Data":@{@"VendorIdentifier":uuid}}};Check([persisted writeToFile:rooted atomically:YES]&&[[NSData data]writeToFile:stale atomically:YES],@"persisted identity fixture");
     externalPaths=@[rooted,stale];NSData *rootedBefore=[NSData dataWithContentsOfFile:rooted],*staleBefore=[NSData dataWithContentsOfFile:stale];NSDictionary *rootedAttributes=[NSFileManager.defaultManager attributesOfItemAtPath:rooted error:NULL];
-    Check([StateReadExternalIdentity(bundle)isEqual:uuid],@"CF-missing identity did not read persisted Shadow selection");
-    Check([[NSData dataWithContentsOfFile:rooted]isEqual:rootedBefore]&&[[NSData dataWithContentsOfFile:stale]isEqual:staleBefore]&&[[NSFileManager.defaultManager attributesOfItemAtPath:rooted error:NULL][NSFileModificationDate]isEqual:rootedAttributes[NSFileModificationDate]],@"persisted identity query wrote preferences");
-    Check([@{}writeToFile:rooted atomically:YES],@"absent selected-app fixture");Check([StateReadExternalIdentity(bundle)isEqual:@""],@"absent persisted app rejected empty stale placeholder");
-    Check([[@"invalid secondary plist" dataUsingEncoding:NSUTF8StringEncoding]writeToFile:stale atomically:NO],@"malformed secondary fixture");Check(Reject(^{StateReadExternalIdentity(bundle);}),@"nonempty malformed secondary source ignored");
-    Check([[NSData data]writeToFile:stale atomically:NO],@"restore empty secondary fixture");externalPaths=@[stale];Check(Reject(^{StateReadExternalIdentity(bundle);}),@"empty sole source accepted as absent");externalPaths=@[rooted,stale];
-    Check([@{bundle:@{@"Fingerprint_Data":@{@"VendorIdentifier":@"invalid"}}}writeToFile:rooted atomically:YES],@"malformed persisted fixture");Check(Reject(^{StateReadExternalIdentity(bundle);}),@"malformed persisted identity became missing");
-    externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":uuid}};Check([StateReadExternalIdentity(bundle)isEqual:uuid],@"valid preference cache lost precedence over persisted data");
-    externalSettings=nil;Check([[@"invalid plist" dataUsingEncoding:NSUTF8StringEncoding]writeToFile:rooted atomically:NO],@"malformed persisted plist fixture");Check(Reject(^{StateReadExternalIdentity(bundle);}),@"malformed persisted plist became missing");
+    Check([StateReadExternalIdentity(bundle)isEqual:@""],@"disk data resurrected missing preference identity");
+    externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":uuid}};
+    Check([StateReadExternalIdentity(bundle)isEqual:uuid],@"preference identity ignored");
+    Check([[NSData dataWithContentsOfFile:rooted]isEqual:rootedBefore]&&[[NSData dataWithContentsOfFile:stale]isEqual:staleBefore]&&[[NSFileManager.defaultManager attributesOfItemAtPath:rooted error:NULL][NSFileModificationDate]isEqual:rootedAttributes[NSFileModificationDate]],@"identity query wrote preferences");
     externalPaths=@[];
     externalSyncFailure=YES;Check(Reject(^{StateReadExternalIdentity(bundle);}),@"failed preference sync reported absent identity");externalSyncFailure=NO;
     NSDictionary *capabilities=StateExternalCommand(bundle,@"capabilities",@{});Check([capabilities[@"ok"]boolValue],@"capabilities needs installed app or storage");
@@ -254,8 +374,16 @@ static void ActiveFingerprintTests(NSString *base){
     NSMutableDictionary *app=[@{@"Fingerprint_Data":data,@"Fingerprint_Config":@{@"valid":@YES},@"Fingerprint_Locked":@YES,@"App_Enabled":@YES,@"privateField":@"must not escape"}mutableCopy];
     NSMutableDictionary *root=[@{bundle:app,@"SingleToggleMigrated":@YES,@"other.app":@{@"secret":@"must not escape"}}mutableCopy];
     Check([root writeToFile:path atomically:YES],@"active fixture write");NSData *before=[NSData dataWithContentsOfFile:path];
+    Check(![StateActiveFingerprint(bundle)[@"available"]boolValue],@"disk profile overrode absent system preferences");
+    externalRoot=root;
     NSDictionary *reply=StateActiveFingerprint(bundle);
     Check([reply[@"available"]boolValue]&&[reply[@"enabled"]boolValue]&&[reply[@"locked"]boolValue]&&[reply[@"current_idfv"]isEqual:uuid]&&[reply[@"source"]isEqual:@"stored_settings"],@"active profile state missing");
+    NSString *newIDFV=@"AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+    NSMutableDictionary *freshData=[data mutableCopy];freshData[@"VendorIdentifier"]=newIDFV;
+    NSMutableDictionary *freshApp=[app mutableCopy];freshApp[@"Fingerprint_Data"]=freshData;
+    externalRoot=@{bundle:freshApp};externalSettings=freshApp;
+    Check([StateActiveFingerprint(bundle)[@"current_idfv"]isEqual:newIDFV]&&[StateReadExternalIdentity(bundle)isEqual:newIDFV],@"queries disagreed with fresh preferences while disk retained old IDFV");
+    externalRoot=root;externalSettings=nil;
     Check([reply[@"fingerprint_data"][@"nested"][@"date"]isEqual:@123]&&[reply[@"fingerprint_data"][@"nested"][@"bytes"]isEqual:@"AP8="]&&[NSJSONSerialization isValidJSONObject:reply],@"active profile is not JSON safe");
     Check(!reply[@"privateField"]&&!reply[@"other.app"]&&[before isEqual:[NSData dataWithContentsOfFile:path]],@"active query leaked or wrote settings");
     for(NSString *key in @[@"App_Disabled",@"Fingerprint_Enabled",@"App_Enabled"]){app[@"App_Enabled"]=@YES;app[key]=[key isEqual:@"App_Disabled"]?@YES:@NO;Check([root writeToFile:path atomically:YES],@"disable fixture");reply=StateActiveFingerprint(bundle);Check(![reply[@"enabled"]boolValue]&&[reply[@"available"]boolValue],@"disabled fingerprint lost saved data or stayed enabled");[app removeObjectForKey:key];}
@@ -264,7 +392,7 @@ static void ActiveFingerprintTests(NSString *base){
     app[@"Fingerprint_Data"]=data;app[@"Fingerprint_Config"]=@{@"valid":@NO};Check([root writeToFile:path atomically:YES],@"bad config fixture");Check(Reject(^{StateActiveFingerprint(bundle);}),@"bad configuration accepted");
     [app removeObjectForKey:@"Fingerprint_Config"];Check([root writeToFile:path atomically:YES],@"legacy config fixture");reply=StateActiveFingerprint(bundle);Check([reply[@"available"]boolValue]&&!reply[@"fingerprint_config"],@"legacy profile manufactured configuration");
     externalSyncFailure=YES;Check(Reject(^{StateActiveFingerprint(bundle);}),@"failed sync returned active data");externalSyncFailure=NO;
-    Check([@{}writeToFile:path atomically:YES],@"deleted profile fixture");externalRoot=@{bundle:app};Check(![StateActiveFingerprint(bundle)[@"available"]boolValue],@"stale preference cache resurrected deleted profile");
+    Check([@{}writeToFile:path atomically:YES],@"deleted profile fixture");externalRoot=@{};Check(![StateActiveFingerprint(bundle)[@"available"]boolValue],@"missing preference profile was resurrected");externalRoot=@{bundle:app};
     Check(!unlink(path.fileSystemRepresentation),@"remove active fixture");Check([StateActiveFingerprint(bundle)[@"available"]boolValue],@"CF-only selected profile unavailable");
     Check(StateExternalAction(@"externalActiveFingerprint")&&Reject(^{StateExternalCommand(bundle,@"externalActiveFingerprint",@{@"path":@"/tmp/other"});}),@"active query action or request boundary missing");
     externalRoot=nil;externalPaths=@[];
@@ -347,6 +475,31 @@ static void ResetBaselineFingerprintTests(NSString *base) {
     puts("native reset baseline: mobile profile persistence, fingerprint refresh preservation, capture/restore roundtrip and legacy compatibility passed");
 }
 static NSDictionary *RequiredWorker(NSString *mode,NSDictionary *target,NSString *directory){@try{return StateWorker(mode,target,directory);}@catch(NSException *exception){Check(NO,[NSString stringWithFormat:@"%@ failed: %@",mode,exception.reason]);return nil;}}
+
+static void PermissionWorkerTests(NSString *root) {
+    NSString *directory=[root stringByAppendingPathComponent:@"permission-worker"],*requestPath=[directory stringByAppendingPathComponent:@"request.plist"],*app=@"local.fixture.permission-worker";
+    Check([NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:NO attributes:nil error:NULL],@"create permission worker");
+    fixtureRoot=root;fixtureOwners=@{requestPath:@0};keychainParent=getppid();
+    NSDictionary *target=@{@"bundleID":app,@"identifiers":@[app],@"bundlePath":@"/nonexistent/permission-fixture.app",@"containers":@[],@"groups":@[]};
+    NSMutableArray *empty=[NSMutableArray new];for(NSString *host in @[@"any",@"current"])[empty addObject:@{@"container":@"",@"domain":app,@"host":host,@"values":@{}}];
+    NSDictionary *payload=@{@"version":@1,@"records":empty,@"system":@[],@"permissions":@[]};
+    nativePreferences=[NSMutableDictionary new];permissionDatabase=[@{@[app,@"kTCCServiceCamera"]:@2,@[app,@"kTCCServicePasteboard"]:@0}mutableCopy];
+    for(NSNumber *restore in @[@NO,@YES]) {
+        NSDictionary *request=@{@"preferences":payload};
+        fixtureMobileStateContext=NO;StateRestorePermissions(payload[@"permissions"],target,restore.boolValue);permissionReadFailure=YES;
+        Check([StateEncode(request)writeToFile:requestPath atomically:YES]&&!chmod(requestPath.fileSystemRepresentation,0600),@"write permission worker request");
+        RequiredWorker(@"state-preferences-restore",target,directory);permissionReadFailure=NO;
+        Check(!permissionDatabase[@[app,@"kTCCServiceCamera"]]&&[permissionDatabase[@[app,@"kTCCServicePasteboard"]]isEqual:restore.boolValue?@2:@0],@"worker reset/restore confused clipboard behavior");
+    }
+    fixtureMobileStateContext=NO;
+    Check(!unlink(requestPath.fileSystemRepresentation),@"remove restore worker request");
+    permissionReadFailure=YES;NSDictionary *response=RequiredWorker(@"state-preferences-capture",target,directory);permissionReadFailure=NO;
+    NSDictionary *captured=StateDecode([[NSData alloc]initWithBase64EncodedString:response[@"result"] options:0]);
+    Check(captured[@"permissions"]==nil,@"mobile worker accessed system permissions instead of leaving them to the installed parent");
+    fixtureMobileStateContext=NO;fixtureOwners=nil;permissionDatabase=[NSMutableDictionary new];
+    puts("permission worker: parent owns TCC, mobile capture/restore succeeds without TCC capability; reset/restore paste policy passed");
+}
+
 static void WorkerReplacementTests(NSString *root){
     fixtureRoot=root;
     NSString *directory=[root stringByAppendingPathComponent:@"replacement-worker"],*requestPath=[directory stringByAppendingPathComponent:@"request.plist"];
@@ -420,7 +573,7 @@ static void CatalogProjectionTests(void) {
     Check(catalog.count==2&&[catalog[0][@"unavailable"]boolValue]&&[catalog[0][@"error"]isEqual:@"corrupt"]&&[catalog[0][@"size"]isEqual:@0],@"corrupt snapshot status lost in catalog transport");
     Check([catalog[1][@"finalizationPending"]boolValue]&&[catalog[1][@"size"]isEqual:@50],@"pending finalization status lost in catalog transport");
 }
-int main(int argc,const char **argv){@autoreleasepool{CatalogProjectionTests();Check(argc==2,@"fixture directory argument");ExternalTests([NSString stringWithUTF8String:argv[1]]);ActiveFingerprintTests([NSString stringWithUTF8String:argv[1]]);KeychainTests();NativePreferenceTests([NSString stringWithUTF8String:argv[1]]);FingerprintTests();ResetBaselineFingerprintTests([NSString stringWithUTF8String:argv[1]]);WorkerReplacementTests([NSString stringWithUTF8String:argv[1]]);AnchorTests([NSString stringWithUTF8String:argv[1]]);return 0;}}
+int main(int argc,const char **argv){@autoreleasepool{CatalogProjectionTests();PermissionTests();Check(argc==2,@"fixture directory argument");ExternalTests([NSString stringWithUTF8String:argv[1]]);ActiveFingerprintTests([NSString stringWithUTF8String:argv[1]]);KeychainTests();NativePreferenceTests([NSString stringWithUTF8String:argv[1]]);SystemPreferenceTests();FingerprintTests();ResetBaselineFingerprintTests([NSString stringWithUTF8String:argv[1]]);PermissionWorkerTests([NSString stringWithUTF8String:argv[1]]);WorkerReplacementTests([NSString stringWithUTF8String:argv[1]]);AnchorTests([NSString stringWithUTF8String:argv[1]]);return 0;}}
 '''
 
 

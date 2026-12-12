@@ -317,6 +317,8 @@
 
 "TLS fingerprint" = "TLS fingerprint";
 "Backup details" = "Backup details";
+"Login email" = "Login email";
+"Apple ID" = "Apple ID";
 "Show backup details" = "Show backup details";
 "Show backup actions" = "Show backup actions";
 "Not set" = "Not set";
@@ -360,6 +362,7 @@
 "Shipped" = "Shipped";
 "Awaiting inspection" = "Awaiting inspection";
 "Withdrawing" = "Withdrawing";
+"Item verification" = "Item verification";
 "Dead account" = "Dead account";
 "Order date" = "Order date";
 "Business note" = "Business note";
@@ -381,3 +384,5 @@
 "Invalid backup sort field." = "Invalid backup sort field.";
 "Invalid order date filter." = "Invalid order date filter.";
 "Invalid order date range." = "Invalid order date range.";
+"System preferences" = "System preferences";
+"Unable to save settings." = "Unable to save settings.";

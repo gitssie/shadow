@@ -4,6 +4,27 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString *const SHDWStateArchiveErrorDomain;
 typedef void (^SHDWStateProgress)(NSDictionary *event);
 
+static inline BOOL SHDWContainerRegistration(NSString *relative) {
+    return [relative hasPrefix:@".com.apple.mobile_container_manager."] && ![relative containsString:@"/"];
+}
+
+static inline BOOL SHDWSplashBoardData(NSString *relative) {
+    return [relative isEqual:@"Library/SplashBoard"] || [relative hasPrefix:@"Library/SplashBoard/"];
+}
+
+static inline NSArray<NSString *> *SHDWInstallRootNames(void) {
+    return @[@"StoreKit", @"SystemData"];
+}
+
+static inline BOOL SHDWCurrentInstallData(NSString *relative) {
+    return SHDWSplashBoardData(relative) || [SHDWInstallRootNames() containsObject:relative.pathComponents.firstObject];
+}
+
+// Cookie file contents belong to the mutable Jar of the saved environment.
+static inline BOOL SHDWCookieFile(NSString *path) {
+    return [path.pathExtension isEqual:@"binarycookies"];
+}
+
 // A root key is a relative archive prefix, such as containers/data.
 // Info contains format, compression, sha256, archiveSize, and entries. Each
 // entry records path, type, mode, uid, gid, nanosecond mtime/birthtime,
@@ -12,7 +33,8 @@ typedef void (^SHDWStateProgress)(NSDictionary *event);
 // Metadata covers basic POSIX fields, not xattrs, ACLs or iOS protection classes.
 // The PAX creation-time annotation is archive metadata, never an app xattr.
 // Capture records one whole-archive digest without rereading entries for validation.
-// New archives use fileChecksums=none; legacy per-file hashes remain readable.
+// New captures use fileChecksums=none. Legacy PAX file hashes remain readable.
+// Directory verification checks scope, sizes and links without exact metadata or file hashes.
 // Throwing from progress cancels the operation and returns an error.
 @interface SHDWStateArchive : NSObject
 // Copy authorized roots into a new private data directory within a staging
@@ -33,12 +55,28 @@ typedef void (^SHDWStateProgress)(NSDictionary *event);
 + (nullable NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *, NSString *> *)roots
                                                progress:(nullable SHDWStateProgress)progress
                                                   error:(NSError **)error;
+// Inventory live App data, excluding system-managed installation data.
 + (nullable NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *, NSString *> *)roots
-                                     externalPaths:(NSDictionary<NSString *, NSString *> *)external
+                                     externalPaths:(nullable NSDictionary<NSString *, NSString *> *)external
                                           progress:(nullable SHDWStateProgress)progress
                                              error:(NSError **)error;
+// Directory manifests omit Cookie entries and per-file hashes, including in older inventories.
++ (NSDictionary *)directoryInfoForStorage:(NSDictionary *)info;
 // Record the actual directory metadata for a synthetic or modified backup root.
 + (nullable NSDictionary *)directoryEntryAtPath:(NSString *)path name:(NSString *)name error:(NSError **)error;
+// Plan only the absolute links affected by a container path change.
++ (nullable NSArray<NSDictionary *> *)directoryLinkRelocations:(NSDictionary *)info
+                                                         sources:(NSDictionary *)sources
+                                                    destinations:(NSDictionary *)destinations
+                                                           error:(NSError **)error;
+// Pass -1 for staging to check the original link targets before exchange.
+// Applying the same relocations again after interruption is safe.
++ (BOOL)applyDirectoryLinkRelocations:(NSArray<NSDictionary *> *)relocations
+                                roots:(NSDictionary *)roots
+                              staging:(int)stage
+                         fixedParents:(nullable NSSet<NSString *> *)fixedParents
+                       updatedEntries:(nullable NSMutableDictionary *)updatedEntries
+                                error:(NSError **)error;
 + (nullable NSDictionary *)captureRoots:(NSDictionary<NSString *, NSString *> *)roots
                                payloads:(NSDictionary<NSString *, NSData *> *)payloads
                                  toPath:(NSString *)path

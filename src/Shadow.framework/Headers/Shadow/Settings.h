@@ -2,6 +2,7 @@
 #define shadow_settings_h
 
 #import <Foundation/Foundation.h>
+#define SHDW_SYSTEM_PREFERENCES_KEY @"BackupSystemPreferencesEnabled"
 
 __attribute__((visibility("default")))
 @interface ShadowSettings : NSObject

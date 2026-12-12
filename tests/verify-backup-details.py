@@ -30,7 +30,12 @@ int main(void) { @autoreleasepool {
  NSArray *fields=SHDWBackupDetailFields(snapshot, nil);
  NSArray *labels=@[@"Name",@"iOS",@"Region",@"Time zone",@"Language",@"Network",@"Receipt interception",@"Advertising tracking",@"TLS fingerprint",@"Backup size",@"Backup date",@"Note"];
  assert([[fields valueForKey:@"label"] isEqual:labels]);
- for (NSDictionary *field in fields) { assert(field.count==([field[@"label"] isEqual:@"Name"] ? 5 : [@[@"Note",@"Backup date"] containsObject:field[@"label"]] ? 3 : 2)); assert([field[@"value"] isKindOfClass:NSString.class]); }
+ for (NSDictionary *field in fields) {
+  BOOL isNote = [field[@"label"] isEqual:@"Note"];
+  assert(field.count==([field[@"label"] isEqual:@"Name"] ? 5 : isNote ? 4 : [field[@"label"] isEqual:@"Backup date"] ? 3 : 2));
+  assert([field[@"selectable"] boolValue]==isNote);
+  assert([field[@"value"] isKindOfClass:NSString.class]);
+ }
  assert([value(fields,@"Name") isEqual:@"Saved name"]);
  assert([value(fields,@"Backup date") length]==19);
  assert([fields[0][@"owner"] isEqual:@"rv"]);
@@ -75,6 +80,14 @@ int main(void) { @autoreleasepool {
  }
  [snapshot removeObjectForKey:@"note"];
  assert(![[SHDWBackupDetailFields(snapshot,nil) valueForKey:@"label"] containsObject:@"Note"]);
+ assert(![[SHDWBackupDetailFields(snapshot,nil) valueForKey:@"label"] containsObject:@"Login email"]);
+ snapshot[@"appleRelayEmail"]=@"fixture@privaterelay.appleid.com";
+ NSDictionary *relay=SHDWBackupDetailFields(snapshot,nil).lastObject;
+ assert([relay[@"label"] isEqual:@"Login email"]);
+ assert([relay[@"value"] isEqual:snapshot[@"appleRelayEmail"]]&&[relay[@"fullWidth"] boolValue]);
+ assert(![[SHDWBackupDetailFields(snapshot,nil) valueForKey:@"label"] containsObject:@"Apple ID"]);
+ snapshot[@"icloudAppleID"]=@"first@example.com";
+ assert([value(SHDWBackupDetailFields(snapshot,nil),@"Apple ID") isEqual:snapshot[@"icloudAppleID"]]);
  for (id malformed in @[NSNull.null,@1,@[],@{@"Network":NSNull.null,@"System":NSNull.null,@"Localization":NSNull.null}]) {
  snapshot[@"Fingerprint_Config"]=malformed;
  (void)SHDWBackupDetailFields(snapshot, nil);

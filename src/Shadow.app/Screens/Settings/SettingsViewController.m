@@ -3,6 +3,7 @@
 #import "Services/IPSwitchConfiguration.h"
 #import "Appearance/Theme.h"
 #import "Services/CleanupService.h"
+#import <Shadow/Settings.h>
 static NSArray<NSString *> *SHDWLanguages(void) { return @[@"system", @"zh-Hans", @"en"]; }
 static NSString *SHDWLanguageTitle(NSString *language) {
     if ([language isEqualToString:@"zh-Hans"]) return @"简体中文";
@@ -89,8 +90,8 @@ static NSString *SHDWLanguageTitle(NSString *language) {
     [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.title = SHDWText(@"Settings"); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.accessibilityIdentifier = @"settings.list";
 }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.tableView reloadData]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 2 ? 1 : 2; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; cell.textLabel.textColor = SHDWInk(); cell.imageView.tintColor = SHDWAccent(); cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     if (indexPath.section == 0 && indexPath.row == 0) { cell.textLabel.text = SHDWText(@"Language"); cell.detailTextLabel.text = SHDWLanguageTitle(SHDWLanguage()); cell.imageView.image = SHDWSymbol(@"character.bubble", 17); cell.accessibilityIdentifier = @"settings.language"; }
@@ -107,6 +108,15 @@ static NSString *SHDWLanguageTitle(NSString *language) {
         toggle.accessibilityIdentifier = ota ? @"settings.disable-ota" : @"settings.disable-app-updates";
         [toggle addTarget:self action:@selector(updatesChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
+    }
+    if (indexPath.section == 2) {
+        NSUserDefaults *defaults = ShadowSettings.sharedInstance.userDefaults;
+        cell.textLabel.text = SHDWText(@"System preferences"); cell.imageView.image = SHDWSymbol(@"slider.horizontal.3", 17);
+        cell.accessoryType = UITableViewCellAccessoryNone; cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent();
+        toggle.on = [defaults objectForKey:SHDW_SYSTEM_PREFERENCES_KEY] ? [defaults boolForKey:SHDW_SYSTEM_PREFERENCES_KEY] : YES;
+        toggle.accessibilityIdentifier = @"settings.system-preferences";
+        [toggle addTarget:self action:@selector(systemPreferencesChanged:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle;
     }
     UIListContentConfiguration *content = [UIListContentConfiguration valueCellConfiguration];
     content.text = cell.textLabel.text; content.secondaryText = cell.detailTextLabel.text;
@@ -131,5 +141,14 @@ static NSString *SHDWLanguageTitle(NSString *language) {
         if (!success) SHDWShowError(self, error);
     }];
 }
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath { [tableView deselectRowAtIndexPath:indexPath animated:YES]; if (indexPath.section == 1) return; [self.navigationController pushViewController:indexPath.row ? [SHDWIPSwitchSettingsViewController new] : [SHDWLanguageViewController new] animated:YES]; }
+- (void)systemPreferencesChanged:(UISwitch *)toggle {
+    NSUserDefaults *defaults = ShadowSettings.sharedInstance.userDefaults;
+    id previous = [defaults objectForKey:SHDW_SYSTEM_PREFERENCES_KEY];
+    [defaults setBool:toggle.on forKey:SHDW_SYSTEM_PREFERENCES_KEY];
+    if ([defaults synchronize]) return;
+    if (previous) [defaults setObject:previous forKey:SHDW_SYSTEM_PREFERENCES_KEY]; else [defaults removeObjectForKey:SHDW_SYSTEM_PREFERENCES_KEY];
+    [defaults synchronize]; toggle.on = previous ? [previous boolValue] : YES;
+    SHDWShowError(self, [NSError errorWithDomain:@"me.jjolano.shadow.settings" code:1 userInfo:@{NSLocalizedDescriptionKey:SHDWText(@"Unable to save settings.")}]);
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath { [tableView deselectRowAtIndexPath:indexPath animated:YES]; if (indexPath.section != 0) return; [self.navigationController pushViewController:indexPath.row ? [SHDWIPSwitchSettingsViewController new] : [SHDWLanguageViewController new] animated:YES]; }
 @end

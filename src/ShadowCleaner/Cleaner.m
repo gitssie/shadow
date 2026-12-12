@@ -1,5 +1,6 @@
 #import "Cleaner.h"
 #import "StateLimits.h"
+#import "../AppState/Archive.h"
 #import <Shadow/JBPath.h>
 #import <Security/Security.h>
 #import <LocalAuthentication/LocalAuthentication.h>
@@ -31,6 +32,9 @@ static NSString *const PluginRoot = @"/private/var/mobile/Containers/Data/Plugin
 static NSString *const GroupRoot = @"/private/var/mobile/Containers/Shared/AppGroup";
 static NSString *const SessionRoot = @"/private/var/tmp/shadow-cleaner";
 static BOOL mutated;
+#ifdef SHADOW_STATE_SUPPORT
+static BOOL systemPreferencesEnabledForOperation = YES;
+#endif
 static NSArray *remainingSteps;
 static OSStatus keychainStatus;
 static NSString *keychainClass;
@@ -400,9 +404,9 @@ static BOOL RemoveAt(int parent, const char *name) {
     mutated = YES; return unlinkat(parent, name, 0) == 0;
 }
 // Container data is one location-based scope, including its caches, preferences,
-// WebKit and receipts. Preserve only registration markers and required roots;
+// WebKit and receipts. Backed cleanup also preserves current installation data;
 // recursive deletion remains fd-relative and never follows directory symlinks.
-static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL preserveSplashBoard, NSUInteger *count) {
+static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL preserveInstallData, NSUInteger *count) {
     int fd = dup(parent); Require(fd >= 0, @"Cannot duplicate container descriptor");
     DIR *directory = fdopendir(fd); Require(directory != NULL, @"Cannot inspect container");
     NSMutableArray *names = [NSMutableArray new]; struct dirent *entry; errno = 0;
@@ -413,15 +417,14 @@ static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL pre
     }
     int scanError = errno; closedir(directory); Require(!scanError, @"Cannot enumerate container entries");
     for (NSString *name in names) {
-        if (!relative.length && [name hasPrefix:@".com.apple.mobile_container_manager."]) continue;
         NSString *path = relative.length ? [relative stringByAppendingPathComponent:name] : name;
-        if (preserveSplashBoard && [path isEqual:@"Library/SplashBoard"]) continue;
+        if (SHDWContainerRegistration(path) || (preserveInstallData && SHDWCurrentInstallData(path))) continue;
         struct stat st; Require(!fstatat(parent, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW), @"Container changed during cleanup");
         if ([path isEqual:@"Library"] || [path isEqual:@"tmp"] || [path isEqual:@"Documents"]) {
             Require(S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode), @"Protected storage ancestor is not a directory");
             int child = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             Require(child >= 0, @"Cannot open protected storage ancestor");
-            @try { WalkContainer(child, path, perform, preserveSplashBoard, count); } @finally { close(child); }
+            @try { WalkContainer(child, path, perform, preserveInstallData, count); } @finally { close(child); }
             continue;
         }
         (*count)++;
@@ -438,7 +441,7 @@ static void ContainerStep(NSDictionary *target, NSString *step, BOOL perform, NS
         @try {
             struct stat st; Require(!fstat(fd, &st) && st.st_ino == [container[@"inode"] unsignedLongLongValue] && (uint64_t)st.st_dev == [container[@"device"] unsignedLongLongValue], @"Container identity changed");
             BOOL main = [container[@"identifier"] isEqual:target[@"bundleID"]];
-            WalkContainer(fd, @"", perform, main && [target[@"preserveSplashBoard"] boolValue], count);
+            WalkContainer(fd, @"", perform, main && [target[@"preserveInstallData"] boolValue], count);
             if (perform && main) {
                 for (NSString *name in @[@"Documents", @"Library", @"tmp"]) {
                     if (!mkdirat(fd, name.fileSystemRepresentation, 0755)) Require(!fchownat(fd, name.fileSystemRepresentation, 501, 501, AT_SYMLINK_NOFOLLOW), @"Cannot restore container ownership");
@@ -875,7 +878,10 @@ static void RequireContainerOwnership(NSDictionary *target) {
     // A read-only mode must never see a previous write's request.
     Require(!unlink(requestPath.fileSystemRepresentation) || errno == ENOENT, @"Cannot clear scoped worker request");
     @try {
-        NSDictionary *manifest = @{@"parent":_parent, @"worker":_worker, @"token":_token, @"bundleID":_identifier, @"mode":mode, @"groups":_groups};
+        NSMutableDictionary *manifest = [@{@"parent":_parent, @"worker":_worker, @"token":_token, @"bundleID":_identifier, @"mode":mode, @"groups":_groups} mutableCopy];
+#ifdef SHADOW_STATE_SUPPORT
+        manifest[@"systemPreferencesEnabled"] = @(systemPreferencesEnabledForOperation);
+#endif
         Require([manifest writeToFile:manifestPath atomically:YES] && !chmod(manifestPath.fileSystemRepresentation, 0600), @"Cannot secure keychain worker manifest");
         if (request) {
             NSData *data = StateRequestData(request);
@@ -935,6 +941,12 @@ static void SaveSession(NSString *identifier, NSDictionary *session) {
     Require(!chmod(SessionPath(identifier).fileSystemRepresentation, 0600), @"Cannot secure cleanup progress");
 }
 // Shared by the Manager's selected-step flow and the atomic backup/reset action.
+#ifdef SHADOW_STATE_SUPPORT
+static NSArray *StateCaptureSystemPreferences(NSDictionary *target);
+static void StateRestoreSystemPreferences(NSArray *records, NSDictionary *target);
+static NSArray *StateCapturePermissions(NSDictionary *target);
+static void StateRestorePermissions(NSArray *records, NSDictionary *target, BOOL allowPasteboard);
+#endif
 static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArray *queries, NSDictionary *fileScope) {
     NSUInteger count = 0;
 #ifdef SHADOW_STATE_SUPPORT
@@ -950,6 +962,9 @@ static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArr
         ContainerStep(fileScope ?: target, argument, YES, &count); ExternalStep(target, argument, YES, &count);
         if (preferenceQueries) PreferenceCache(preferenceQueries, NO, YES);
         if ([argument isEqual:@"receipts"]) BundleReceipts(target, YES, &count);
+#ifdef SHADOW_STATE_SUPPORT
+        if ([argument isEqual:@"preferences"]) { mutated = YES; StateRestorePermissions(@[], target, NO); StateRestoreSystemPreferences(@[], target); }
+#endif
     }
 #ifdef SHADOW_STATE_SUPPORT
     if ([argument isEqual:@"files"]) { mutated = YES; ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@YES}); }
@@ -974,6 +989,10 @@ static NSDictionary *CleanupVerify(NSDictionary *target, NSArray *steps, NSArray
             if([step isEqual:@"receipts"])BundleReceipts(target,NO,&count);
             Require(!count,@"Selected application data remained after cleanup");
             if([step isEqual:@"files"]||[step isEqual:@"preferences"])PreferenceCache(PreferenceQueriesForStep(queries,step),YES,NO);
+#ifdef SHADOW_STATE_SUPPORT
+            if ([step isEqual:@"preferences"]) Require(!StateCaptureSystemPreferences(target).count, @"Application system preferences remained after cleanup");
+            if ([step isEqual:@"preferences"]) Require(!StateCapturePermissions(target).count, @"Application permissions remained after cleanup");
+#endif
         } @catch(NSException *exception){(void)exception;[failed addObject:step];}
     });
     remainingSteps=[failed copy];Require(!failed.count,@"Final verification found remaining selected application data");
@@ -987,7 +1006,11 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
     Require(argc >= 3, @"Expected inspect, prepare, or run and an application identifier");
     NSString *command = [NSString stringWithUTF8String:argv[1]], *identifier = [NSString stringWithUTF8String:argv[2]];
     Require(geteuid() == 0 && (getuid() == 0 || getuid() == 501), @"Cleanup requires the installed privileged helper");
-    Require(!setegid(0) && geteuid() == 0, @"Cannot enter the privileged filesystem context");
+    Require(!setgid(0) && !setuid(0) && getgid() == 0 && getegid() == 0 && getuid() == 0 && geteuid() == 0,
+            @"Cannot enter the privileged filesystem context");
+#ifdef SHADOW_STATE_SUPPORT
+    if (![command isEqual:@"keychain-worker"]) systemPreferencesEnabledForOperation = StateSystemPreferenceSetting();
+#endif
     if ([command isEqual:@"disable-updates"]) {
         Require(argc == 3, @"Unexpected update setting arguments.");
         return DisableUpdates(identifier);
@@ -1008,6 +1031,9 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
         Require([scope[@"token"] isEqual:[NSString stringWithUTF8String:argv[3]]] && KeychainOwnershipComplete(target) && ![target[@"sharedKeychainGroups"] count], @"Keychain worker ownership changed");
         ValidatedKeychainScope(target);
         Require([manifest[@"groups"] isEqual:target[@"keychainGroups"]] && [StringList(ExecutableEntitlements(own)[@"keychain-access-groups"]) isEqual:target[@"keychainGroups"]], @"Keychain worker signed scope changed");
+#ifdef SHADOW_STATE_SUPPORT
+        StateApplySystemPreferenceSetting(manifest);
+#endif
         NSString *mode = [NSString stringWithUTF8String:argv[4]];
 #ifdef SHADOW_STATE_SUPPORT
         if ([mode hasPrefix:@"state-"]) return StateWorker(mode, target, directory);
@@ -1046,6 +1072,9 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
             NSDictionary *keychainCounts = @{};
             for (NSString *step in order) if ([selected containsObject:step]) [steps addObject:step];
             Require(steps.count > 0 && steps.count == selected.count, @"Invalid or duplicate cleanup steps");
+#ifdef SHADOW_STATE_SUPPORT
+            if ([steps containsObject:@"preferences"]) { StateCaptureSystemPreferences(target); StateCapturePermissions(target); }
+#endif
             for (NSString *step in steps) {
                 if ([step isEqual:@"fingerprint"]) continue;
                 if ([step isEqual:@"keychain"]) { keychainCounts = Keychain(target, NO, NO)[@"classCounts"]; continue; }

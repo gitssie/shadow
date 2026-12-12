@@ -9,11 +9,21 @@ typedef void (^SHDWAppStateClientProgress)(NSDictionary *event);
 // optional posixCode, helperDetails, stateMayBePartial and outcomeUnknown.
 // NSUnderlyingErrorKey reconstructs the source NSError and optional POSIX cause.
 // Consumers must classify errorCode, never the localized description.
+@class SHDWAppStateCookieJar;
 @interface SHDWAppStateClient : NSObject
 @property(nonatomic) NSTimeInterval timeout;
+- (SHDWAppStateCookieJar *)cookieJarForBundleIdentifier:(NSString *)bundleIdentifier idfv:(NSString *)idfv;
 - (instancetype)initWithHelperPath:(NSString *)helperPath;
 - (nullable id)invokeAction:(NSString *)action bundleIdentifier:(NSString *)bundleIdentifier
                    request:(NSDictionary *)request progress:(nullable SHDWAppStateClientProgress)progress
                      error:(NSError **)error;
+@end
+// Synchronous, like the client. Invoke from a worker queue.
+@interface SHDWAppStateCookieJar : NSObject
+@property(nonatomic, copy) NSString *requester; // phone (default) or rv, matching backup ownership.
+- (nullable NSArray<NSDictionary *> *)getCookies:(NSURL *)url error:(NSError **)error;
+- (nullable NSString *)getCookieString:(NSURL *)url error:(NSError **)error;
+- (BOOL)setCookie:(NSString *)header URL:(NSURL *)url error:(NSError **)error;
+- (BOOL)setCookies:(NSArray<NSString *> *)headers URL:(NSURL *)url error:(NSError **)error;
 @end
 NS_ASSUME_NONNULL_END

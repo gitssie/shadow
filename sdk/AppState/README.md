@@ -30,6 +30,34 @@ External adapters first request `capabilities` and require API version 1, format
 | exportState | idfv, part (manifest/state), stateSHA for state | data (NSData), manifestSHA, stateSHA, dataSHA |
 | importState | idfv, manifest/state (NSData), expectedManifestSHA | imported |
 
+
+### Saved CookieJar
+
+`cookieGet` accepts `idfv`, `url`, and optional `requester`.
+`cookieSet` additionally requires `setCookies`, an array of individual response
+Set-Cookie headers. Both return `cookies` and `cookieString` for the URL.
+Cookie objects contain `key`, `value`, `domain`, `path`, `secure`, `httpOnly`,
+`hostOnly`, `session`, and, when available, `expires` (Unix seconds) and `sameSite`.
+
+`cookieJarForBundleIdentifier:idfv:` binds the Objective-C client to a saved Jar.
+Its `getCookies:error:`, `getCookieString:error:`, `setCookie:URL:error:` and
+`setCookies:URL:error:` methods invoke these actions. Configure the Jar's
+`requester` to match backup ownership. Calls run on a worker queue.
+
+The initial implementation supports the main container's existing
+`Library/Cookies` directory in `data/` backups. CFNetwork works on a private
+temporary copy. Mutable Cookie files are omitted from directory manifest entries
+and their logical byte total. Writes use the existing import journal for the Cookie
+file alone; an older manifest is normalized once during the first write.
+Directory verification ignores recorded Cookie size, dates and checksums from
+older backups. Cookie directory modification times may change.
+Active environments fail with `active_environment`, pending restoration with
+`busy`, legacy archives with `unsupported_operation`, and unsupported storage
+with `cookie_store_unavailable`. Session-only writes are rejected because
+CFNetwork drops these cookies when reopening the saved file. Persistent-cookie
+expiration/deletion is supported. Writes are never automatically replayed after
+a transport error with `outcomeUnknown`.
+
 `externalActiveFingerprint` reads the selected Bundle ID's current saved settings,
 independently of backup storage and installed application containers. `source` is
 `stored_settings`: this is not evidence of the fingerprint loaded in another running
@@ -126,6 +154,6 @@ Manager's `editBusiness` action takes `idfv` and a `business` dictionary contain
 finite Unix seconds `orderedAt`. The edit replaces these business fields together;
 omitting `orderedAt` clears it. `businessUpdatedAt` is set by storage. Status codes
 are `unset`, `listing`, `listed`, `ordered`, `printed`, `shipped`, `awaiting_inspection`,
-`withdrawing`, `completed`, and `dead`. The result is `{edited: true}`. These local
+`withdrawing`, `completed`, `item_verification`, and `dead`. The result is `{edited: true}`. These local
 SQLite fields appear in indexed queries; they do not alter snapshot manifests,
 the snapshot note, or the snapshot transfer format.

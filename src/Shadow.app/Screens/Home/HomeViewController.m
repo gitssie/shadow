@@ -6,8 +6,6 @@
 #import "Services/InstalledApplications.h"
 #import "Services/BackupService.h"
 #import "Services/IPSwitchService.h"
-#import "Services/IPSwitchConfiguration.h"
-#import "Screens/Settings/SettingsViewController.h"
 #import "IPSwitchDialogViewController.h"
 #import "Services/OperationCoordinator.h"
 #import "Views/AppSelectorView.h"
@@ -112,12 +110,9 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
             !unavailable && !switchingIP working:self.refreshingGPS];
 }
 - (void)chooseIPSwitch {
-    if (self.busy || [SHDWOperationCoordinator isRunning] || SHDWIPSwitchService.sharedService.running) return;
+    if (self.busy) return;
     [self.selector setExpanded:NO animated:NO];
-    NSArray *entries = SHDWIPSwitchConfiguration.configurations;
-    if (!entries.count) { [self.navigationController pushViewController:[SHDWIPSwitchSettingsViewController new] animated:YES]; return; }
-    SHDWIPSwitchDialogViewController *dialog = [[SHDWIPSwitchDialogViewController alloc] initWithEntries:entries];
-    [self presentViewController:dialog animated:YES completion:nil];
+    [SHDWIPSwitchDialogViewController presentFromViewController:self];
 }
 - (void)manageApplications {
     if (self.busy || [SHDWOperationCoordinator isRunning]) return;

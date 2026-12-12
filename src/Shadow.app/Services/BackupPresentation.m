@@ -18,7 +18,7 @@ NSString *SHDWBackupRegionIndicator(NSDictionary *snapshot) {
 NSString *SHDWBackupBusinessStatusTitle(NSString *status) {
     NSDictionary *titles = @{@"unset":@"Not set", @"listing":@"Listing", @"listed":@"Listed", @"ordered":@"Order received",
         @"printed":@"Printed", @"shipped":@"Shipped", @"awaiting_inspection":@"Awaiting inspection", @"withdrawing":@"Withdrawing",
-        @"completed":@"Completed", @"dead":@"Dead account"};
+        @"completed":@"Completed", @"item_verification":@"Item verification", @"dead":@"Dead account"};
     return SHDWLocalizedText(titles[status ?: @"unset"] ?: @"Not set");
 }
 NSDictionary<NSString *, NSNumber *> *SHDWBackupOrderDateBounds(NSString *period, NSDate *date, NSCalendar *calendar) {
@@ -79,8 +79,14 @@ NSArray<NSDictionary *> *SHDWBackupDetailFields(NSDictionary *snapshot, NSString
     if (String(snapshot[@"error"])) [fields addObject:Row(@"Error", SHDWLocalizedText(snapshot[@"error"]))];
     [fields addObject:Row(@"Backup size", size)];
     [fields addObject:@{@"label":SHDWLocalizedText(@"Backup date"), @"value":Display(date), @"fullWidth":@YES}];
+    NSString *appleRelayEmail = String(snapshot[@"appleRelayEmail"]);
+    if (appleRelayEmail)
+        [fields addObject:@{@"label":SHDWLocalizedText(@"Login email"), @"value":appleRelayEmail, @"fullWidth":@YES}];
+    NSString *icloudAppleID = String(snapshot[@"icloudAppleID"]);
+    if (icloudAppleID)
+        [fields addObject:@{@"label":SHDWLocalizedText(@"Apple ID"), @"value":icloudAppleID, @"fullWidth":@YES}];
     NSString *note = String(snapshot[@"note"]);
     if ([note stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
-        [fields addObject:@{@"label":SHDWLocalizedText(@"Note"), @"value":note, @"fullWidth":@YES}];
+        [fields addObject:@{@"label":SHDWLocalizedText(@"Note"), @"value":note, @"fullWidth":@YES, @"selectable":@YES}];
     return [fields copy];
 }

@@ -104,6 +104,8 @@ static NSError *Problem(NSString *message) { return [NSError errorWithDomain:@"f
 @property(nonatomic,strong) NSDictionary *target;
 @property(nonatomic,strong) NSDictionary *fingerprint;
 @property(nonatomic,strong) NSArray *keychain;
+@property(nonatomic,copy) NSString *icloudAppleID;
+@property(nonatomic) NSUInteger icloudReads;
 @property(nonatomic,strong) NSDictionary *preferences;
 @property(nonatomic) BOOL corruptPreferencesRestore;
 @property(nonatomic) BOOL failCurrentIdentifier;
@@ -126,6 +128,7 @@ static NSError *Problem(NSString *message) { return [NSError errorWithDomain:@"f
 @property(nonatomic,strong) NSDictionary *physicalPreferences;
 @end
 @implementation FakeBackend
+- (NSString *)currentICloudAppleID { self.icloudReads++; return self.icloudAppleID; }
 - (NSDictionary *)resolveBundle:(NSString *)bundleID error:(NSError **)error { (void)error; [self.calls addObject:@"resolve"]; Check([bundleID isEqual:BID],@"invalid bundle reached backend"); return self.target; }
 - (NSString *)currentVendorIdentifierForTarget:(NSDictionary *)target error:(NSError **)error { (void)target;[self.calls addObject:@"current-vendor"];if(self.failCurrentIdentifier){if(error)*error=Problem(@"Cannot read current vendor identifier");return nil;}return self.fingerprint[@"data"][@"VendorIdentifier"] ?: @""; }
 - (BOOL)stopTarget:(NSDictionary *)target error:(NSError **)error { (void)target;(void)error;[self.calls addObject:@"stop"];self.stopped=YES;return YES; }
@@ -212,6 +215,9 @@ static void DirectoryBackupTests(NSString *base) {
     Check([inventory[@"logicalSize"] isEqual:info[@"logicalSize"]] && [inventory[@"fileChecksums"] isEqual:@"none"],
           @"outgoing inventory did not record file sizes");
     for (NSDictionary *entry in inventory[@"entries"]) Check(!entry[@"sha256"], @"switch inventory read file contents");
+    Check([info[@"fileChecksums"] isEqual:@"none"], @"directory capture checksum policy");
+    for (NSDictionary *entry in info[@"entries"]) Check(!entry[@"sha256"], @"directory capture generated a file hash");
+
     Check([SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
           [NSString stringWithFormat:@"directory capture verification failed: %@", error]);
     Check([Get(saved, @"Documents/.hidden") isEqual:Bytes(@"alpha")] && !Get(saved, MCM) &&
@@ -223,8 +229,25 @@ static void DirectoryBackupTests(NSString *base) {
           @"out-of-tree hardlink was accepted");
     Check(!unlink(externalLink.fileSystemRepresentation), @"remove out-of-tree hardlink fixture");
     ReplacePreservingMetadata(saved, @"Documents/.hidden", Bytes(@"omega"));
+    Check([SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
+          @"directory verification still reads file hashes");
+    NSDictionary *oldDirectory = LegacyChecksums(info, roots, @{});
+    Check([SHDWStateArchive verifyDirectoryPath:backup info:oldDirectory progress:nil error:&error],
+          @"older directory file hashes must be ignored");
+    HistoricalTimes(savedFile, 1200000200);
+    SetBirth(savedFile, 1200000100, 5678);
+    Check(!chmod(savedFile.fileSystemRepresentation, 0640), @"change ordinary directory file mode");
+    NSDictionary *relaxedTimes = Times(savedFile);
+    Check([SHDWStateArchive verifyDirectoryPath:backup info:oldDirectory progress:nil error:&error] &&
+          [relaxedTimes isEqual:Times(savedFile)], @"directory verification rejects or rewrites changed times and ordinary permissions");
+    Check(!chmod(savedFile.fileSystemRepresentation, 04755), @"set unsafe mode fixture");
     Check(![SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
-          @"same-size directory payload corruption was accepted");
+          @"directory verification accepted elevated permissions");
+    Check(!chmod(savedFile.fileSystemRepresentation, 0640), @"restore ordinary mode");
+    Put(saved, @"Documents/.hidden", Bytes(@"cut"));
+    Check(![SHDWStateArchive verifyDirectoryPath:backup info:info progress:nil error:&error],
+          @"directory verification accepted changed file size");
+    Put(saved, @"Documents/.hidden", Bytes(@"omega"));
     Check([Get(source, @"Documents/.hidden") isEqual:Bytes(@"alpha")], @"saved data shares the source inode");
 }
 
@@ -796,6 +819,43 @@ static void StateTests(NSString *base) {
     puts("app-state split snapshots: independent packages, missing/corrupt/swapped state rejection, pending state pin, obsolete format rejection, preferences final verification and atomic preservation passed");
     puts("app-state store: IDFV updates, metadata, stop guards, atomic failure, malformed-live-fingerprint recovery and exact restoration passed");
 }
+@interface SystemPreferencesBackend : FakeBackend
+@property(nonatomic) BOOL corruptSystemReadback;
+@property(nonatomic,copy) NSString *systemField;
+@property(nonatomic) BOOL systemDisabled;
+@end
+@implementation SystemPreferencesBackend
+- (BOOL)systemPreferencesEnabled { return !self.systemDisabled; }
+- (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target error:(NSError **)error {
+    NSDictionary *captured=[super capturePreferencesForTarget:target error:error];
+    if (!self.corruptSystemReadback || ![self.calls containsObject:@"restore-preferences"]) return captured;
+    NSString *field=self.systemField?:@"system";
+    NSMutableDictionary *changed=[captured mutableCopy];NSMutableArray *system=[captured[field]mutableCopy];
+    NSMutableDictionary *record=[system[0]mutableCopy];record[[field isEqual:@"permissions"]?@"granted":@"value"]=[field isEqual:@"permissions"]?@NO:(id)@"incorrect readback";system[0]=record;changed[field]=system;return changed;
+}
+- (BOOL)restorePreferences:(NSDictionary *)records target:(NSDictionary *)target error:(NSError **)error {
+    NSDictionary *current=self.preferences;
+    BOOL result=[super restorePreferences:records target:target error:error];
+    if(result)for(NSString *field in @[@"system",@"permissions"])if((!records[field]||self.systemDisabled)&&current[field]){NSMutableDictionary *preserved=[self.preferences mutableCopy];preserved[field]=current[field];self.preferences=preserved;}
+    return result;
+}
+@end
+static void SystemPreferenceArchiveTests(NSString *base) {
+    for (NSString *field in @[@"system",@"permissions"]) for (NSNumber *directory in @[@NO,@YES]) for (NSNumber *legacy in @[@NO,@YES]) for (NSNumber *disabled in @[@NO,@YES]) {
+        NSString *fixture=[base stringByAppendingPathComponent:[NSString stringWithFormat:@"system-prefs-%@-%@-%@-%@",field,directory,legacy,disabled]];
+        NSString *data=[fixture stringByAppendingPathComponent:@"data"],*root=[fixture stringByAppendingPathComponent:@"store"];Mk(data);Mk(root);Check(!chmod(root.fileSystemRepresentation,0700),@"private system preference store");Put(data,@"Documents/saved",Bytes(@"saved"));
+        SystemPreferencesBackend *backend=[SystemPreferencesBackend new];backend.systemField=field;backend.calls=[NSMutableArray new];backend.target=@{@"bundleID":BID,@"token":@"system-preference-install",@"version":@"1",@"build":@"1",@"containers":@{@"data":data},@"keychainGroups":@[]};backend.fingerprint=FP(A,@"saved",NO);backend.keychain=@[];
+        NSArray *saved=[field isEqual:@"permissions"]?@[@{@"identifier":BID,@"service":@"kTCCServiceCamera",@"granted":@YES}]:@[@{@"domain":@"com.apple.mt.lastLaunch",@"key":@"launches",@"identifier":BID,@"value":[NSDate dateWithTimeIntervalSince1970:123.125]}];
+        NSMutableDictionary *preferences=[@{@"version":@1,@"records":@[]}mutableCopy];if(!legacy.boolValue)preferences[field]=saved;backend.preferences=preferences;
+        NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];store.usesDirectoryBackups=directory.boolValue;Check(store&&[store backupBundle:BID metadata:nil error:&error],@"capture system preference archive");
+        NSArray *current=[field isEqual:@"permissions"]?@[@{@"identifier":BID,@"service":@"kTCCServiceCamera",@"granted":@NO}]:@[@{@"domain":@"com.apple.mt.lastLaunch",@"key":@"launches",@"identifier":BID,@"value":@"current"}];backend.preferences=@{@"version":@1,@"records":@[],field:current};backend.fingerprint=FP(B,@"current",NO);
+        backend.systemDisabled=disabled.boolValue;
+        if(!legacy.boolValue&&!disabled.boolValue){backend.corruptSystemReadback=YES;Reset(backend);Check(![store restoreBundle:BID idfv:A saveCurrent:NO error:&error]&&![backend.calls containsObject:@"restore-fingerprint"],@"incorrect system preference readback passed verification or committed identity");backend.corruptSystemReadback=NO;}
+        if(disabled.boolValue)backend.corruptSystemReadback=YES;
+        Reset(backend);Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,[NSString stringWithFormat:@"restore system preferences: %@",error]);Check([backend.preferences[field]isEqual:(legacy.boolValue||disabled.boolValue)?current:saved],@"system preference archive restore, disabled switch or legacy preservation failed");
+    }
+    puts("system preference/permission archives: tar/directory roundtrip, system-only mismatch blocks identity commit, retry, disabled switch bypass and legacy current-value preservation passed");
+}
 static void RecoveryAndCatalogTests(NSString *base) {
     NSString *data=[base stringByAppendingPathComponent:@"recovery-data"],*extra=[base stringByAppendingPathComponent:@"recovery-extension"],*root=[base stringByAppendingPathComponent:@"recovery-store"];
     Mk(data);Mk(extra);Mk(root);Check(!chmod(root.fileSystemRepresentation,0700),@"private recovery store");Put(data,@"Documents/content",Bytes(@"archived"));Put(data,MCM,Bytes(@"registration"));
@@ -868,6 +928,99 @@ static ino_t FileInode(NSString *root, NSString *relative) {
 }
 @end
 
+static void DirectoryReinstallTests(NSString *base, BOOL legacy) {
+    base = [base stringByAppendingPathComponent:legacy ? @"legacy-reinstall" : @"directory-reinstall"];
+    NSString *root = [base stringByAppendingPathComponent:@"directory-reinstall-store"];
+    NSString *old = [base stringByAppendingPathComponent:@"directory-reinstall-old"];
+    NSString *live = [base stringByAppendingPathComponent:@"directory-reinstall-live"];
+    NSString *oldExtension = [base stringByAppendingPathComponent:@"directory-reinstall-old-extension"];
+    NSString *extension = [base stringByAppendingPathComponent:@"directory-reinstall-extension"];
+    NSString *shared = [base stringByAppendingPathComponent:@"directory-reinstall-shared"];
+    NSString *external = [shared stringByAppendingPathComponent:BID];
+    NSString *index = @"Library/WebKit/WebsiteData/IndexedDB";
+    NSString *link = [index stringByAppendingPathComponent:@"v0"];
+    Put(old, [index stringByAppendingPathComponent:@"old"], Bytes(@"old web data"));
+    Put(old, @"StoreKit/receipt", Bytes(@"old receipt"));
+    Put(oldExtension, @"state", Bytes(@"old extension"));
+    Put(external, @"state", Bytes(@"old external"));
+    Check(!symlink([old stringByAppendingPathComponent:index].fileSystemRepresentation,
+                   [old stringByAppendingPathComponent:link].fileSystemRepresentation), @"old absolute WebKit link");
+    Check(!symlink([old stringByAppendingPathComponent:index].fileSystemRepresentation,
+                   [old stringByAppendingPathComponent:@"Library/IndexedDB-alias"].fileSystemRepresentation),
+          @"old direct Library link");
+    NSDictionary *libraryTimes = HistoricalTimes([old stringByAppendingPathComponent:@"Library"], 1200000100);
+    FakeBackend *backend = [FakeBackend new];
+    backend.calls = [NSMutableArray new];
+    backend.fingerprint = FP(A, @"archived", YES);
+    backend.keychain = @[];
+    backend.preferences = @{};
+    backend.target = @{@"bundleID":BID, @"token":@"old-install", @"version":@"1", @"build":@"1",
+        @"containers":@{@"data":old, @"scope-extension":oldExtension}, @"externalPaths":@[external], @"keychainGroups":@[]};
+    NSError *error = nil;
+    SHDWAppStateStore *store = [[SHDWAppStateStore alloc] initWithRoot:root backend:backend error:&error];
+    store.usesDirectoryBackups = !legacy;
+    Check([store backupBundle:BID metadata:nil error:&error] != nil, error.localizedDescription);
+    store.usesDirectoryBackups = YES;
+    NSString *saved = SnapshotPath(root, A, @"data/containers/data");
+    ino_t indexInode = legacy ? 0 : FileInode(saved, index);
+    Check([NSFileManager.defaultManager removeItemAtPath:old error:&error] &&
+          [NSFileManager.defaultManager removeItemAtPath:oldExtension error:&error], @"remove prior installed containers");
+    Put(live, [index stringByAppendingPathComponent:@"current"], Bytes(@"current web data"));
+    Put(live, @"StoreKit/receipt", Bytes(@"current receipt"));
+    if (!legacy) Put(live, @"Library/SplashBoard/state", Bytes(@"current system state"));
+    Put(live, @"SystemData/state", Bytes(@"current system directory"));
+    Put(live, @"NewAppData/value", Bytes(@"new app data"));
+    Put(extension, @"state", Bytes(@"current extension"));
+    Put(external, @"state", Bytes(@"current external"));
+    Check(!symlink([old stringByAppendingPathComponent:index].fileSystemRepresentation,
+                   [live stringByAppendingPathComponent:link].fileSystemRepresentation), @"migrated stale WebKit link");
+    backend.fingerprint = FP(B, @"upgraded", YES);
+    backend.target = @{@"bundleID":BID, @"token":@"new-install", @"version":@"2", @"build":@"2",
+        @"containers":@{@"data":live, @"scope-extension":extension}, @"externalPaths":@[external], @"keychainGroups":@[]};
+    if (!legacy) {
+        NSString *savedLink = [saved stringByAppendingPathComponent:link];
+        NSString *oldLinkTarget = [old stringByAppendingPathComponent:index];
+        Check(!unlink(savedLink.fileSystemRepresentation) && !symlink("/different-target", savedLink.fileSystemRepresentation),
+              @"create altered parked link");
+        Reset(backend);
+        Check(![store restoreBundle:BID idfv:A saveCurrent:YES error:&error] &&
+              ![error.userInfo[@"stateMayBePartial"] boolValue] &&
+              FileInode(saved, index) == indexInode && Get(live, @"NewAppData/value"), @"altered link reached directory exchange");
+        Check(!unlink(savedLink.fileSystemRepresentation) && !symlink(oldLinkTarget.fileSystemRepresentation, savedLink.fileSystemRepresentation),
+              @"restore original parked link target");
+    }
+    Reset(backend);
+    store.progressHandler = ^(NSDictionary *event) {
+        if ([event[@"stage"] isEqual:@"keychain"]) @throw [NSException exceptionWithName:@"Fixture" reason:@"interrupt after publishing remapped data" userInfo:nil];
+    };
+    Check(![store restoreBundle:BID idfv:A saveCurrent:YES error:&error] && [error.userInfo[@"stateMayBePartial"] boolValue],
+          [NSString stringWithFormat:@"reinstall did not reach durable parked data: %@", error]);
+    store.progressHandler = nil;
+    Reset(backend);
+    Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error] != nil,
+          [NSString stringWithFormat:@"resume restore after Vinted-style reinstall: %@", error]);
+    Check((legacy || FileInode(live, index) == indexInode) && [Get(live, [link stringByAppendingPathComponent:@"old"]) isEqual:Bytes(@"old web data")],
+          @"reinstall lost the saved directory inode or its relocated absolute link");
+    Check([Get(live, @"Library/IndexedDB-alias/old") isEqual:Bytes(@"old web data")] &&
+          (!legacy || [Times([live stringByAppendingPathComponent:@"Library"]) isEqual:libraryTimes]),
+          @"reinstall failed to relocate a direct Library link or preserve the exchanged Library timestamps");
+    Check([Get(live, @"StoreKit/receipt") isEqual:Bytes(@"current receipt")] &&
+          (legacy || [Get(live, @"Library/SplashBoard/state") isEqual:Bytes(@"current system state")]) &&
+          [Get(live, @"SystemData/state") isEqual:Bytes(@"current system directory")], @"reinstall replaced current system data");
+    Check([Get(extension, @"state") isEqual:Bytes(@"old extension")] &&
+          (legacy ? !Get(external, @"state") : [Get(external, @"state") isEqual:Bytes(@"old external")]) && !Get(live, @"NewAppData/value"),
+          @"reinstall failed to switch the extension or park new app data");
+    NSDictionary *parked = [NSDictionary dictionaryWithContentsOfFile:SnapshotPath(root, B, @"manifest.plist")];
+    Check([SHDWStateArchive verifyDirectoryPath:SnapshotPath(root, B, @"data") info:parked[@"archiveInfo"] progress:nil error:&error],
+          [NSString stringWithFormat:@"reinstall produced an inconsistent parked backup: %@", error]);
+    Reset(backend);
+    Check([store restoreBundle:BID idfv:B saveCurrent:YES error:&error] != nil,
+          [NSString stringWithFormat:@"restore upgraded environment: %@", error]);
+    Check([Get(live, [link stringByAppendingPathComponent:@"current"]) isEqual:Bytes(@"current web data")] &&
+          [Get(live, @"NewAppData/value") isEqual:Bytes(@"new app data")], @"upgraded environment lost app data or kept a stale link");
+    puts("directory reinstall: remapped container paths, scoped links, system data and save-current passed");
+}
+
 static void DirectoryRotationTests(NSString *base) {
     NSString *root = [base stringByAppendingPathComponent:@"rotation-store"];
     NSString *live = [base stringByAppendingPathComponent:@"rotation-live"];
@@ -879,7 +1032,7 @@ static void DirectoryRotationTests(NSString *base) {
     FakeBackend *backend = [CapturedKeychainBackend new];
     backend.calls = [NSMutableArray new];
     backend.fingerprint = FP(B, @"parked", YES);
-    backend.keychain = @[@{@"account":@"parked"}];
+    backend.keychain = @[@{@"account":@"parked", @"v_Data":Bytes(@"parked@privaterelay.appleid.com")}];
     backend.preferences = @{@"theme":@"parked"};
     backend.target = @{@"bundleID":BID, @"token":@"rotation-install", @"version":@"1", @"build":@"1",
         @"containers":@{@"data":live, @"scope-group":group, @"scope-extension":extension},
@@ -905,6 +1058,11 @@ static void DirectoryRotationTests(NSString *base) {
     NSDictionary *state = [store exportBundle:BID idfv:B part:@"state" expectedStateSHA:exported[@"stateSHA"] error:&error];
     Check(exported && state, @"directory state export failed");
     NSMutableDictionary *edited = [manifest mutableCopy];
+    edited[@"appleRelayEmail"] = @"different@privaterelay.appleid.com";
+    NSData *mismatchedMetadata = [NSPropertyListSerialization dataWithPropertyList:edited format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+    Check(![store importBundle:BID idfv:B manifest:mismatchedMetadata state:state[@"data"] expectedManifestSHA:exported[@"manifestSHA"] error:&error] &&
+          [error.userInfo[@"errorCode"] isEqual:@"invalid_archive"], @"state import accepted an unrelated relay email");
+    [edited removeObjectForKey:@"appleRelayEmail"]; // Legacy manifests can omit the derived field.
     edited[@"title"] = @"Updated parked name";
     NSData *editedBytes = [NSPropertyListSerialization dataWithPropertyList:edited format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
     store.progressHandler = ^(NSDictionary *event) {
@@ -931,7 +1089,7 @@ static void DirectoryRotationTests(NSString *base) {
     backend.stopped = NO;
     backend.requiresStoppedValidation = YES;
     backend.fingerprint = FP(A, @"live", YES);
-    backend.keychain = @[@{@"account":@"live"}];
+    backend.keychain = @[@{@"account":@"live", @"v_Data":Bytes(@"outgoing@private.icloud.com")}];
     backend.preferences = @{@"theme":@"live"};
     Put(live, @"Documents/live", Bytes(@"live document"));
     Put(live, @"Library/HTTPStorages/state", Bytes(@"live HTTP"));
@@ -988,6 +1146,8 @@ static void DirectoryRotationTests(NSString *base) {
           [ReadData(live, @"Library/HTTPStorages/state") isEqual:Bytes(@"parked HTTP")] &&
           [backend.preferences[@"theme"] isEqual:@"parked"] && [backend.keychain.firstObject[@"account"] isEqual:@"parked"], @"rotation lost scoped data or logical state");
     Check(![store restoreBundle:BID idfv:B saveCurrent:YES error:&error], @"consumed environment accepted for a second restore");
+    NSDictionary *outgoing = [NSDictionary dictionaryWithContentsOfFile:[a stringByAppendingPathComponent:@"manifest.plist"]];
+    Check([outgoing[@"appleRelayEmail"] isEqual:@"outgoing@private.icloud.com"], @"directory switch lost the outgoing relay email");
     NSDictionary *active = [store queryCatalogBundle:BID query:@{} error:&error][@"currentSnapshot"];
     Check([active[@"activeWithoutBackup"] boolValue] && ![active[@"unavailable"] boolValue] &&
           [active[@"idfv"] isEqual:B] && [active[@"size"] isEqual:@0], @"consumed active environment displayed as damaged");
@@ -1112,7 +1272,7 @@ static void DirectoryRotationTests(NSString *base) {
           [NSString stringWithFormat:@"discarded active metadata left a backup row: %@", error]);
     puts("directory rotation: inode-preserving scoped exchange, protected paths, interrupted cursor and state replay, legacy and reset recovery passed");
 }
-int main(int argc,const char *argv[]){@autoreleasepool{Check(argc==3,@"fixture arguments");NSString *base=[NSString stringWithUTF8String:argv[1]];Mk(base);if(!strcmp(argv[2],"stress"))Stress(base);else{DirectoryRotationTests(base);SettleTimingTests(base);ArchiveTests(base);RestoredMtimeTests(base);ResetBaselineArchiveTests(base);BackupResetTests(base);RestoreCurrentBackupTests(base);DiscardResetTests(base);StatePreferenceReplayTests(base);HardlinkTests(base);ReinstallationTests(base);StateTests(base);RecoveryAndCatalogTests(base);}return 0;}}
+int main(int argc,const char *argv[]){@autoreleasepool{Check(argc==3,@"fixture arguments");NSString *base=[NSString stringWithUTF8String:argv[1]];Mk(base);if(!strcmp(argv[2],"stress"))Stress(base);else{DirectoryReinstallTests(base,NO);DirectoryReinstallTests(base,YES);DirectoryRotationTests(base);SettleTimingTests(base);ArchiveTests(base);RestoredMtimeTests(base);ResetBaselineArchiveTests(base);BackupResetTests(base);RestoreCurrentBackupTests(base);DiscardResetTests(base);StatePreferenceReplayTests(base);HardlinkTests(base);ReinstallationTests(base);StateTests(base);SystemPreferenceArchiveTests(base);RecoveryAndCatalogTests(base);}return 0;}}
 '''
 
 

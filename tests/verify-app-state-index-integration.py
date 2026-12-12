@@ -27,6 +27,12 @@ static NSDictionary *Page(SHDWAppStateStore *store,NSDictionary *query) {
     NSError *error=nil;NSDictionary *page=[store queryCatalogBundle:BID query:query error:&error];
     Check(page!=nil,[NSString stringWithFormat:@"query %lu %@ failed: %@",(unsigned long)call,query,error]);return page;
 }
+static NSDictionary *AppleTokenRecord(NSString *audience, NSString *email) {
+    NSData *claims = [NSJSONSerialization dataWithJSONObject:@{@"iss":@"https://appleid.apple.com", @"aud":audience, @"sub":@"fixture-user", @"email":email} options:0 error:NULL];
+    NSString *segment = [[claims base64EncodedStringWithOptions:0] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"="]];
+    segment = [[segment stringByReplacingOccurrencesOfString:@"+" withString:@"-"] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    return @{@"acct":@"custom-login", @"v_Data":Bytes([NSString stringWithFormat:@"{\"token\":\"eyJhbGciOiJSUzI1NiJ9.%@.signature\"}",segment])};
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     Check(argc==2,@"index integration arguments");NSString *base=@(argv[1]),*live=[base stringByAppendingPathComponent:@"live"],*root=[base stringByAppendingPathComponent:@"backups"];Mk(live);Put(live,@"Documents/value",Bytes(@"saved"));
     FakeBackend *backend=[FakeBackend new];backend.calls=[NSMutableArray new];backend.keychain=@[];backend.preferences=@{};
@@ -34,7 +40,22 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];Check(store!=nil,error.localizedDescription);
     __block NSString *current=A;store.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return current;};
     NSArray *ids=@[A,B,C],*regions=@[@"FR",@"GB",@"FR"],*titles=@[@"Été Paris",@"London",@"Paris second"];
-    for(NSUInteger i=0;i<ids.count;i++){backend.fingerprint=IndexedFP(ids[i],regions[i]);Reset(backend);Check([store backupBundle:BID metadata:@{@"title":titles[i],@"note":i==1?@"SUMMER travel":@""} error:&error]!=nil,error.localizedDescription);}
+    NSString *relay=@"signin-fixture@privaterelay.appleid.com";
+    NSString *firstAppleID=@"first@example.com";
+    backend.icloudAppleID=firstAppleID;
+    NSDictionary *oldEmail=@{@"acct":@"unrelated-key", @"v_Data":Bytes(@"alternate@private.icloud.com")};
+    NSDictionary *relayRecord=@{@"v_Data":Bytes(relay)};
+    NSArray *keychainBySnapshot=@[@[oldEmail,AppleTokenRecord(BID,relay)],
+        @[oldEmail,AppleTokenRecord(@"other.fixture", @"alternate@private.icloud.com")],@[oldEmail,relayRecord]];
+    for(NSUInteger i=0;i<ids.count;i++){
+        backend.fingerprint=IndexedFP(ids[i],regions[i]);backend.keychain=keychainBySnapshot[i];Reset(backend);
+        NSDictionary *manifest=[store backupBundle:BID metadata:@{@"title":titles[i],@"note":i==1?@"SUMMER travel":@""} error:&error];
+        Check(manifest!=nil,error.localizedDescription);
+        Check(i==2?!manifest[@"appleRelayEmail"]:[manifest[@"appleRelayEmail"]isEqual:i==0?relay:@"alternate@private.icloud.com"],@"unexpected relay email in manifest");
+        Check(i==0?[manifest[@"icloudAppleID"]isEqual:firstAppleID]:!manifest[@"icloudAppleID"],@"only target Apple sign-in can capture the primary iCloud account");
+    }
+    Check(backend.icloudReads==1,@"other backups looked up the iCloud account");
+    backend.icloudAppleID=@"later@example.com";
     NSString *secondBundle=@"other.state.fixture",*secondApp=[root stringByAppendingPathComponent:secondBundle];
     Check([NSFileManager.defaultManager copyItemAtPath:[root stringByAppendingPathComponent:BID] toPath:secondApp error:&error],@"second application legacy backup fixture");
     for(NSString *idfv in ids){NSString *manifestPath=[[[secondApp stringByAppendingPathComponent:@"snapshots"]stringByAppendingPathComponent:idfv]stringByAppendingPathComponent:@"manifest.plist"];NSMutableDictionary *manifest=[[NSDictionary dictionaryWithContentsOfFile:manifestPath]mutableCopy];manifest[@"bundleID"]=secondBundle;Check([manifest writeToFile:manifestPath atomically:YES]&&!chmod(manifestPath.fileSystemRepresentation,0600),@"second app manifest identity");}
@@ -46,12 +67,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSMutableDictionary *before=[NSMutableDictionary new];for(NSString *bundle in @[BID,secondBundle])for(NSString *idfv in ids)for(NSString *name in @[@"manifest.plist",@"data.tar.zst",@"state.tar.zst"]){NSString *path=[[[[root stringByAppendingPathComponent:bundle]stringByAppendingPathComponent:@"snapshots"]stringByAppendingPathComponent:idfv]stringByAppendingPathComponent:name];before[path]=[NSData dataWithContentsOfFile:path];}
     Method method=class_getClassMethod(SHDWStateArchive.class,@selector(readPayloadsAtPath:info:names:error:));originalPayloadRead=method_getImplementation(method);method_setImplementation(method,(IMP)ObservedPayloadRead);
     NSDictionary *page=Page(store,@{@"limit":@1});Check([page[@"total"]isEqual:@3]&&[page[@"items"]count]==1&&[page[@"hasMore"]boolValue],@"initial pagination");Check([page[@"items"][0][@"idfv"]isEqual:A],@"active backup not first");Check(page[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanTrue&&page[@"currentSnapshot"][@"deleteLocked"]==(__bridge id)kCFBooleanTrue,@"migration lost manifest deletion lock or boolean type");Check(payloadReads==6,@"initial migration did not read all applications identity payloads");
+    Check([page[@"items"][0][@"appleRelayEmail"]isEqual:relay]&&[page[@"currentSnapshot"][@"appleRelayEmail"]isEqual:relay],@"index rebuild lost relay email");
+    Check([page[@"currentSnapshot"][@"icloudAppleID"]isEqual:firstAppleID],@"index rebuild lost first iCloud Apple ID");
     for(NSString *path in before)Check([before[path]isEqual:[NSData dataWithContentsOfFile:path]],@"index changed original backup bytes");
     NSUInteger warm=payloadReads;NSDictionary *other=[store queryCatalogBundle:secondBundle query:@{} error:&error];Check([other[@"total"]isEqual:@3]&&payloadReads==warm,@"initial migration omitted other applications");
     Check(other[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanFalse,@"legacy manifest deletion lock did not default false");
     page=Page(store,@{@"refresh":@YES});Check(payloadReads==warm,@"normal refresh repeated archive migration");
     page=Page(store,@{@"search":@"missing"});Check([page[@"total"]isEqual:@0]&&[page[@"currentSnapshot"][@"idfv"]isEqual:A]&&[page[@"currentIDFV"]isEqual:A],@"filtered query lost active backup or identity");
     page=Page(store,@{@"search":@"  summer  "});Check([page[@"total"]isEqual:@1]&&[page[@"items"][0][@"idfv"]isEqual:B],@"title/note case-insensitive search");
+    Check([page[@"items"][0][@"appleRelayEmail"]isEqual:@"alternate@private.icloud.com"],@"index lost plain relay email");
+    Check([Page(store,@{@"search":relay})[@"total"]isEqual:@0],@"backup search included relay email");
     page=Page(store,@{@"region":@"FR",@"limit":@1,@"offset":@1});Check([page[@"total"]isEqual:@2]&&[page[@"items"]count]==1&&! [page[@"hasMore"]boolValue],@"JSON region filtering and second page");Check(payloadReads==warm,@"warm search/list decoded state archives");
     for(NSDictionary *query in @[@{@"limit":@0},@{@"limit":@YES},@{@"offset":@(-1)},@{@"limit":@201},@{@"search":@42},@{@"refresh":@1},@{@"unknown":@YES}]){error=nil;Check(![store queryCatalogBundle:BID query:query error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"invalid_request"],@"malformed query accepted");}
     Check([store editBundle:BID idfv:A metadata:@{@"title":@"Renamed",@"note":@"updated note"} error:&error],error.localizedDescription);page=Page(store,@{@"search":@"renamed"});Check([page[@"total"]isEqual:@1],@"edit did not update index");Check(page[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanTrue,@"edit lost deletion lock");
@@ -79,14 +104,18 @@ int main(int argc,const char **argv) {@autoreleasepool {
     backend.fingerprint=IndexedFP(A,@"FR");current=A;Reset(backend);
     Check([store backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;NSMutableDictionary *fresh=[IndexedFP(@"44444444-4444-4444-8444-444444444444",@"FR")mutableCopy];fresh[@"locked"]=@YES;backend.fingerprint=fresh;return @{@"verified":@YES};} error:&error]!=nil,error.localizedDescription);
     current=backend.fingerprint[@"data"][@"VendorIdentifier"];page=Page(store,@{@"search":@"renamed"});Check([page[@"items"][0][@"status"]isEqual:SHDWBackupStatusResetCompleted],@"backup/reset completion status lost");
+    Check([page[@"items"][0][@"appleRelayEmail"]isEqual:relay],@"backup/reset lost relay email");
+    Check([page[@"items"][0][@"icloudAppleID"]isEqual:firstAppleID]&&backend.icloudReads==1,@"replacement backup looked up or changed the first iCloud Apple ID");
     NSUInteger count=[Page(store,@{})[@"total"]unsignedIntegerValue];Reset(backend);NSString *discarded=current;
     Check([store discardAndResetBundle:BID expectedIDFV:discarded reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;NSMutableDictionary *fresh=[IndexedFP(@"55555555-5555-4555-8555-555555555555",@"FR")mutableCopy];fresh[@"locked"]=@YES;backend.fingerprint=fresh;return @{@"verified":@YES};} error:&error]!=nil,error.localizedDescription);current=backend.fingerprint[@"data"][@"VendorIdentifier"];
     Check([Page(store,@{})[@"total"]unsignedIntegerValue]==count,@"discard created a phantom backup index row");
     NSString *firstRoot=[base stringByAppendingPathComponent:@"first-reset-backups"];
     SHDWAppStateStore *firstStore=[[SHDWAppStateStore alloc]initWithRoot:firstRoot backend:backend error:&error];Check(firstStore!=nil,error.localizedDescription);backend.fingerprint=IndexedFP(A,@"FR");Reset(backend);
+    firstStore.usesDirectoryBackups=YES;backend.icloudAppleID=nil;backend.keychain=@[AppleTokenRecord(BID,relay)];
     firstStore.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return backend.fingerprint[@"data"][@"VendorIdentifier"];};
     Check([firstStore backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;NSMutableDictionary *fresh=[IndexedFP(B,@"GB")mutableCopy];fresh[@"locked"]=@YES;backend.fingerprint=fresh;return @{@"verified":@YES};} error:&error]!=nil,error.localizedDescription);
     page=Page(firstStore,@{});Check([page[@"items"]count]==1&&[page[@"items"][0][@"status"]isEqual:SHDWBackupStatusResetCompleted],@"first backup/reset before any query lost lifecycle status");
+    Check(!page[@"items"][0][@"icloudAppleID"]&&[page[@"items"][0][@"appleRelayEmail"]isEqual:relay]&&backend.icloudReads==2,@"missing iCloud account blocked backup or gained an Apple ID");
     NSString *businessRoot=[base stringByAppendingPathComponent:@"business-backups"];
     SHDWAppStateStore *businessStore=[[SHDWAppStateStore alloc]initWithRoot:businessRoot backend:backend error:&error];Check(businessStore!=nil,error.localizedDescription);
     __block NSString *businessCurrent=A;businessStore.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return businessCurrent;};

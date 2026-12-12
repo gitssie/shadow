@@ -2,6 +2,7 @@
 #import "BackupActionsViewController.h"
 #import "BackupMetadataViewController.h"
 #import "BackupBusinessViewController.h"
+#import "Screens/Home/IPSwitchDialogViewController.h"
 #import "Views/SheetViewController.h"
 #import "Services/BackupService.h"
 #import "Services/BackupPolicy.h"
@@ -19,12 +20,16 @@ static NSString *CanonicalIDFV(NSString *value) { return [value isKindOfClass:NS
 static NSString *Abbreviate(NSString *value) { return value.length > 16 ? [NSString stringWithFormat:@"%@…%@", [value substringToIndex:8], [value substringFromIndex:value.length - 6]] : (value ?: @"—"); }
 static NSString *BackupDate(id value) { if (![value isKindOfClass:NSDate.class]) return @"—"; NSDateFormatter *format = [NSDateFormatter new]; format.dateFormat = @"MM-dd HH:mm"; return [format stringFromDate:value]; }
 static UIColor *BusinessColor(NSString *status) {
-    if ([status isEqual:@"ordered"] || [status isEqual:@"printed"] || [status isEqual:@"awaiting_inspection"]) return UIColor.systemOrangeColor;
+    if ([status isEqual:@"listing"]) return UIColor.systemIndigoColor;
+    if ([status isEqual:@"listed"]) return SHDWAccent();
+    if ([status isEqual:@"ordered"]) return [UIColor colorWithRed:235/255.0 green:90/255.0 blue:40/255.0 alpha:1];
+    if ([status isEqual:@"printed"] || [status isEqual:@"awaiting_inspection"]) return UIColor.systemOrangeColor;
     if ([status isEqual:@"shipped"]) return UIColor.systemBlueColor;
     if ([status isEqual:@"withdrawing"]) return UIColor.systemPurpleColor;
     if ([status isEqual:@"completed"]) return UIColor.systemGreenColor;
+    if ([status isEqual:@"item_verification"]) return [SHDWDestructiveColor() colorWithAlphaComponent:0.85];
     if ([status isEqual:@"dead"]) return SHDWDestructiveColor();
-    return [@[@"listing", @"listed"] containsObject:status ?: @""] ? SHDWAccent() : UIColor.secondaryLabelColor;
+    return UIColor.secondaryLabelColor;
 }
 static NSString *ProgressTitle(NSDictionary *event) {
     NSString *stage = event[@"stage"] ?: @"";
@@ -308,6 +313,12 @@ static NSString *ProgressTitle(NSDictionary *event) {
     for (UIButton *button in tools.arrangedSubviews) { [button.widthAnchor constraintEqualToConstant:32].active = YES; [button.heightAnchor constraintEqualToConstant:44].active = YES; }
     [tools.widthAnchor constraintEqualToConstant:128].active = YES; [tools.heightAnchor constraintEqualToConstant:44].active = YES;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:tools];
+    UIButton *ipSwitchButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [ipSwitchButton setImage:SHDWIPSwitchSymbol(20) forState:UIControlStateNormal]; ipSwitchButton.tintColor = SHDWAccent();
+    [ipSwitchButton addTarget:self action:@selector(chooseIPSwitch) forControlEvents:UIControlEventTouchUpInside];
+    ipSwitchButton.accessibilityLabel = SHDWText(@"Switch IP"); ipSwitchButton.accessibilityIdentifier = @"backup.switch-ip";
+    [ipSwitchButton.widthAnchor constraintEqualToConstant:32].active = YES; [ipSwitchButton.heightAnchor constraintEqualToConstant:44].active = YES;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:ipSwitchButton];
     self.searchOverlay = [UIView new]; self.searchOverlay.backgroundColor = UIColor.whiteColor; self.searchOverlay.layer.cornerRadius = 16; self.searchOverlay.layer.shadowColor = UIColor.blackColor.CGColor; self.searchOverlay.layer.shadowOpacity = 0.12; self.searchOverlay.layer.shadowRadius = 12; self.searchOverlay.layer.shadowOffset = CGSizeMake(0, 4); self.searchOverlay.hidden = YES; self.searchOverlay.accessibilityIdentifier = @"backup.search.overlay"; self.searchOverlay.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:self.searchOverlay];
     self.searchField = [UISearchTextField new]; self.searchField.placeholder = SHDWText(@"Search titles and notes"); self.searchField.accessibilityLabel = self.searchField.placeholder; self.searchField.accessibilityIdentifier = @"backup.search.field"; self.searchField.backgroundColor = UIColor.clearColor; self.searchField.textColor = SHDWInk(); self.searchField.tintColor = SHDWAccent(); self.searchField.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont systemFontOfSize:15]]; self.searchField.adjustsFontForContentSizeCategory = YES; self.searchField.clearButtonMode = UITextFieldViewModeWhileEditing; self.searchField.returnKeyType = UIReturnKeyDone; self.searchField.autocorrectionType = UITextAutocorrectionTypeNo; self.searchField.autocapitalizationType = UITextAutocapitalizationTypeNone; [self.searchField addTarget:self action:@selector(searchChanged) forControlEvents:UIControlEventEditingChanged]; [self.searchField addTarget:self action:@selector(finishSearchEditing) forControlEvents:UIControlEventEditingDidEndOnExit];
     self.searchField.translatesAutoresizingMaskIntoConstraints = NO; [self.searchOverlay addSubview:self.searchField];
@@ -316,6 +327,12 @@ static NSString *ProgressTitle(NSDictionary *event) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(orderDateContextChanged) name:UIApplicationSignificantTimeChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(orderDateContextChanged) name:NSSystemTimeZoneDidChangeNotification object:nil];
     UITapGestureRecognizer *outside = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(collapseSelector)]; outside.cancelsTouchesInView = NO; outside.delegate = self; [self.view addGestureRecognizer:outside];
+}
+- (void)chooseIPSwitch {
+    if (self.working) return;
+    [self closeSearch];
+    [self.selector setExpanded:NO animated:NO];
+    [SHDWIPSwitchDialogViewController presentFromViewController:self];
 }
 - (void)toggleDateOrder {
     if (self.loading || self.working || [SHDWOperationCoordinator isRunning]) return;
@@ -494,6 +511,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
     self.businessFilterButton.enabled = self.sortButton.enabled;
     self.tableHeight.constant = self.visibleCatalog.count ? self.visibleCatalog.count * 60 + (self.hasMore ? 44 : 0) : 140;
     BOOL busy = self.working || [SHDWOperationCoordinator isRunning];
+    ((UIButton *)self.navigationItem.leftBarButtonItem.customView).enabled = !busy;
     BOOL pending = self.restorePending;
     BOOL recoveryActive = [self.liveIDFV isEqual:CanonicalIDFV(self.recoverySnapshot[@"idfv"])];
     BOOL canAct = pending ? (self.recoverySnapshot && SHDWBackupCanRestore(self.recoverySnapshot, recoveryActive)) :
@@ -599,11 +617,12 @@ static NSString *ProgressTitle(NSDictionary *event) {
     [business addTarget:self action:@selector(showBusiness:) forControlEvents:UIControlEventTouchUpInside];
     BOOL hasOrderDate = [item[@"orderedAt"] isKindOfClass:NSDate.class];
     CGFloat businessWidth = hasBusinessStatus ? ceil([businessTitle sizeWithAttributes:@{NSFontAttributeName:business.titleLabel.font}].width) + 2 : 22;
-    UILabel *ordered = [UILabel new]; ordered.text = hasOrderDate ? BackupDate(item[@"orderedAt"]) : @""; ordered.font = [UIFont monospacedDigitSystemFontOfSize:8 weight:UIFontWeightRegular]; ordered.textColor = UIColor.secondaryLabelColor; ordered.textAlignment = NSTextAlignmentRight;
+    UILabel *ordered = [UILabel new]; ordered.text = hasOrderDate ? BackupDate(item[@"orderedAt"]) : @""; ordered.font = [UIFont monospacedDigitSystemFontOfSize:9 weight:UIFontWeightRegular]; ordered.textColor = SHDWAccent(); ordered.textAlignment = NSTextAlignmentRight;
+    CGFloat orderedWidth = hasOrderDate ? ceil([ordered.text sizeWithAttributes:@{NSFontAttributeName:ordered.font}].width) + 2 : 0;
     ordered.accessibilityLabel = [NSString stringWithFormat:@"%@: %@", SHDWText(@"Order date"), ordered.text]; ordered.accessibilityIdentifier = [@"backup.ordered-at." stringByAppendingString:item[@"idfv"]];
     UIButton *more = [UIButton buttonWithType:UIButtonTypeSystem]; [more setImage:SHDWSymbol(@"ellipsis", 17) forState:UIControlStateNormal]; more.tintColor = SHDWInk(); more.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", item[@"title"], SHDWText(@"Backup actions")]; more.accessibilityIdentifier = [@"backup.actions." stringByAppendingString:item[@"idfv"]]; [more addTarget:self action:@selector(showActions:) forControlEvents:UIControlEventTouchUpInside];
     for (UIView *view in @[name, fingerprint, digest, details, ordered, business, more]) { view.translatesAutoresizingMaskIntoConstraints = NO; [cell.contentView addSubview:view]; }
-    [NSLayoutConstraint activateConstraints:@[[name.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [name.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10], [name.trailingAnchor constraintEqualToAnchor:ordered.leadingAnchor constant:-6], [business.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [business.widthAnchor constraintEqualToConstant:businessWidth], [business.heightAnchor constraintEqualToConstant:16], [business.trailingAnchor constraintEqualToAnchor:more.leadingAnchor constant:-2], [ordered.widthAnchor constraintEqualToConstant:hasOrderDate ? 56 : 0], [ordered.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [ordered.trailingAnchor constraintEqualToAnchor:business.leadingAnchor constant:hasOrderDate ? -6 : 0], [owner.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [owner.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.leadingAnchor constraintEqualToAnchor:regionAnchor.trailingAnchor constant:6], [fingerprint.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.widthAnchor constraintEqualToConstant:12], [fingerprint.heightAnchor constraintEqualToConstant:12], [digest.leadingAnchor constraintEqualToAnchor:fingerprint.trailingAnchor constant:6], [digest.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:5], [details.leadingAnchor constraintGreaterThanOrEqualToAnchor:digest.trailingAnchor constant:8], [details.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16], [details.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [more.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-6], [more.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor], [more.widthAnchor constraintEqualToConstant:44], [more.heightAnchor constraintEqualToConstant:32]]]; cell.accessibilityIdentifier = [@"backup.snapshot." stringByAppendingString:item[@"idfv"]]; return cell;
+    [NSLayoutConstraint activateConstraints:@[[name.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [name.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10], [name.trailingAnchor constraintEqualToAnchor:ordered.leadingAnchor constant:-6], [business.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [business.widthAnchor constraintEqualToConstant:businessWidth], [business.heightAnchor constraintEqualToConstant:16], [business.trailingAnchor constraintEqualToAnchor:more.leadingAnchor constant:4], [ordered.widthAnchor constraintEqualToConstant:orderedWidth], [ordered.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [ordered.trailingAnchor constraintEqualToAnchor:business.leadingAnchor constant:hasOrderDate ? -4 : 0], [owner.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [owner.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.leadingAnchor constraintEqualToAnchor:regionAnchor.trailingAnchor constant:6], [fingerprint.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.widthAnchor constraintEqualToConstant:12], [fingerprint.heightAnchor constraintEqualToConstant:12], [digest.leadingAnchor constraintEqualToAnchor:fingerprint.trailingAnchor constant:6], [digest.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:5], [details.leadingAnchor constraintGreaterThanOrEqualToAnchor:digest.trailingAnchor constant:8], [details.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16], [details.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [more.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-6], [more.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [more.widthAnchor constraintEqualToConstant:44], [more.heightAnchor constraintEqualToConstant:32]]]; cell.accessibilityIdentifier = [@"backup.snapshot." stringByAppendingString:item[@"idfv"]]; return cell;
 }
 - (void)applyUpdatedSnapshot:(NSDictionary *)snapshot {
     NSMutableArray *items = [self.catalog mutableCopy];

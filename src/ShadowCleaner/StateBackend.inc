@@ -135,7 +135,7 @@ static NSDictionary *StateWorker(NSString *mode, NSDictionary *target, NSString 
     if ([mode hasPrefix:@"state-fingerprint-"] || [mode isEqual:@"state-registration"]) value = StateMobileFingerprint(mode, target, request);
     else if ([mode hasPrefix:@"state-preferences-"]) {
         Require(getppid() == keychainParent && TargetStopped(target), @"The application must remain stopped while preferences are accessed");
-        if ([mode isEqual:@"state-preferences-capture"]) value = StateCapturePreferences(target);
+        if ([mode isEqual:@"state-preferences-capture"]) value = request[@"includeSystem"] ? StateCapturePreferencesIncludingSystem(target, [request[@"includeSystem"] boolValue]) : StateCapturePreferences(target);
         else {
             if ([mode isEqual:@"state-preferences-restore"]) StateRestorePreferences(request[@"preferences"], target);
             else StateValidatePreferences(request[@"preferences"], target);
@@ -172,8 +172,36 @@ static BOOL StateFailure(NSError **error, NSException *exception) {
 @property(nonatomic, strong) SHDWScopedWorker *restoreWorker;
 @property(nonatomic, copy) SHDWStateProgress prepareRestoreWorkerProgress;
 @end
+static NSString *StateReadICloudAppleID(void) {
+    @try {
+        static dispatch_once_t once;
+        static Class accountStoreClass;
+        dispatch_once(&once, ^{
+            if (dlopen("/System/Library/Frameworks/Accounts.framework/Accounts", RTLD_LAZY | RTLD_LOCAL) &&
+                dlopen("/System/Library/PrivateFrameworks/AppleAccount.framework/AppleAccount", RTLD_LAZY | RTLD_LOCAL))
+                accountStoreClass = NSClassFromString(@"ACAccountStore");
+        });
+        id store = [accountStoreClass new];
+        SEL primary = sel_registerName("aa_primaryAppleAccount");
+        SEL username = sel_registerName("username");
+        id account = [store respondsToSelector:primary] ? ((id(*)(id, SEL))objc_msgSend)(store, primary) : nil;
+        return [account respondsToSelector:username] ? ((id(*)(id, SEL))objc_msgSend)(account, username) : nil;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
 @implementation NativeStateBackend
+- (BOOL)systemPreferencesEnabled { return systemPreferencesEnabledForOperation; }
 - (instancetype)init { if ((self = [super init])) _queries = [NSMutableDictionary new]; return self; }
+- (NSString *)currentICloudAppleID {
+    __block NSString *appleID = nil;
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        appleID = StateReadICloudAppleID();
+        dispatch_semaphore_signal(completed);
+    });
+    return dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0 ? appleID : nil;
+}
 - (NSDictionary *)resolveBundle:(NSString *)bundleID error:(NSError **)error {
     @try {
         NSDictionary *scope = Resolve(bundleID), *authority = scope[@"target"];
@@ -263,13 +291,33 @@ static void RequireStateTargetAuthority(NSDictionary *authority) {
     @catch (NSException *exception) { StateFailure(error, exception); return nil; }
 }
 - (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target error:(NSError **)error {
-    @try { id result = StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-capture", nil); Require([result isKindOfClass:NSDictionary.class], @"Invalid captured application preferences"); return result; } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
+    return [self capturePreferencesForTarget:target includingSystemPreferences:YES error:error];
+}
+- (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target includingSystemPreferences:(BOOL)includeSystem error:(NSError **)error {
+    @try {
+        id result = StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-capture", @{@"includeSystem":@(includeSystem)});
+        Require([result isKindOfClass:NSDictionary.class], @"Invalid captured application preferences");
+        NSMutableDictionary *captured = [result mutableCopy];
+        if (includeSystem && systemPreferencesEnabledForOperation) captured[@"permissions"] = StateCapturePermissions(target[@"authority"]);
+        return captured;
+    } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
 }
 - (BOOL)validatePreferences:(NSDictionary *)preferences target:(NSDictionary *)target error:(NSError **)error {
-    @try { StateValidatePreferences(preferences, target[@"authority"]); return YES; } @catch (NSException *exception) { return StateFailure(error, exception); }
+    @try {
+        StateValidatePreferences(preferences, target[@"authority"]);
+        if (systemPreferencesEnabledForOperation) StateCapturePermissions(target[@"authority"]);
+        return YES;
+    } @catch (NSException *exception) { return StateFailure(error, exception); }
 }
 - (BOOL)restorePreferences:(NSDictionary *)preferences target:(NSDictionary *)target error:(NSError **)error {
-    @try { StateParent(); Require([self assertStopped:target error:error], @"The application must remain stopped before preferences are restored"); mutated = YES; StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-restore", @{@"preferences":preferences}); return YES; } @catch (NSException *exception) { return StateFailure(error, exception); }
+    @try {
+        StateParent(); Require([self assertStopped:target error:error], @"The application must remain stopped before preferences are restored");
+        StateValidatePreferences(preferences, target[@"authority"]);
+        mutated = YES;
+        StateRestorePermissions(preferences[@"permissions"], target[@"authority"], YES);
+        StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-restore", @{@"preferences":preferences});
+        return YES;
+    } @catch (NSException *exception) { return StateFailure(error, exception); }
 }
 - (NSArray *)captureKeychainForTarget:(NSDictionary *)target error:(NSError **)error {
     @try { Require([self assertStopped:target error:error], @"The application must remain stopped while credentials are captured"); id records = StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-export", nil); Require([records isKindOfClass:NSArray.class], @"Invalid captured credentials"); return records; } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
@@ -320,30 +368,10 @@ static NSArray *StateConciseCatalog(NSArray *catalog) {
 static NSString *StateExternalIdentity(id settings) {
     NSString *current=@"";if(settings){Require([settings isKindOfClass:NSDictionary.class],@"Invalid Shadow settings");id fingerprint=settings[@"Fingerprint_Data"];if(fingerprint){Require([fingerprint isKindOfClass:NSDictionary.class],@"Invalid Shadow fingerprint");id identity=fingerprint[@"VendorIdentifier"];if(identity){Require([identity isKindOfClass:NSString.class],@"Invalid current IDFV");current=[[NSUUID alloc]initWithUUIDString:identity].UUIDString;Require(current.length>0,@"Invalid current IDFV");}}}return current;
 }
-static NSArray<NSString *> *StateExternalIdentityPaths(NSString *root,NSString *preferencesPath) {
-    NSString *persisted=root.length?[root stringByAppendingPathComponent:preferencesPath]:preferencesPath;
-    return [persisted isEqual:preferencesPath]?@[preferencesPath]:@[persisted,preferencesPath];
-}
-#ifndef SHDW_STATE_IDENTITY_PATHS
-#import <Shadow/JBPath.h>
-#define SHDW_STATE_IDENTITY_PATHS() StateExternalIdentityPaths(shdw_jbroot_prefix(), @SHADOW_PREFS_PLIST)
-#endif
 static NSString *StateReadExternalIdentity(NSString *identifier) {
     Require(CFPreferencesSynchronize(CFSTR(SHADOW_PREFS_PLIST),CFSTR("mobile"),kCFPreferencesAnyHost),@"Cannot synchronize current Shadow identity");
     CFPropertyListRef value=CFPreferencesCopyValue((__bridge CFStringRef)identifier,CFSTR(SHADOW_PREFS_PLIST),CFSTR("mobile"),kCFPreferencesAnyHost);
-    NSString *current=StateExternalIdentity(CFBridgingRelease(value));
-    if(current.length)return current;
-    NSMutableSet *visited=[NSMutableSet new];BOOL sawValidRoot=NO;
-    for(NSString *path in SHDW_STATE_IDENTITY_PATHS()) {
-        if([visited containsObject:path])continue;[visited addObject:path];
-        NSError *readError=nil;NSData *bytes=[NSData dataWithContentsOfFile:path options:0 error:&readError];
-        if(!bytes){if([readError.domain isEqual:NSCocoaErrorDomain]&&readError.code==NSFileReadNoSuchFileError)continue;Require(NO,@"Cannot read persisted Shadow identity");}
-        if(!bytes.length&&sawValidRoot)continue;
-        id root=[NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:NULL error:NULL];
-        Require([root isKindOfClass:NSDictionary.class],@"Invalid persisted Shadow settings");
-        sawValidRoot=YES;current=StateExternalIdentity(root[identifier]);if(current.length)return current;
-    }
-    return @"";
+    return StateExternalIdentity(CFBridgingRelease(value));
 }
 static NSDictionary *StateErrorTerminal(NSError *error) {
     NSMutableDictionary *value=[@{@"ok":@NO,@"error":error.localizedDescription?:@"Application state operation failed",@"errorCode":error.userInfo[@"errorCode"]?:([error.domain isEqual:SHDWStateArchiveErrorDomain]?@"invalid_archive":@"operation_failed"),@"sourceDomain":error.domain?:SHDWAppStateErrorDomain,@"sourceCode":@(error?error.code:1),@"details":failureDetails?:@{},@"partial":@([error.userInfo[@"stateMayBePartial"]boolValue]),@"stateMayBePartial":@([error.userInfo[@"stateMayBePartial"]boolValue]),@"outcomeUnknown":@([error.userInfo[@"outcomeUnknown"]boolValue])} mutableCopy];
@@ -354,7 +382,7 @@ static NSDictionary *StateErrorTerminal(NSError *error) {
     return value;
 }
 #import "StateFingerprintQuery.inc"
-static BOOL StateExternalAction(NSString *action) { return [@[@"capabilities",@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalEdit",@"exportState",@"importState",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership"] containsObject:action]; }
+static BOOL StateExternalAction(NSString *action) { return [@[@"capabilities",@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalEdit",@"exportState",@"importState",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"] containsObject:action]; }
 static NSDictionary *StateSavedAction(SHDWAppStateStore *store,NSString *bundle,NSString *action,NSDictionary *request,NSError **error) {
     if([action isEqual:@"externalClaim"])return [store claimBundle:bundle idfv:request[@"idfv"] error:error];
     if([action isEqual:@"externalRelease"])return [store releaseBundle:bundle idfv:request[@"idfv"] error:error];
@@ -363,12 +391,13 @@ static NSDictionary *StateSavedAction(SHDWAppStateStore *store,NSString *bundle,
     return [store recheckBundle:bundle idfv:request[@"idfv"] error:error]?@{@"verified":@YES}:nil;
 }
 static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action, NSDictionary *request) {
-    NSArray *allowed=[action isEqual:@"exportState"]?@[@"idfv",@"part",@"stateSHA"]:[action isEqual:@"importState"]?@[@"idfv",@"manifest",@"state",@"expectedManifestSHA"]:[action isEqual:@"externalEdit"]?@[@"idfv",@"metadata"]:[@[@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership"] containsObject:action]?@[@"idfv"]:@[];
+    NSArray *allowed=[action isEqual:@"exportState"]?@[@"idfv",@"part",@"stateSHA"]:[action isEqual:@"importState"]?@[@"idfv",@"manifest",@"state",@"expectedManifestSHA"]:[action isEqual:@"externalEdit"]?@[@"idfv",@"metadata"]:[@[@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"] containsObject:action]?@[@"idfv"]:@[];
+    if ([@[@"cookieGet", @"cookieSet"] containsObject:action]) allowed = [action isEqual:@"cookieSet"] ? @[@"idfv", @"url", @"setCookies", @"requester"] : @[@"idfv", @"url", @"requester"];
     if([@[@"externalEdit",@"exportState",@"importState",@"externalDelete",@"externalVerify"]containsObject:action])allowed=[allowed arrayByAddingObject:@"requester"];
     if(request[@"requester"])Require([@[@"phone",@"rv"]containsObject:request[@"requester"]],@"Invalid backup requester");
     stateFailureCode=@"invalid_request";for(id key in request)Require([allowed containsObject:key],@"Unknown external application state option");
     NSError *error=nil;id result=nil;
-    if([action isEqual:@"capabilities"])result=@{@"apiVersion":@1,@"format":@"ShadowAppState2",@"operations":@[@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalEdit",@"exportState",@"importState",@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership"]};
+    if([action isEqual:@"capabilities"])result=@{@"apiVersion":@1,@"format":@"ShadowAppState2",@"operations":@[@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalEdit",@"exportState",@"importState",@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"]};
     else if([action isEqual:@"externalActiveFingerprint"]) {
         stateFailureCode=@"permission_denied";Require(geteuid()==0,@"Cannot enter fingerprint settings context");
         stateFailureCode=@"operation_failed";int lock=SessionLockForAccess(identifier,NO);
@@ -390,12 +419,18 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
                 store.currentIdentityProvider=^NSString *(NSString *bundle){return StateReadExternalIdentity(bundle);};
                 if([action isEqual:@"externalVerify"])store.progressHandler=StateProgressHandler(^(NSDictionary *frame){StateOutput(frame);});
                 if([action isEqual:@"externalBackupOverview"])result=[store backupOverviewBundle:identifier error:&error];
+                else if ([@[@"cookieGet", @"cookieSet"] containsObject:action]) {
+                    if ([action isEqual:@"cookieSet"] && ![request[@"setCookies"] isKindOfClass:NSArray.class]) {
+                        error = [NSError errorWithDomain:SHDWAppStateErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey:@"Expected Set-Cookie headers.", @"errorCode":@"invalid_request"}];
+                    } else result = [store cookiesBundle:identifier idfv:request[@"idfv"] URL:request[@"url"]
+                        setCookies:[action isEqual:@"cookieSet"] ? request[@"setCookies"] : nil error:&error];
+                }
                 else if([action isEqual:@"externalCatalog"]){
                     NSString *current=StateReadExternalIdentity(identifier);
                     NSArray *catalog=[store catalogBundle:identifier error:&error];if(catalog)result=@{@"bundle_id":identifier,@"current_idfv":current,@"backups":StateConciseCatalog(catalog)};
                 }else if([action isEqual:@"exportState"])result=[store exportBundle:identifier idfv:request[@"idfv"] part:request[@"part"] expectedStateSHA:request[@"stateSHA"] error:&error];
                 else if([action isEqual:@"importState"]){if([store importBundle:identifier idfv:request[@"idfv"] manifest:request[@"manifest"] state:request[@"state"] expectedManifestSHA:request[@"expectedManifestSHA"] error:&error])result=@{@"imported":@YES};}
-                else if([@[@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership"]containsObject:action])result=StateSavedAction(store,identifier,action,request,&error);
+                else if([@[@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"]containsObject:action])result=StateSavedAction(store,identifier,action,request,&error);
                 else if([store editBundle:identifier idfv:request[@"idfv"] metadata:request[@"metadata"] error:&error])result=@{@"edited":@YES};
             }
         } @finally{close(lock);}
@@ -479,6 +514,7 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
         } else {
             target = [backend resolveBundle:identifier error:&error];
             if (!target) return StateErrorTerminal(error);
+            if (resetting) { StateCaptureSystemPreferences(target[@"authority"]); StateCapturePermissions(target[@"authority"]); }
             preflight = StateWorkerValue(nil, target[@"authority"], resetting ? @"state-fingerprint-reset-check" : @"state-registration", nil);
         }
         NSDictionary *preparedGPS = resetting ? preflight[@"gps"] : nil;
@@ -508,7 +544,7 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
                 NSDictionary *fileScope = nil;
                 if (backedReset) {
                     NSMutableDictionary *scoped = [authority mutableCopy];
-                    scoped[@"preserveSplashBoard"] = @YES;
+                    scoped[@"preserveInstallData"] = @YES;
                     fileScope = scoped;
                 }
                 NSArray *steps = backedReset ? @[@"preferences", @"files", @"web", @"keychain", @"fingerprint"] :
@@ -537,8 +573,9 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
                                 for (NSString *host in @[@"any", @"current"])
                                     [records addObject:@{@"container":container, @"domain":query[@"domain"], @"host":host, @"values":@{}}];
                             }
+                            StateRestorePermissions(@[], authority, NO);
                             StateWorkerValue(nil, authority, @"state-preferences-restore",
-                                @{@"preferences":@{@"version":@1, @"records":records}});
+                                @{@"preferences":@{@"version":@1, @"records":records, @"system":@[], @"permissions":@[]}});
                         } else CleanupRunStep(authority,step,queries,fileScope);
                     }
                     resetStage=@"verify";StateParent();StateOutput(@{@"event":@"progress",@"progress":@{@"phase":@"reset",@"stage":@"verify"}});
@@ -546,6 +583,8 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
                         // The backup covers logical preferences. Keep unrelated
                         // host-specific plists and installed-bundle receipts in place.
                         NSDictionary *preferences = StateWorkerValue(nil, authority, @"state-preferences-capture", nil);
+                        Require(![preferences[@"system"] count], @"Application system preferences remained after cleanup");
+                        Require(!StateCapturePermissions(authority).count, @"Application permissions remained after cleanup");
                         for (NSDictionary *record in preferences[@"records"])
                             Require(![record[@"values"] count], @"Application preferences remained after cleanup");
                         CleanupVerify(authority, @[@"files", @"web", @"keychain", @"fingerprint"], queries, fileScope);

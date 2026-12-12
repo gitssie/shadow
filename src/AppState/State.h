@@ -28,6 +28,11 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
 - (BOOL)validateFingerprint:(NSDictionary *)fingerprint target:(NSDictionary *)target error:(NSError **)error;
 - (BOOL)restoreFingerprint:(NSDictionary *)fingerprint target:(NSDictionary *)target error:(NSError **)error;
 @optional
+- (BOOL)systemPreferencesEnabled;
+- (nullable NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target
+                          includingSystemPreferences:(BOOL)includeSystem error:(NSError **)error;
+// The primary iCloud account on this device, when available.
+- (nullable NSString *)currentICloudAppleID;
 // Stop and settle in one continuous quiet window, when supported by the backend.
 - (BOOL)stopTarget:(NSDictionary *)target settleFor:(NSTimeInterval)duration error:(NSError **)error;
 // Validate an imported Keychain payload against the live records already
@@ -66,6 +71,10 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
 - (nullable NSArray<NSDictionary *> *)catalogBundle:(NSString *)bundleID error:(NSError **)error;
 - (nullable NSDictionary *)exportBundle:(NSString *)bundleID idfv:(NSString *)idfv part:(NSString *)part expectedStateSHA:(nullable NSString *)sha error:(NSError **)error;
 - (BOOL)importBundle:(NSString *)bundleID idfv:(NSString *)idfv manifest:(NSData *)manifest state:(NSData *)state expectedManifestSHA:(NSString *)sha error:(NSError **)error;
+// A nil batch reads the Jar. A nonempty batch merges response Set-Cookie headers.
+// The currentIdentityProvider must return the current live IDFV.
+- (nullable NSDictionary *)cookiesBundle:(NSString *)bundleID idfv:(NSString *)idfv URL:(NSString *)url
+                             setCookies:(nullable NSArray<NSString *> *)headers error:(NSError **)error;
 - (BOOL)recheckBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error;
 // Restoration into the currently active IDFV is rejected.
 // Failed/partial restores stay pending; source identity restrictions still apply.

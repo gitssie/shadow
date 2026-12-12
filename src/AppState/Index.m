@@ -10,7 +10,7 @@
 
 static NSString *const IndexColumns =
     @"bundleID,idfv,title,note,date,version,build,digest,owner,size,Fingerprint_Data,"
-     "Fingerprint_Config,status,deleteLocked,businessStatus,orderedAt,businessNote,businessUpdatedAt";
+     "Fingerprint_Config,status,deleteLocked,businessStatus,orderedAt,businessNote,businessUpdatedAt,appleRelayEmail,icloudAppleID";
 
 static BOOL IndexError(NSError **error, NSString *message) {
     if (error)
@@ -283,7 +283,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         *result = sqlite3_errcode(_database);
         return NO;
     }
-    if (![self upgradeBusinessColumns:error]) {
+    if (![self upgradeColumns:error]) {
         *result = sqlite3_errcode(_database);
         return NO;
     }
@@ -291,7 +291,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     *result = SQLITE_OK;
     return YES;
 }
-- (BOOL)upgradeBusinessColumns:(NSError **)error {
+- (BOOL)upgradeColumns:(NSError **)error {
     sqlite3_stmt *statement = [self prepare:@"PRAGMA table_info(backup_entries)" values:@[] error:error];
     if (!statement)
         return NO;
@@ -304,14 +304,17 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     }
     sqlite3_finalize(statement);
     if (result != SQLITE_DONE)
-        return IndexError(error, @"Cannot inspect backup business fields.");
+        return IndexError(error, @"Cannot inspect backup index fields.");
     NSArray *additions = @[
+        @[ @"deleteLocked", @"INTEGER NOT NULL DEFAULT 0 CHECK(deleteLocked IN(0,1))" ],
         @[ @"businessStatus", @"TEXT NOT NULL DEFAULT 'unset'" ],
         @[ @"orderedAt", @"REAL" ],
         @[ @"businessNote", @"TEXT NOT NULL DEFAULT ''" ],
-        @[ @"businessUpdatedAt", @"REAL" ]
+        @[ @"businessUpdatedAt", @"REAL" ],
+        @[ @"appleRelayEmail", @"TEXT" ],
+        @[ @"icloudAppleID", @"TEXT" ]
     ];
-    if (![self execute:@"SAVEPOINT business_columns" error:error])
+    if (![self execute:@"SAVEPOINT upgrade_columns" error:error])
         return NO;
     BOOL ok = NO;
     @try {
@@ -325,11 +328,11 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
                             "CREATE INDEX IF NOT EXISTS backup_entries_ordered_at ON "
                             "backup_entries(bundleID,orderedAt DESC,idfv)" error:error])
             return NO;
-        ok = [self execute:@"RELEASE business_columns" error:error];
+        ok = [self execute:@"RELEASE upgrade_columns" error:error];
         return ok;
     } @finally {
         if (!ok)
-            [self execute:@"ROLLBACK TO business_columns; RELEASE business_columns" error:NULL];
+            [self execute:@"ROLLBACK TO upgrade_columns; RELEASE upgrade_columns" error:NULL];
     }
 }
 - (BOOL)requiresMigration {
@@ -492,7 +495,8 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         entry[@"digest"] ?: NSNull.null, entry[@"owner"] ?: @"phone", entry[@"size"],
         data ?: NSNull.null,
         json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : NSNull.null,
-        entry[@"status"], deleteLocked ?: @NO
+        entry[@"status"], deleteLocked ?: @NO, entry[@"appleRelayEmail"] ?: NSNull.null,
+        entry[@"icloudAppleID"] ?: NSNull.null
     ];
     NSArray *identity = @[ entry[@"bundleID"], entry[@"idfv"] ];
     if (![self execute:@"SAVEPOINT upsert_entry" error:error])
@@ -500,8 +504,8 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     BOOL ok = NO;
     @try {
         if (![self change:@"INSERT INTO backup_entries(bundleID,idfv,title,note,date,version,build,"
-                            "digest,owner,size,Fingerprint_Data,Fingerprint_Config,status,deleteLocked) "
-                            "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS "
+                            "digest,owner,size,Fingerprint_Data,Fingerprint_Config,status,deleteLocked,appleRelayEmail,icloudAppleID) "
+                            "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS "
                             "(SELECT 1 FROM backup_entries WHERE bundleID=? AND idfv=?)"
                       values:[values arrayByAddingObjectsFromArray:identity] error:error])
             return NO;
@@ -510,7 +514,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
                 arrayByAddingObjectsFromArray:identity];
             if (![self change:@"UPDATE backup_entries SET title=?,note=?,date=?,version=?,build=?,"
                                 "digest=?,owner=?,size=?,Fingerprint_Data=?,Fingerprint_Config=?,"
-                                "status=?,deleteLocked=? WHERE bundleID=? AND idfv=?"
+                                "status=?,deleteLocked=?,appleRelayEmail=?,icloudAppleID=? WHERE bundleID=? AND idfv=?"
                           values:updates error:error])
                 return NO;
         }
@@ -590,7 +594,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     NSArray *keys = @[
         @"bundleID", @"idfv", @"title", @"note", @"date", @"version", @"build", @"digest", @"owner", @"size",
         @"Fingerprint_Data", @"Fingerprint_Config", @"status", @"deleteLocked", @"businessStatus",
-        @"orderedAt", @"businessNote", @"businessUpdatedAt"
+        @"orderedAt", @"businessNote", @"businessUpdatedAt", @"appleRelayEmail", @"icloudAppleID"
     ];
     for (int i = 0; i < (int)keys.count; i++) {
         if (sqlite3_column_type(s, i) == SQLITE_NULL)

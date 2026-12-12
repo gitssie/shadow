@@ -96,8 +96,7 @@
     _working = working; self.modalInPresentation = working || self.cleanupCompleted; self.closeButton.enabled = !working; [self updateControls];
     self.closeButton.alpha = working ? 0.45 : 1;
     self.actionIcon.hidden = working || self.operationError != nil;
-    self.actionTitle.hidden = self.cleanupCompleted;
-    [self setActionLabel:self.cleanupCompleted ? @"Backup and cleanup complete" : (self.operationError ? @"Try again" : @"Backup and clean")];
+    [self setActionLabel:self.cleanupCompleted ? @"Done" : (self.operationError ? @"Try again" : @"Backup and clean")];
 }
 - (void)setActionLabel:(NSString *)title {
     self.actionTitle.text = SHDWText(title);
@@ -168,7 +167,7 @@
             [self requestSheetLayout];
             [self.presentationController.containerView layoutIfNeeded];
             [self scrollToView:self.action animated:NO];
-            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, self.action.accessibilityLabel);
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, SHDWText(@"Backup and cleanup complete"));
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 typeof(self) self = weakSelf;
                 if (self.cleanupCompleted && self.presentingViewController.presentedViewController == self && !self.isBeingDismissed)

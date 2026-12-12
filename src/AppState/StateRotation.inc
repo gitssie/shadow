@@ -133,10 +133,6 @@ static BOOL RestoreRotationMainContainerMtime(NSDictionary *context, id savedMti
     } @finally { close(fd); }
 }
 
-static BOOL ContainerRegistration(NSString *name) {
-    return [name hasPrefix:@".com.apple.mobile_container_manager."];
-}
-
 static BOOL StandardContainerFolder(NSString *name) {
     return [@[@"Documents", @"Library", @"tmp"] containsObject:name];
 }
@@ -156,8 +152,9 @@ static BOOL PlanRotationRoot(NSMutableArray *steps, NSString *prefix, NSString *
         if (failure != ENOENT) { errno = failure; return POSIXFail(error, @"Cannot inspect the saved Library directory."); }
     }
     for (NSString *name in [names.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
-        if ((!relative.length && ContainerRegistration(name)) ||
-            (Same(prefix, @"containers/data") && Same(relative, @"Library") && Same(name, @"SplashBoard"))) continue;
+        NSString *entry = [relative stringByAppendingPathComponent:name];
+        if (SHDWContainerRegistration(entry) ||
+            (Same(prefix, @"containers/data") && SHDWCurrentInstallData(entry))) continue;
         if (resetting && !relative.length && StandardContainerFolder(name)) {
             int l = RotationOpen(live, name), r = -1;
             @try {
@@ -263,10 +260,11 @@ static BOOL PlanExternalRotation(NSMutableArray *steps, NSDictionary *external, 
     }
     NSString *path = context[@"roots"][prefix];
     BOOL nested = StandardContainerFolder(parent);
-    BOOL protected = Same(prefix, @"containers/data") && Same(parent, @"Library") && Same(name, @"SplashBoard");
+    NSString *entry = [parent stringByAppendingPathComponent:name ?: @""];
+    BOOL protected = Same(prefix, @"containers/data") && SHDWSplashBoardData(entry);
     BOOL scaffold = Same(step[@"scaffold"], @YES) && Same(prefix, @"containers/data");
     if (!path || (!scaffold && (!RotationLeaf(name) || !(nested || Same(parent, @"")) ||
-        (!nested && ContainerRegistration(name)) || protected))) return Fail(error, @"Rotation step is outside its container.");
+        SHDWContainerRegistration(entry) || protected))) return Fail(error, @"Rotation step is outside its container.");
     int l = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int containers = RotationOpen(dataFD, @"containers");
     int r = containers < 0 ? -1 : RotationOpen(containers, prefix.lastPathComponent);
@@ -367,6 +365,7 @@ static BOOL PlanExternalRotation(NSMutableArray *steps, NSDictionary *external, 
     if ([context[@"externalPaths"] count]) manifest[@"externalPaths"] = context[@"externalPaths"];
     if (previous[@"deleteLocked"]) manifest[@"deleteLocked"] = previous[@"deleteLocked"];
     if (fingerprint[@"digest"]) manifest[@"digest"] = fingerprint[@"digest"];
+    SetBackupAppleMetadata(manifest, previous, keys, self.backend);
     return manifest;
 }
 
@@ -387,21 +386,18 @@ static BOOL PlanExternalRotation(NSMutableArray *steps, NSDictionary *external, 
     return WritePlistDataAt(fd, @"manifest.plist", encoded, error);
 }
 
-// Renames alter the metadata of the step parents, not the moved subtrees.
-static NSDictionary *FinalizeRotationInventory(NSDictionary *inventory, NSString *path, NSArray *steps, NSError **error) {
-    if (![inventory[@"sourceRoots"] count] || ![inventory[@"entries"] isKindOfClass:NSArray.class]) {
-        Fail(error, @"Staged directory metadata is unavailable.");
-        return nil;
+// Container roots and exchange parents remain in place during the exchange.
+static NSSet<NSString *> *RotationFixedParents(NSDictionary *roots, NSArray *steps) {
+    NSMutableSet *parents = [NSMutableSet setWithArray:roots.allKeys];
+    for (NSDictionary *step in steps) {
+        NSString *parent = Same(step[@"scaffold"], @YES) ? @"Library" : step[@"parent"];
+        if (parent.length) [parents addObject:[step[@"root"] stringByAppendingPathComponent:parent]];
     }
-    NSMutableSet *changed = [NSMutableSet setWithArray:[inventory[@"sourceRoots"] allKeys]];
-    for (NSDictionary *step in steps)
-        if ([step[@"parent"] length]) [changed addObject:[step[@"root"] stringByAppendingPathComponent:step[@"parent"]]];
-    NSMutableDictionary *updated = [NSMutableDictionary new];
-    for (NSString *name in changed) {
-        NSDictionary *entry = [SHDWStateArchive directoryEntryAtPath:[path stringByAppendingPathComponent:name] name:name error:error];
-        if (!entry) return nil;
-        updated[name] = entry;
-    }
+    return parents;
+}
+
+static NSDictionary *UpdateRotationInventory(NSDictionary *inventory, NSMutableDictionary *updated) {
+    if (!updated.count) return inventory;
     NSMutableArray *entries = [NSMutableArray new];
     for (NSDictionary *entry in inventory[@"entries"]) {
         NSString *name = entry[@"path"];
@@ -414,17 +410,84 @@ static NSDictionary *FinalizeRotationInventory(NSDictionary *inventory, NSString
     return info;
 }
 
+static NSDictionary *FinalizeRotationInventory(NSDictionary *inventory, NSString *path, NSArray *steps, NSError **error) {
+    if (![inventory[@"sourceRoots"] count] || ![inventory[@"entries"] isKindOfClass:NSArray.class]) {
+        Fail(error, @"Staged directory metadata is unavailable.");
+        return nil;
+    }
+    NSMutableDictionary *updated = [NSMutableDictionary new];
+    for (NSString *name in RotationFixedParents(inventory[@"sourceRoots"], steps)) {
+        NSDictionary *entry = [SHDWStateArchive directoryEntryAtPath:[path stringByAppendingPathComponent:name] name:name error:error];
+        if (!entry) return nil;
+        updated[name] = entry;
+    }
+    return [SHDWStateArchive directoryInfoForStorage:UpdateRotationInventory(inventory, updated)];
+}
+
+static NSDictionary *RotationParkedRoots(NSString *dataPath, NSDictionary *sources) {
+    NSMutableDictionary *roots = [NSMutableDictionary new];
+    for (NSString *prefix in sources) roots[prefix] = [dataPath stringByAppendingPathComponent:prefix];
+    return roots;
+}
+
 // Older in-flight transactions had no inventory staged before the exchange.
 static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *path,
                                            NSDictionary *context, NSArray *steps, NSError **error) {
     if (inventory) return FinalizeRotationInventory(inventory, path, steps, error);
     NSMutableDictionary *sources = [context[@"roots"] mutableCopy];
     [sources addEntriesFromDictionary:context[@"externalPaths"]];
-    NSMutableDictionary *roots = [NSMutableDictionary new];
-    for (NSString *name in sources) roots[name] = [path stringByAppendingPathComponent:name];
-    NSMutableDictionary *info = [[SHDWStateArchive inventoryDirectoryRoots:roots progress:nil error:error] mutableCopy];
+    NSMutableDictionary *info = [[SHDWStateArchive inventoryDirectoryRoots:RotationParkedRoots(path, sources)
+                                                                   progress:nil error:error] mutableCopy];
     if (info) info[@"sourceRoots"] = sources;
     return info;
+}
+
+static NSDictionary *RotationContainerSources(NSDictionary *mapping, NSDictionary *external) {
+    NSMutableDictionary *sources = [NSMutableDictionary dictionaryWithDictionary:external ?: @{}];
+    for (NSString *prefix in mapping) sources[prefix] = mapping[prefix][@"nativePath"];
+    return sources;
+}
+
+static BOOL RotationScopesMatch(NSDictionary *saved, NSDictionary *context) {
+    NSDictionary *roots = saved[@"roots"], *current = context[@"mapping"];
+    if (roots.count != current.count || !Same(saved[@"externalPaths"] ?: @{}, context[@"externalPaths"])) return NO;
+    for (NSString *prefix in roots)
+        if (!Same(roots[prefix][@"containerID"], current[prefix][@"containerID"])) return NO;
+    return YES;
+}
+
+static NSMutableDictionary *RotationLiveLinkRoots(NSDictionary *context) {
+    NSMutableDictionary *roots = [context[@"roots"] mutableCopy];
+    for (NSString *prefix in context[@"externalPaths"])
+        roots[prefix] = [context[@"externalPaths"][prefix] stringByDeletingLastPathComponent];
+    return roots;
+}
+
+static BOOL RemoveParkedInstallData(int stage, NSArray *steps, NSError **error) {
+    NSMutableSet *unused = [NSMutableSet setWithArray:SHDWInstallRootNames()];
+    for (NSDictionary *step in steps) {
+        // Older journals could exchange these items. Their parked copies are outgoing data.
+        if (Same(step[@"root"], @"containers/data") && Same(step[@"parent"], @""))
+            [unused removeObject:step[@"name"]];
+    }
+    if (!unused.count) return YES;
+    int data = RotationOpen(stage, @"data");
+    int containers = data < 0 ? -1 : RotationOpen(data, @"containers");
+    int main = containers < 0 ? -1 : RotationOpen(containers, @"data");
+    if (containers >= 0) close(containers);
+    if (data >= 0) close(data);
+    if (main < 0) return POSIXFail(error, @"Cannot open the parked main container.");
+    @try {
+        for (NSString *name in unused) {
+            struct stat st;
+            if (fstatat(main, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW)) {
+                if (errno == ENOENT) continue;
+                return POSIXFail(error, @"Cannot inspect parked installation data.");
+            }
+            if (!RemoveChild(main, name.fileSystemRepresentation, nil, error)) return NO;
+        }
+        return !fsync(main) || POSIXFail(error, @"Cannot synchronize the parked main container.");
+    } @finally { close(main); }
 }
 
 - (NSDictionary *)rotateDirectory:(SHDWStateDirectory *)directory source:(NSString *)incoming
@@ -476,8 +539,7 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
         }
         BOOL legacy = !resuming && Same(source[@"archiveInfo"][@"format"], @"pax");
         if (resuming && ![self accessManifest:source error:error]) return nil;
-        if (!legacy && (!Same(source[@"roots"], context[@"mapping"]) ||
-            !Same(source[@"externalPaths"] ?: @{}, context[@"externalPaths"]))) {
+        if (!legacy && !RotationScopesMatch(source, context)) {
             FailCode(error, @"container_scope_changed", @"The saved directory layout differs from the installed application.");
             return nil;
         }
@@ -505,6 +567,9 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
         if (![self.backend validatePreferences:payloads[@"preferences"] target:target error:error] ||
             ![self.backend validateFingerprint:payloads[@"fingerprint"] target:target error:error] ||
             ![self prepareIndexMutation:directory error:error]) return nil;
+        NSMutableDictionary *liveSources = [context[@"roots"] mutableCopy];
+        [liveSources addEntriesFromDictionary:context[@"externalPaths"]];
+        NSArray *incomingLinks = nil;
         if (!resuming) {
             NSDictionary *previous = nil;
             if (!resetRecovery) {
@@ -532,6 +597,15 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
             stage = RotationOpen(directory.fd, stageName);
             data = RotationOpen(saved, @"data");
             if (stage < 0 || data < 0) { POSIXFail(error, @"Cannot stage environment switch."); return nil; }
+            NSDictionary *info = source[@"archiveInfo"];
+            incomingLinks = [SHDWStateArchive directoryLinkRelocations:info
+                                             sources:info[@"sourceRoots"] destinations:liveSources error:error];
+            if (!incomingLinks) return nil;
+            if (incomingLinks.count) {
+                NSString *savedData = [incomingPath stringByAppendingPathComponent:@"data"];
+                if (![SHDWStateArchive applyDirectoryLinkRelocations:incomingLinks
+                        roots:RotationParkedRoots(savedData, liveSources) staging:-1 fixedParents:nil updatedEntries:nil error:error]) return nil;
+            }
             NSDictionary *outState = nil;
             if (saveCurrent) {
                 [self event:@"backup" stage:@"capture-state"];
@@ -567,12 +641,22 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
             journaled = YES;
         }
 
+        NSDictionary *oldSources = source[@"archiveInfo"][@"sourceRoots"];
         NSString *phase = journal[@"phase"];
         if (Same(phase, @"exchanging")) {
             if (data < 0) data = RotationOpen(saved, @"data");
             if (stage < 0) stage = RotationOpen(directory.fd, stageName);
             if (data < 0 || stage < 0) { POSIXFail(error, @"Cannot reopen saved rotation data."); return nil; }
-            if (![self applyRotationJournal:journal context:context directory:directory data:data stage:stage error:error]) return nil;
+            if (!incomingLinks)
+                incomingLinks = [SHDWStateArchive directoryLinkRelocations:source[@"archiveInfo"]
+                                                        sources:oldSources destinations:liveSources error:error];
+            if (!incomingLinks || ![self applyRotationJournal:journal context:context directory:directory data:data stage:stage error:error]) return nil;
+            if (incomingLinks.count) {
+                NSSet *fixed = RotationFixedParents(liveSources, journal[@"steps"]);
+                if (![self guard:context directory:directory refresh:NO error:error] ||
+                    ![SHDWStateArchive applyDirectoryLinkRelocations:incomingLinks roots:RotationLiveLinkRoots(context)
+                                                        staging:stage fixedParents:fixed updatedEntries:nil error:error]) return nil;
+            }
             journal[@"phase"] = phase = @"parking";
             if (!WritePlistAt(directory.fd, @"pending.plist", journal, error)) return nil;
         }
@@ -587,8 +671,19 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
                 if (![manifest isKindOfClass:NSMutableDictionary.class] || !Same(manifest[@"idfv"], outgoing)) {
                     if (error && !*error) Fail(error, @"The outgoing manifest changed."); return nil;
                 }
+                if (!RemoveParkedInstallData(stage, journal[@"steps"], error)) return nil;
                 NSDictionary *inventory = FinishParkedInventory(manifest[@"archiveInfo"], parkedData, context, journal[@"steps"], error);
-                if (!inventory || ![self validateArchiveOwnership:inventory error:error]) return nil;
+                if (!inventory) return nil;
+                NSArray *outgoingLinks = [SHDWStateArchive directoryLinkRelocations:inventory
+                                                     sources:oldSources destinations:liveSources error:error];
+                if (!outgoingLinks) return nil;
+                if (outgoingLinks.count) {
+                    NSMutableDictionary *updates = [NSMutableDictionary new];
+                    if (![SHDWStateArchive applyDirectoryLinkRelocations:outgoingLinks roots:RotationParkedRoots(parkedData, liveSources)
+                                                        staging:stage fixedParents:nil updatedEntries:updates error:error]) return nil;
+                    inventory = UpdateRotationInventory(inventory, updates);
+                }
+                if (![self validateArchiveOwnership:inventory error:error]) return nil;
                 manifest[@"archiveInfo"] = inventory;
                 if (!WritePlistAt(stage, @"manifest.plist", manifest, error)) return nil;
             }
@@ -689,7 +784,6 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
     NSString *idfv = manifest[@"idfv"];
     NSMutableDictionary *prefixes = [NSMutableDictionary new];
     for (NSString *prefix in context[@"mapping"]) prefixes[context[@"mapping"][prefix][@"containerID"]] = prefix;
-    NSMutableDictionary *linkRoots = [NSMutableDictionary new];
     NSMutableSet *identifiers = [NSMutableSet new];
     for (NSString *prefix in manifest[@"roots"]) {
         NSString *identifier = manifest[@"roots"][prefix][@"containerID"];
@@ -698,7 +792,6 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
             return nil;
         }
         [identifiers addObject:identifier];
-        linkRoots[prefix] = context[@"roots"][prefixes[identifier]];
     }
     NSString *stageName = [@".capture-" stringByAppendingString:NSUUID.UUID.UUIDString];
     NSString *stagePath = [directory.path stringByAppendingPathComponent:stageName];
@@ -718,8 +811,10 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
         }
         containers = RotationOpen(data, @"containers");
         if (containers < 0) { POSIXFail(error, @"Cannot open converted container storage."); return nil; }
-        NSMutableDictionary *sources = [context[@"roots"] mutableCopy];
-        [sources addEntriesFromDictionary:context[@"externalPaths"]];
+        NSMutableDictionary *mapping = [context[@"mapping"] mutableCopy];
+        for (NSString *prefix in manifest[@"roots"])
+            mapping[prefixes[manifest[@"roots"][prefix][@"containerID"]]] = manifest[@"roots"][prefix];
+        NSDictionary *sources = RotationContainerSources(mapping, context[@"externalPaths"]);
         NSMutableDictionary *parked = [NSMutableDictionary new], *extract = [NSMutableDictionary new];
         for (NSString *prefix in sources) {
             if (!MakeDirectory(containers, prefix.lastPathComponent.fileSystemRepresentation, self.ownerUID, self.ownerGID, NO, error)) return nil;
@@ -728,7 +823,8 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
         for (NSString *prefix in manifest[@"roots"]) extract[prefix] = parked[prefixes[manifest[@"roots"][prefix][@"containerID"]]];
         SHDWStateProgress progress = [self archiveProgressForPhase:@"restore"];
         NSArray *extracted = [SHDWStateArchive stageArchiveAtPath:[snapshotPath stringByAppendingPathComponent:@"data.tar.zst"]
-              info:manifest[@"archiveInfo"] roots:extract linkRoots:linkRoots progress:progress error:error];
+              info:manifest[@"archiveInfo"] roots:extract linkRoots:manifest[@"archiveInfo"][@"sourceRoots"]
+              progress:progress error:error];
         if (!extracted) return nil;
         NSMutableDictionary *renamed = [NSMutableDictionary new];
         for (NSString *prefix in manifest[@"roots"]) renamed[prefix] = prefixes[manifest[@"roots"][prefix][@"containerID"]];
@@ -765,7 +861,7 @@ static NSDictionary *FinishParkedInventory(NSDictionary *inventory, NSString *pa
             if (error && !*error) Fail(error, @"The legacy state changed during conversion."); return nil;
         }
         NSMutableDictionary *converted = [manifest mutableCopy];
-        converted[@"roots"] = context[@"mapping"];
+        converted[@"roots"] = mapping;
         converted[@"archiveInfo"] = info;
         if ([context[@"externalPaths"] count]) converted[@"externalPaths"] = context[@"externalPaths"];
         if (!WritePlistAt(stage, @"manifest.plist", converted, error) ||

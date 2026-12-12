@@ -143,10 +143,13 @@ static void FullContainerFixture(NSString *base) {
     count = 0; ContainerStep(target, @"files", NO, &count);
     Require(!count, @"full-container cleanup left application data");
     Put(root, @"Library/SplashBoard/Snapshots/system");
+    Put(root, @"StoreKit/receipt");
+    Put(root, @"SystemData/system");
     Put(root, @"Library/WebKit/old");
-    NSDictionary *scoped = @{@"bundleID":@"fixture.full", @"containers":@[container], @"preserveSplashBoard":@YES};
+    NSDictionary *scoped = @{@"bundleID":@"fixture.full", @"containers":@[container], @"preserveInstallData":@YES};
     ContainerStep(scoped, @"files", YES, &count);
     Require(count == 1 && Exists(root, @"Library/SplashBoard/Snapshots/system") &&
+            Exists(root, @"StoreKit/receipt") && Exists(root, @"SystemData/system") &&
             !Exists(root, @"Library/WebKit/old"), @"backed cleanup removed system-managed snapshot data");
     count = 0; ContainerStep(scoped, @"files", NO, &count);
     Require(!count, @"backed cleanup recheck counted protected snapshots");

@@ -2,24 +2,6 @@
 
 static NSDictionary *StateFingerprintSettings(NSString *identifier) {
     Require(CFPreferencesSynchronize(CFSTR(SHADOW_PREFS_PLIST),CFSTR("mobile"),kCFPreferencesAnyHost),@"Cannot synchronize Shadow fingerprint settings");
-    NSDictionary *first = nil;
-    NSMutableSet *visited = [NSMutableSet new];
-    for (NSString *path in SHDW_STATE_IDENTITY_PATHS()) {
-        if ([visited containsObject:path]) continue;
-        [visited addObject:path];
-        NSError *error = nil;
-        NSData *bytes = [NSData dataWithContentsOfFile:path options:0 error:&error];
-        if (!bytes) {
-            if ([error.domain isEqual:NSCocoaErrorDomain] && error.code == NSFileReadNoSuchFileError) continue;
-            Require(NO,@"Cannot read persisted Shadow settings");
-        }
-        if (!bytes.length && first) continue;
-        id root = [NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:NULL error:NULL];
-        Require([root isKindOfClass:NSDictionary.class],@"Invalid persisted Shadow settings");
-        if (!first) first = root;
-        if (root[identifier]) return root;
-    }
-    if (first) return first;
     NSArray *keys = @[identifier,SHDWGlobalEnabledID,SHDWSingleToggleMigrationID];
     id root = CFBridgingRelease(CFPreferencesCopyMultiple((__bridge CFArrayRef)keys,CFSTR(SHADOW_PREFS_PLIST),CFSTR("mobile"),kCFPreferencesAnyHost));
     Require(!root || [root isKindOfClass:NSDictionary.class],@"Invalid Shadow settings");

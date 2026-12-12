@@ -89,9 +89,23 @@ After stopping the app and its extensions, a switch exchanges the entries of
 authorized app, extension, and App Group containers. It also exchanges the
 app-specific WebKit, HTTPStorages, Cookies, Caches and Saved Application State
 entries in shared storage. Container roots, registration files and the main
-container's `Library/SplashBoard` stay in place. If that protected subtree is
+container's `StoreKit`, `SystemData` and `Library/SplashBoard` stay in place.
+Restoration accepts changed container UUID paths for matching container IDs and
+relocates scoped absolute links to the current paths. If `Library/SplashBoard` is
 present, the surrounding `Library` directory stays in place and the helper
 exchanges its eligible children.
+
+Directory manifests omit mutable `.binarycookies` files from entry metadata and
+logical byte totals. New directory captures use `fileChecksums=none` and do not
+hash regular file contents. Directory verification checks paths, types, ordinary
+permission safety, file sizes and link relationships. Stored timestamps, exact
+UID/GID/mode matches and older per-file hashes are outside directory verification.
+Metadata remains available for capture, link relocation and legacy conversion. These files remain in the data tree and participate in
+normal capture and directory exchange. Older Cookie entry records are ignored
+during directory verification and removed when an inventory is next published.
+Cookie file sizes, timestamps and hashes remain outside directory verification.
+Compressed PAX archives retain whole-archive checksum verification, extraction
+metadata restoration and their original verification rules.
 
 Each exchange is atomic on the same filesystem. The pending file records both
 IDFVs, pinned entries and progress so a retry can continue after an
@@ -116,6 +130,25 @@ data and configuration dictionaries without applying the current runtime configu
 schema; unknown fields and preference values are preserved. Container preference files remain in their
 original paths in the data archive; the preferences payload also records scoped
 iOS preference values for cache-coherent import and external preference domains. Restore locks the fingerprint through the backend.
+
+The optional `system` collection in that preference payload preserves individual
+application entries from the shared CFPreferences dictionaries used by Spotlight,
+MetricKit, background refresh, last launch and network-usage baselines. The
+optional `permissions` collection stores the selected application and extension
+IDs' native TCC service choices. Restoration replays allow/deny choices and
+checks native readback; limited Photos access is restored as full access, without
+saving selected assets. Clipboard authorization is excluded from capture and
+cleanup; restoration sets Paste from Other Apps to Allow, including for older
+snapshots. Clipboard contents are not handled. Notification and location
+authorization are not included. The Manager's **System preferences** switch defaults on and
+controls capture, cleanup, restoration and live verification together; disabling
+it leaves saved snapshot bytes intact. An operation passes its selected switch
+value to its workers. Older snapshots without `system` leave current system
+preferences unchanged and do not query these new domains for live verification.
+An explicitly empty `system` collection restores an empty application subset.
+Likewise, missing `permissions` preserves existing nonclipboard TCC choices;
+an empty collection clears only the selected app's nonclipboard services.
+The same switch gates both collections and the paste authorization default.
 
 A backup with the same IDFV updates that snapshot and retains title/note unless
 explicitly supplied. Staged data and state pass verification before publication

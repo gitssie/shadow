@@ -113,11 +113,12 @@ int main(void) { @autoreleasepool {
     assert(!SHDWBackupOrderDateBounds(@"all",NSDate.date,calendar).count);
     Editor *editor=Fixture(); NSTimeInterval start=NSDate.date.timeIntervalSince1970;
     assert(![EditableBusinessStatuses() containsObject:@"unset"] && [EditableBusinessStatuses() indexOfObject:@"printed"] == [EditableBusinessStatuses() indexOfObject:@"ordered"] + 1);
+    assert([EditableBusinessStatuses() indexOfObject:@"item_verification"] + 1 == [EditableBusinessStatuses() indexOfObject:@"dead"]);
     Select(editor,@"ordered");
     assert([editor.businessStatus isEqual:@"ordered"] && editor.hasOrderDate.on && !editor.orderDate.hidden && editor.suggestedOrderDate);
     assert(editor.orderDate.date.timeIntervalSince1970>=start && editor.orderDate.date.timeIntervalSince1970<=NSDate.date.timeIntervalSince1970);
     NSDate *first=editor.orderDate.date; Select(editor,@"ordered"); assert([editor.businessStatus isEqual:@"unset"] && editor.orderDate.date==first);
-    for(NSString *status in @[@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"dead"]){
+    for(NSString *status in @[@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"item_verification",@"dead"]){
         Select(editor,status); assert(editor.hasOrderDate.on && editor.orderDate.date==first);
     }
     editor.hasOrderDate.on=NO; [editor dateEnabledChanged]; assert(editor.orderDate.hidden);

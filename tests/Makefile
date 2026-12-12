@@ -198,6 +198,7 @@ verify-app-state:
 	python3 verify-app-state-index.py
 	python3 verify-app-state-index-integration.py
 	python3 verify-state-durability.py
+	python3 verify-cookie-jar.py
 
 verify-directory-exchange:
 	@work=$$(mktemp -d "$${TMPDIR:-/tmp}/shadow-directory-exchange.XXXXXX") || exit; \

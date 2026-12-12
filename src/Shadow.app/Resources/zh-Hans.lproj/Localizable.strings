@@ -317,6 +317,8 @@
 
 "TLS fingerprint" = "TLS 指纹";
 "Backup details" = "备份详情";
+"Login email" = "登陆邮箱";
+"Apple ID" = "Apple ID";
 "Show backup details" = "显示备份详情";
 "Show backup actions" = "显示备份操作";
 "Not set" = "未设置";
@@ -360,6 +362,7 @@
 "Shipped" = "已发货";
 "Awaiting inspection" = "待验货";
 "Withdrawing" = "提款中";
+"Item verification" = "验货宝";
 "Dead account" = "已死号";
 "Order date" = "出单时间";
 "Business note" = "业务备注";
@@ -381,3 +384,5 @@
 "Invalid backup sort field." = "无效的备份排序字段。";
 "Invalid order date filter." = "无效的出单时间筛选。";
 "Invalid order date range." = "无效的出单时间范围。";
+"System preferences" = "系统偏好";
+"Unable to save settings." = "无法保存设置。";

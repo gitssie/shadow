@@ -52,8 +52,7 @@ static NSString *Physical(NSString *path) {
     return [NSString stringWithUTF8String:value];
 }
 static BOOL Excluded(NSString *prefix, NSString *relative) {
-    if (![relative containsString:@"/"] && [relative hasPrefix:@".com.apple.mobile_container_manager."]) return YES;
-    return [prefix isEqual:@"containers/data"] && ([relative isEqual:@"Library/SplashBoard"] || Below(relative, @"Library/SplashBoard"));
+    return SHDWContainerRegistration(relative) || ([prefix isEqual:@"containers/data"] && SHDWSplashBoardData(relative));
 }
 static void Progress(SHDWStateProgress progress, NSString *phase, unsigned long long bytes, NSUInteger entries) {
     if (progress) { @autoreleasepool { progress(@{@"phase":phase, @"bytes":@(bytes), @"entries":@(entries)}); } }
@@ -232,7 +231,7 @@ static NSDictionary *InfoEntries(NSDictionary *info) {
         [info[@"sha256"] isKindOfClass:NSString.class] && [info[@"sha256"] length] == 64 &&
         [info[@"archiveSize"] isKindOfClass:NSNumber.class]), @"Invalid archive information");
     Check(!info[@"fileChecksums"] || [info[@"fileChecksums"] isEqual:@"none"], @"Unknown file checksum policy");
-    BOOL legacyChecksums = !info[@"fileChecksums"];
+    BOOL legacyChecksums = !directory && !info[@"fileChecksums"];
     NSMutableDictionary *result = [NSMutableDictionary new];
     for (NSDictionary *entry in info[@"entries"]) {
         Check([entry isKindOfClass:NSDictionary.class] && SafePath(entry[@"path"]) && !result[entry[@"path"]] &&
@@ -240,12 +239,13 @@ static NSDictionary *InfoEntries(NSDictionary *info) {
         for (NSString *key in @[@"mode", @"uid", @"gid", @"mtime", @"mtimeNsec", @"birthtime", @"birthtimeNsec"]) Check(IntegralNumber(entry[key]), @"Archive metadata is incomplete or nonintegral");
         Check([entry[@"mode"] unsignedLongLongValue] <= 07777 && [entry[@"mtimeNsec"] unsignedLongLongValue] < 1000000000 && [entry[@"birthtimeNsec"] unsignedLongLongValue] < 1000000000, @"Invalid archive permissions or timestamp");
         Check([entry[@"uid"] longLongValue] >= 0 && [entry[@"uid"] unsignedLongLongValue] <= UINT_MAX && [entry[@"gid"] longLongValue] >= 0 && [entry[@"gid"] unsignedLongLongValue] <= UINT_MAX, @"Invalid archived ownership");
-        if ([entry[@"type"] isEqual:@"file"]) Check(IntegralNumber(entry[@"size"]) && [entry[@"size"] longLongValue] >= 0 && (legacyChecksums ? ([entry[@"sha256"] isKindOfClass:NSString.class] && [entry[@"sha256"] length] == 64) : !entry[@"sha256"]), @"Invalid file archive information");
+        if ([entry[@"type"] isEqual:@"file"]) Check(IntegralNumber(entry[@"size"]) && [entry[@"size"] longLongValue] >= 0 && (directory || (legacyChecksums ? ([entry[@"sha256"] isKindOfClass:NSString.class] && [entry[@"sha256"] length] == 64) : !entry[@"sha256"])), @"Invalid file archive information");
         if ([entry[@"type"] isEqual:@"symlink"]) Check([entry[@"target"] isKindOfClass:NSString.class] && [entry[@"target"] length], @"Invalid archive link target");
         if (entry[@"hardlink"]) {
             NSDictionary *target = SafePath(entry[@"hardlink"]) ? result[entry[@"hardlink"]] : nil;
             Check([entry[@"type"] isEqual:@"file"] && [target[@"type"] isEqual:@"file"] && !target[@"hardlink"], @"Invalid or forward archive hardlink target");
-            for (NSString *key in @[@"mode", @"uid", @"gid", @"mtime", @"mtimeNsec", @"birthtime", @"birthtimeNsec", @"size"]) Check([entry[key] isEqual:target[key]], @"Archive hardlink metadata differs");
+            NSArray *keys = directory ? @[@"size"] : @[@"mode", @"uid", @"gid", @"mtime", @"mtimeNsec", @"birthtime", @"birthtimeNsec", @"size"];
+            for (NSString *key in keys) Check([entry[key] isEqual:target[key]], @"Archive hardlink metadata differs");
             if (legacyChecksums) Check([entry[@"sha256"] isEqual:target[@"sha256"]], @"Archive hardlink checksum differs");
         }
         result[entry[@"path"]] = entry;
@@ -396,7 +396,12 @@ static BOOL LinkTraversalIsScoped(NSString *prefix, NSString *suffix, NSDictiona
             [pieces removeLastObject]; continue;
         }
         NSString *relative = [[pieces arrayByAddingObject:piece] componentsJoinedByString:@"/"];
-        NSDictionary *entry = entries[[prefix stringByAppendingPathComponent:relative]];
+        NSString *entryRoot = prefix;
+        if ([prefix hasPrefix:@"containers/external-"]) {
+            entryRoot = [prefix stringByAppendingPathComponent:[sources[prefix] lastPathComponent]];
+            if (![entries[entryRoot][@"type"] isEqual:@"directory"]) return NO;
+        }
+        NSDictionary *entry = entries[[entryRoot stringByAppendingPathComponent:relative]];
         if ([entry[@"type"] isEqual:@"symlink"] && pending.count) {
             // Darwin refuses paths with more than 32 symbolic-link traversals.
             if (++links > MAXSYMLINKS) return NO;
@@ -480,7 +485,7 @@ static void SynchronizeDirectory(int fd, dev_t device, NSString *prefix, NSStrin
 }
 
 static void CaptureDirectoryEntry(ArchiveRoot *root, int source, int destination, int dataFD,
-                                  NSString *name, NSString *relative, NSMutableArray *entries,
+                                  NSString *name, NSString *relative, BOOL omitInstallData, NSMutableArray *entries,
                                   NSMutableDictionary *inodes, unsigned long long *bytes,
                                   SHDWStateProgress progress) {
     [root pin];
@@ -489,6 +494,7 @@ static void CaptureDirectoryEntry(ArchiveRoot *root, int source, int destination
     Check(!fstatat(source, leaf, &before, AT_SYMLINK_NOFOLLOW) && before.st_dev == root.device,
           @"Directory backup source changed");
     NSString *path = relative.length ? [root.prefix stringByAppendingPathComponent:relative] : root.prefix;
+    if (SHDWCookieFile(path)) Check(S_ISREG(before.st_mode) && before.st_nlink == 1 && !(before.st_mode & (S_ISUID | S_ISGID)), @"Cookie storage must be a regular file with ordinary permissions");
     NSMutableDictionary *entry = [StatEntry(path, before) mutableCopy];
     [entries addObject:entry];
     Progress(progress, @"capture", *bytes, entries.count);
@@ -503,8 +509,8 @@ static void CaptureDirectoryEntry(ArchiveRoot *root, int source, int destination
             }
             for (NSString *child in Names(input)) {
                 NSString *next = relative.length ? [relative stringByAppendingPathComponent:child] : child;
-                if (!Excluded(root.prefix, next))
-                    CaptureDirectoryEntry(root, input, output, dataFD, child, next, entries, inodes, bytes, progress);
+                if (!Excluded(root.prefix, next) && !(omitInstallData && !relative.length && SHDWCurrentInstallData(child)))
+                    CaptureDirectoryEntry(root, input, output, dataFD, child, next, NO, entries, inodes, bytes, progress);
             }
             if (output >= 0) {
                 MetadataFD(output, entry, YES);
@@ -566,9 +572,6 @@ static void CaptureDirectoryEntry(ArchiveRoot *root, int source, int destination
                 // This walker is recursive; keep the file buffer off its stack.
                 buffer = malloc(Chunk);
                 Check(buffer != NULL, @"Cannot allocate directory backup file buffer");
-                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-                CC_SHA256_CTX hash;
-                CC_SHA256_Init(&hash);
                 uint64_t size = 0;
                 for (;;) {
                     ssize_t count = read(input, buffer, Chunk);
@@ -581,15 +584,12 @@ static void CaptureDirectoryEntry(ArchiveRoot *root, int source, int destination
                         Check(written > 0, @"Cannot write directory backup file");
                         offset += written;
                     }
-                    CC_SHA256_Update(&hash, buffer, (CC_LONG)count);
                     size += (uint64_t)count;
                     *bytes += (uint64_t)count;
                     Progress(progress, @"capture", *bytes, entries.count);
                 }
                 Check(size == (uint64_t)before.st_size, @"Directory backup file size changed");
-                CC_SHA256_Final(digest, &hash);
                 entry[@"size"] = @(size);
-                entry[@"sha256"] = Hex(digest, sizeof(digest));
                 if (output >= 0) {
                     MetadataFD(output, entry, YES);
                     Check(!fsync(output), @"Cannot synchronize directory backup file");
@@ -635,7 +635,7 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
                 int status = fstatat(root.fd, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW);
                 Check(!status || errno == ENOENT, @"Cannot inspect external application data");
                 if (!status) {
-                    CaptureDirectoryEntry(root, root.fd, output, dataFD, name, name, entries, inodes, bytes, progress);
+                    CaptureDirectoryEntry(root, root.fd, output, dataFD, name, name, NO, entries, inodes, bytes, progress);
                 }
             }
             if (output >= 0) {
@@ -647,11 +647,147 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
 }
 
 @interface SHDWStateArchive ()
-+ (BOOL)verifyRoots:(NSDictionary *)roots info:(NSDictionary *)info rootPins:(NSDictionary *)pins
++ (BOOL)verifyRoots:(NSDictionary *)roots info:(NSDictionary *)info entries:(NSDictionary *)expected rootPins:(NSDictionary *)pins
             progress:(SHDWStateProgress)progress error:(NSError **)error;
 @end
 
 @implementation SHDWStateArchive
++ (NSDictionary *)directoryInfoForStorage:(NSDictionary *)info {
+    if (![info[@"format"] isEqual:@"directory"]) return info;
+    NSMutableArray *entries = [NSMutableArray new];
+    unsigned long long omitted = 0;
+    BOOL changed = ![info[@"fileChecksums"] isEqual:@"none"];
+    for (NSDictionary *entry in info[@"entries"]) {
+        if (SHDWCookieFile(entry[@"path"]) && [entry[@"type"] isEqual:@"file"]) {
+            if (!entry[@"hardlink"]) omitted += [entry[@"size"] unsignedLongLongValue];
+            changed = YES;
+            continue;
+        }
+        if (entry[@"sha256"]) {
+            NSMutableDictionary *metadata = [entry mutableCopy];
+            [metadata removeObjectForKey:@"sha256"];
+            [entries addObject:metadata];
+            changed = YES;
+        } else [entries addObject:entry];
+    }
+    if (!changed) return info;
+    NSMutableDictionary *result = [info mutableCopy];
+    result[@"entries"] = entries;
+    result[@"fileChecksums"] = @"none";
+    unsigned long long size = [info[@"logicalSize"] unsignedLongLongValue];
+    result[@"logicalSize"] = @(size >= omitted ? size - omitted : 0);
+    return result;
+}
++ (NSArray<NSDictionary *> *)directoryLinkRelocations:(NSDictionary *)info sources:(NSDictionary *)sources
+                                         destinations:(NSDictionary *)destinations error:(NSError **)error {
+    if ([sources isEqual:destinations]) return @[];
+    @try {
+        NSDictionary *entries = nil;
+        NSMutableArray *relocations = [NSMutableArray new];
+        for (NSDictionary *entry in info[@"entries"]) {
+            if (![entry[@"type"] isEqual:@"symlink"]) continue;
+            NSString *name = entry[@"path"], *original = entry[@"target"];
+            if (![original isKindOfClass:NSString.class] || !original.isAbsolutePath) continue;
+            NSString *source = LinkSource(original, sources, NULL);
+            if (!source || [sources[source] isEqual:destinations[source]]) continue;
+            NSString *prefix = nil;
+            for (NSString *candidate in destinations) if (Below(name, candidate)) { prefix = candidate; break; }
+            Check(prefix != nil, @"Relocated link is outside the backup containers");
+            if (ExternalPrefix(prefix)) {
+                NSString *scope = [prefix stringByAppendingPathComponent:[destinations[prefix] lastPathComponent]];
+                Check([name isEqual:scope] || Below(name, scope), @"Relocated link is outside its external scope");
+            }
+            if ([prefix isEqual:@"containers/data"] && SHDWCurrentInstallData([name substringFromIndex:prefix.length + 1]))
+                continue;
+            if (!entries) entries = InfoEntries(info);
+            NSString *target = RelocatedLink(original, sources, destinations, entries);
+            if ([original isEqual:target]) continue;
+            [relocations addObject:@{@"root":prefix, @"entry":entry, @"target":target,
+                                     @"parent":entries[name.stringByDeletingLastPathComponent] ?: @{}}];
+        }
+        return relocations;
+    } @catch (NSException *exception) {
+        PublishError(error, exception);
+        return nil;
+    }
+}
+
++ (BOOL)applyDirectoryLinkRelocations:(NSArray<NSDictionary *> *)relocations roots:(NSDictionary *)roots
+                              staging:(int)stage fixedParents:(NSSet<NSString *> *)fixedParents
+                       updatedEntries:(NSMutableDictionary *)updated error:(NSError **)error {
+    if (!relocations.count) return YES;
+    @try {
+        NSMutableDictionary *opened = [NSMutableDictionary new];
+        for (NSDictionary *relocation in relocations) {
+            NSString *prefix = relocation[@"root"];
+            NSDictionary *entry = relocation[@"entry"];
+            NSString *name = entry[@"path"], *original = entry[@"target"], *target = relocation[@"target"];
+            ArchiveRoot *root = opened[prefix];
+            if (!root) {
+                root = OpenRoots(@{prefix:roots[prefix]}).firstObject;
+                opened[prefix] = root;
+            }
+            [root pin];
+            NSString *leaf = nil;
+            int parent = ParentFD(root, [name substringFromIndex:prefix.length + 1], NO, &leaf);
+            const char *temporary = ".relocated-link";
+            BOOL staged = NO;
+            @try {
+                NSString *observed = ReadLink(parent, leaf);
+                Check([observed isEqual:original] || (stage >= 0 && [observed isEqual:target]),
+                      @"Absolute link changed during rotation");
+                if (stage < 0) continue;
+                if ([observed isEqual:original]) {
+                    Check(!unlinkat(stage, temporary, 0) || errno == ENOENT, @"Cannot clear incomplete link staging");
+                    Check(!symlinkat(target.fileSystemRepresentation, stage, temporary),
+                          @"Cannot stage relocated symbolic link");
+                    staged = YES;
+                    Check(!fchownat(stage, temporary, [entry[@"uid"] unsignedIntValue], [entry[@"gid"] unsignedIntValue], AT_SYMLINK_NOFOLLOW) &&
+                          !fchmodat(stage, temporary, [entry[@"mode"] unsignedIntValue], AT_SYMLINK_NOFOLLOW),
+                          @"Cannot preserve relocated link ownership and permissions");
+                    struct timespec times[2] = {{.tv_nsec = UTIME_OMIT},
+                        {.tv_sec = [entry[@"mtime"] longLongValue], .tv_nsec = [entry[@"mtimeNsec"] longValue]}};
+                    Check(!utimensat(stage, temporary, times, AT_SYMLINK_NOFOLLOW), @"Cannot preserve relocated link modification time");
+                    int fd = openat(stage, temporary, O_RDONLY | O_SYMLINK | O_CLOEXEC);
+                    Check(fd >= 0, @"Cannot open relocated link metadata");
+                    @try { CreationTimeFD(fd, entry); } @finally { close(fd); }
+                    Check(!renameat(stage, temporary, parent, leaf.fileSystemRepresentation), @"Cannot replace relocated symbolic link");
+                    staged = NO;
+                }
+                Check(!fsync(stage), @"Cannot synchronize relocated link staging");
+                // The manifest supplies the original time even after a retry
+                // observes the already replaced link.
+                NSString *parentName = name.stringByDeletingLastPathComponent;
+                NSDictionary *parentEntry = relocation[@"parent"];
+                if (parentEntry.count && ![fixedParents containsObject:parentName]) {
+                    struct timespec times[2] = {{.tv_nsec = UTIME_OMIT},
+                        {.tv_sec = [parentEntry[@"mtime"] longLongValue], .tv_nsec = [parentEntry[@"mtimeNsec"] longValue]}};
+                    struct stat st;
+                    Check(!fstat(parent, &st), @"Cannot inspect relocated link parent");
+                    BOOL safeTime = times[1].tv_sec > st.st_birthtimespec.tv_sec ||
+                        (times[1].tv_sec == st.st_birthtimespec.tv_sec && times[1].tv_nsec >= st.st_birthtimespec.tv_nsec);
+                    if (safeTime && (times[1].tv_sec != st.st_mtimespec.tv_sec || times[1].tv_nsec != st.st_mtimespec.tv_nsec))
+                        Check(!futimens(parent, times), @"Cannot preserve the relocated link parent's modification time");
+                    if (!safeTime && updated) updated[parentName] = StatEntry(parentName, st);
+                }
+                Check(!fsync(parent), @"Cannot synchronize relocated link parent");
+                if (updated) {
+                    NSMutableDictionary *replacement = [entry mutableCopy];
+                    replacement[@"target"] = target;
+                    updated[name] = replacement;
+                }
+            } @finally {
+                if (staged) unlinkat(stage, temporary, 0);
+                close(parent);
+            }
+        }
+        return YES;
+    } @catch (NSException *exception) {
+        PublishError(error, exception);
+        return NO;
+    }
+}
+
 + (NSDictionary *)directoryEntryAtPath:(NSString *)path name:(NSString *)name error:(NSError **)error {
     struct stat st;
     if (!lstat(path.fileSystemRepresentation, &st) && S_ISDIR(st.st_mode)) return StatEntry(name, st);
@@ -661,7 +797,7 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
 }
 + (NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *,NSString *> *)roots
                                    progress:(SHDWStateProgress)progress error:(NSError **)error {
-    return [self inventoryDirectoryRoots:roots externalPaths:@{} progress:progress error:error];
+    return [self inventoryDirectoryRoots:roots externalPaths:nil progress:progress error:error];
 }
 + (NSDictionary *)inventoryDirectoryRoots:(NSDictionary<NSString *,NSString *> *)roots
                              externalPaths:(NSDictionary<NSString *,NSString *> *)external
@@ -674,7 +810,8 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
         unsigned long long bytes = 0;
         for (ArchiveRoot *root in opened) {
             Check([root.prefix.stringByDeletingLastPathComponent isEqual:@"containers"], @"Invalid directory backup root");
-            CaptureDirectoryEntry(root, root.fd, -1, -1, @".", @"", entries, inodes, &bytes, progress);
+            BOOL omitInstallData = external && [root.prefix isEqual:@"containers/data"];
+            CaptureDirectoryEntry(root, root.fd, -1, -1, @".", @"", omitInstallData, entries, inodes, &bytes, progress);
         }
         CaptureExternalPaths(external, -1, -1, entries, inodes, &bytes, progress);
         NSMutableDictionary *seen = [NSMutableDictionary new];
@@ -690,7 +827,7 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
         }
         NSMutableDictionary *sources = [roots mutableCopy];
         [sources addEntriesFromDictionary:external];
-        return @{@"format": @"directory", @"entries":entries, @"logicalSize":@(bytes), @"sourceRoots":sources, @"fileChecksums":@"none"};
+        return [self directoryInfoForStorage:@{@"format": @"directory", @"entries":entries, @"logicalSize":@(bytes), @"sourceRoots":sources, @"fileChecksums":@"none"}];
     } @catch (NSException *exception) {
         PublishError(error, exception);
         return nil;
@@ -700,6 +837,7 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
     int dataFD = -1, containersFD = -1;
     @try {
         Check([info[@"format"] isEqual:@"directory"] && [Physical(path) isEqual:path], @"Invalid directory backup");
+        info = [self directoryInfoForStorage:info];
         NSDictionary *entries = InfoEntries(info);
         NSDictionary *sources = info[@"sourceRoots"];
         NSMutableDictionary *roots = [NSMutableDictionary new];
@@ -758,7 +896,7 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
             }
         };
         pin();
-        BOOL valid = [self verifyRoots:roots info:info rootPins:pins progress:progress error:error];
+        BOOL valid = [self verifyRoots:roots info:info entries:entries rootPins:pins progress:progress error:error];
         pin();
         return valid;
     } @catch (NSException *exception) {
@@ -800,14 +938,15 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
             int destination = openat(containersFD, leaf.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             Check(destination >= 0, @"Cannot open directory backup root");
             @try {
-                CaptureDirectoryEntry(root, root.fd, destination, dataFD, @".", @"", entries, inodes, &bytes, progress);
+                CaptureDirectoryEntry(root, root.fd, destination, dataFD, @".", @"",
+                                      [root.prefix isEqual:@"containers/data"], entries, inodes, &bytes, progress);
             } @finally { close(destination); }
         }
         CaptureExternalPaths(external, containersFD, dataFD, entries, inodes, &bytes, progress);
         Check(!fsync(containersFD) && !fsync(dataFD), @"Cannot synchronize directory backup");
         NSMutableDictionary *sources = [roots mutableCopy];
         [sources addEntriesFromDictionary:external];
-        return @{@"format": @"directory", @"entries": entries, @"logicalSize": @(bytes), @"sourceRoots": sources};
+        return [self directoryInfoForStorage:@{@"format": @"directory", @"entries": entries, @"logicalSize": @(bytes), @"sourceRoots": sources}];
     } @catch (NSException *exception) {
         PublishError(error, exception);
         return nil;
@@ -955,12 +1094,16 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
     } @catch (NSException *exception) { PublishError(error, exception); return NO; }
 }
 + (BOOL)verifyRoots:(NSDictionary<NSString *,NSString *> *)roots info:(NSDictionary *)info progress:(SHDWStateProgress)progress error:(NSError **)error {
-    return [self verifyRoots:roots info:info rootPins:nil progress:progress error:error];
+    return [self verifyRoots:roots info:info entries:nil rootPins:nil progress:progress error:error];
 }
-+ (BOOL)verifyRoots:(NSDictionary *)roots info:(NSDictionary *)info rootPins:(NSDictionary *)pins
++ (BOOL)verifyRoots:(NSDictionary *)roots info:(NSDictionary *)info entries:(NSDictionary *)expected rootPins:(NSDictionary *)pins
             progress:(SHDWStateProgress)progress error:(NSError **)error {
     @try {
-        NSDictionary *expected = InfoEntries(info); NSArray<ArchiveRoot *> *opened = OpenRoots(roots); Check([[NSSet setWithArray:roots.allKeys] isEqual:[NSSet setWithArray:[info[@"sourceRoots"] allKeys]]], @"Verification root scope differs");
+        if (!expected) {
+            info = [self directoryInfoForStorage:info];
+            expected = InfoEntries(info);
+        }
+        NSArray<ArchiveRoot *> *opened = OpenRoots(roots); Check([[NSSet setWithArray:roots.allKeys] isEqual:[NSSet setWithArray:[info[@"sourceRoots"] allKeys]]], @"Verification root scope differs");
         BOOL storedDirectory = [info[@"format"] isEqual:@"directory"];
         for (ArchiveRoot *root in opened) if (pins) {
             struct stat pinned, actual;
@@ -984,15 +1127,22 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
         visit = ^(ArchiveRoot *root, int parent, NSString *name, NSString *relative) {
             [root pin]; struct stat st; Check(!fstatat(parent, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW), @"Cannot inspect restored root entry");
             Check(st.st_dev == root.device, @"Restored root crosses a filesystem boundary");
-            NSString *path = relative.length ? [root.prefix stringByAppendingPathComponent:relative] : root.prefix; NSDictionary *entry = expected[path], *actual = StatEntry(path, st);
-            Check(entry && ![seen containsObject:path], @"Restored root contains an extra entry"); [seen addObject:path];
-            for (NSString *key in @[@"type", @"mode", @"uid", @"gid", @"birthtime", @"birthtimeNsec"]) {
-                if (!storedDirectory && !relative.length && [@[@"birthtime", @"birthtimeNsec"] containsObject:key]) continue;
-                Check([actual[key] isEqual:entry[key]], @"Restored entry metadata differs");
+            NSString *path = relative.length ? [root.prefix stringByAppendingPathComponent:relative] : root.prefix;
+            if (storedDirectory && SHDWCookieFile(path)) {
+                Check(S_ISREG(st.st_mode) && st.st_nlink == 1 && !(st.st_mode & (S_ISUID | S_ISGID)), @"Cookie storage must be a regular file with ordinary permissions");
+                return;
             }
-            if (storedDirectory)
-                Check([actual[@"mtime"] isEqual:entry[@"mtime"]] && [actual[@"mtimeNsec"] isEqual:entry[@"mtimeNsec"]],
-                      @"Stored directory backup modification time differs");
+            NSDictionary *entry = expected[path], *actual = StatEntry(path, st);
+            Check(entry && ![seen containsObject:path], @"Restored root contains an extra entry"); [seen addObject:path];
+            Check([actual[@"type"] isEqual:entry[@"type"]], @"Restored entry type differs");
+            if (storedDirectory) {
+                Check(!(st.st_mode & (S_ISUID | S_ISGID)), @"Directory backup has unsupported permissions");
+            } else {
+                for (NSString *key in @[@"mode", @"uid", @"gid", @"birthtime", @"birthtimeNsec"]) {
+                    if (!relative.length && [@[@"birthtime", @"birthtimeNsec"] containsObject:key]) continue;
+                    Check([actual[key] isEqual:entry[key]], @"Restored entry metadata differs");
+                }
+            }
             if (S_ISDIR(st.st_mode)) {
                 int fd = OpenDirectoryAt(parent, name, root.device);
                 @try {
@@ -1014,23 +1164,26 @@ static void CaptureExternalPaths(NSDictionary *paths, int containers, int dataFD
                     Check(st.st_nlink == [linkCounts[identity] unsignedIntegerValue], @"File has a hardlink outside its backup");
                 Check(!identities[identity] || [identities[identity] isEqual:inode], @"Restored hardlink identity differs");
                 Check(!inodePaths[inode] || [inodePaths[inode] isEqual:identity], @"Unexpected restored file alias");
-                identities[identity] = inode; inodePaths[inode] = identity; int fd = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); Check(fd >= 0, @"Cannot verify restored file");
-                @try {
-                    struct stat openedStat, finalStat, namedStat;
-                    Check(!fstat(fd, &openedStat) && SameStat(st, openedStat), @"Restored file changed before verification");
-                    unsigned long long size = (unsigned long long)st.st_size; NSString *digest = verifiedHashes[inode];
-                    if (!entry[@"sha256"]) {
-                        Check(size == [entry[@"size"] unsignedLongLongValue], @"Restored file size differs");
-                    } else if (digest) {
-                        struct stat previous; [verifiedStats[inode] getBytes:&previous length:sizeof(previous)];
-                        Check(SameStat(previous, st), @"Hardlink content changed during verification");
-                    } else {
-                        digest = HashFDProgress(fd, &size, ^(size_t count) { bytes += count; Progress(progress, @"verify_roots", bytes, seen.count); });
-                        verifiedStats[inode] = [NSData dataWithBytes:&st length:sizeof(st)]; verifiedHashes[inode] = digest;
-                    }
-                    Check(!fstat(fd, &finalStat) && SameStat(st, finalStat) && !fstatat(parent, name.fileSystemRepresentation, &namedStat, AT_SYMLINK_NOFOLLOW) && SameStat(st, namedStat), @"Restored file changed during verification");
-                    Check(size == [entry[@"size"] unsignedLongLongValue] && (!entry[@"sha256"] || [digest isEqual:entry[@"sha256"]]), @"Restored file checksum differs");
-                } @finally { close(fd); }
+                identities[identity] = inode; inodePaths[inode] = identity;
+                if (!storedDirectory) {
+                    int fd = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); Check(fd >= 0, @"Cannot verify restored file");
+                    @try {
+                        struct stat openedStat, finalStat, namedStat;
+                        Check(!fstat(fd, &openedStat) && SameStat(st, openedStat), @"Restored file changed before verification");
+                        unsigned long long size = (unsigned long long)st.st_size; NSString *digest = verifiedHashes[inode];
+                        if (!entry[@"sha256"]) {
+                            Check(size == [entry[@"size"] unsignedLongLongValue], @"Restored file size differs");
+                        } else if (digest) {
+                            struct stat previous; [verifiedStats[inode] getBytes:&previous length:sizeof(previous)];
+                            Check(SameStat(previous, st), @"Hardlink content changed during verification");
+                        } else {
+                            digest = HashFDProgress(fd, &size, ^(size_t count) { bytes += count; Progress(progress, @"verify_roots", bytes, seen.count); });
+                            verifiedStats[inode] = [NSData dataWithBytes:&st length:sizeof(st)]; verifiedHashes[inode] = digest;
+                        }
+                        Check(!fstat(fd, &finalStat) && SameStat(st, finalStat) && !fstatat(parent, name.fileSystemRepresentation, &namedStat, AT_SYMLINK_NOFOLLOW) && SameStat(st, namedStat), @"Restored file changed during verification");
+                        Check(size == [entry[@"size"] unsignedLongLongValue] && (!entry[@"sha256"] || [digest isEqual:entry[@"sha256"]]), @"Restored file checksum differs");
+                    } @finally { close(fd); }
+                }
             }
             Progress(progress, @"verify_roots", bytes, seen.count);
         };

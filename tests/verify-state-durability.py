@@ -20,12 +20,28 @@ static NSUInteger cleanupAttempts;
 static NSUInteger importSwaps;
 static BOOL importFault,rollbackSyncFault,rollbackRenameFault;
 int DurabilityRenameatx(int from,const char *source,int to,const char *destination,unsigned int flags){if(importFault){importSwaps++;if(importSwaps==2&&rollbackRenameFault){errno=EIO;return -1;}}return renameatx_np(from,source,to,destination,flags);}
+static BOOL failLinkSync, linkRenamed, retrySyncedStage;
+static NSString *linkStage;
 static NSArray *requiredSyncRoots;
 static NSString *requiredPreferenceFile;
 static void Ordered(NSString *root,BOOL replay);
 static NSString *FDPath(int fd) { char path[PATH_MAX]; Check(!fcntl(fd,F_GETPATH,path),@"resolve intercepted descriptor");return @(path); }
+int DurabilityRenameat(int from, const char *source, int to, const char *destination) {
+    if (linkStage && !strcmp(source, ".relocated-link"))
+        Check(retrySyncedStage, @"retry began rewriting another link before syncing the completed rename");
+    int result = renameat(from, source, to, destination);
+    if (!result && failLinkSync && !strcmp(source, ".relocated-link")) {
+        linkStage = FDPath(from);
+        linkRenamed = YES;
+    }
+    return result;
+}
 int DurabilityFsync(int fd) {
     struct stat st;Check(!fstat(fd,&st),@"stat intercepted descriptor");NSString *path=FDPath(fd);
+    if ([path isEqual:linkStage]) {
+        if (failLinkSync && linkRenamed) { errno = EIO; return -1; }
+        if (!failLinkSync) retrySyncedStage = YES;
+    }
     if(syncs) [syncs addObject:@{@"path":path,@"directory":@(S_ISDIR(st.st_mode)),@"dev":@(st.st_dev),@"ino":@(st.st_ino),@"replayed":@(preferencesReplayed)}];
     if(S_ISDIR(st.st_mode)&&inspectRoot&&([path isEqual:inspectRoot]||[path hasPrefix:[inspectRoot stringByAppendingString:@"/"]])) {
         Check([Get(inspectRoot,@"deep/child/value") isEqual:Bytes(@"durable")],@"directory flush preceded file completion");
@@ -103,6 +119,49 @@ static void RestoreDurability(NSString *base) {
     failSyncPath=nil;preferencesReplayed=NO;[syncs removeAllObjects];[backend.calls removeAllObjects];Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,[NSString stringWithFormat:@"retry after fsync failure: %@",error]);Ordered(data,YES);Ordered(extra,YES);BOOL flushedPreference=NO;for(NSDictionary *event in syncs)if([event[@"path"] isEqual:[extra stringByAppendingPathComponent:@"Library/Preferences/ByHost/new.plist"]]&&[event[@"replayed"] boolValue])flushedPreference=YES;Check(flushedPreference,@"replayed preference file was not synced");Check([backend.calls containsObject:@"restore-fingerprint"]&&!Exists(pending),@"retry did not commit and complete");syncs=nil;requireReplay=NO;requiredSyncRoots=nil;requiredPreferenceFile=nil;
 }
 
+static void LinkRotationDurability(NSString *base) {
+    NSString *old = [base stringByAppendingPathComponent:@"link-old"];
+    NSString *live = [base stringByAppendingPathComponent:@"link-live"];
+    NSString *root = [base stringByAppendingPathComponent:@"link-store"];
+    NSString *oldTarget = [old stringByAppendingPathComponent:@"Documents/value"];
+    NSString *liveTarget = [live stringByAppendingPathComponent:@"Documents/value"];
+    Put(old, @"Documents/value", Bytes(@"saved"));
+    for (NSString *name in @[@"Documents/a", @"Documents/b"])
+        Check(!symlink(oldTarget.fileSystemRepresentation, [old stringByAppendingPathComponent:name].fileSystemRepresentation),
+              @"create absolute saved link");
+    Mk(root);
+    Check(!chmod(root.fileSystemRepresentation, 0700), @"secure link fixture storage");
+    DurableBackend *backend = Backend(old);
+    NSError *error = nil;
+    SHDWAppStateStore *store = [[SHDWAppStateStore alloc] initWithRoot:root backend:backend error:&error];
+    store.usesDirectoryBackups = YES;
+    Check(store && [store backupBundle:BID metadata:nil error:&error], @"capture link fixture");
+    Check([NSFileManager.defaultManager removeItemAtPath:old error:&error], @"remove old container");
+    Put(live, @"Documents/value", Bytes(@"current"));
+    backend.target = Backend(live).target;
+    backend.fingerprint = FP(B, @"current", NO);
+
+    NSString *app = [root stringByAppendingPathComponent:BID];
+    NSString *pending = [app stringByAppendingPathComponent:@"pending.plist"];
+    NSString *(^target)(NSString *) = ^NSString *(NSString *name) {
+        return [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:[live stringByAppendingPathComponent:name] error:NULL];
+    };
+    failLinkSync = YES;
+    Check(![store restoreBundle:BID idfv:A saveCurrent:YES error:&error] && linkRenamed &&
+          [[[NSDictionary dictionaryWithContentsOfFile:pending] objectForKey:@"phase"] isEqual:@"exchanging"],
+          @"first link rename must leave a retryable exchange after sync failure");
+    Check([target(@"Documents/a") isEqual:liveTarget] && [target(@"Documents/b") isEqual:oldTarget] &&
+          [backend.fingerprint[@"data"][@"VendorIdentifier"] isEqual:B], @"fault must interrupt between link renames and before identity commit");
+
+    failLinkSync = NO;
+    Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error] && retrySyncedStage && !Exists(pending) &&
+          [target(@"Documents/a") isEqual:liveTarget] && [target(@"Documents/b") isEqual:liveTarget] &&
+          [Get(live, @"Documents/a") isEqual:Bytes(@"saved")] && [store recheckBundle:BID idfv:B error:&error],
+          [NSString stringWithFormat:@"resume after first link sync failure: %@", error]);
+    linkStage = nil;
+    puts("directory rotation: link replacement sync failure resumes before the next link and commits a valid backup");
+}
+
 static void ImportDurability(NSString *base){
     for(NSUInteger scenario=0;scenario<3;scenario++){
         NSString *data=[base stringByAppendingFormat:@"/import-data-%lu",(unsigned long)scenario],*root=[base stringByAppendingFormat:@"/import-store-%lu",(unsigned long)scenario];Mk(data);Mk(root);chmod(root.fileSystemRepresentation,0700);Put(data,@"value",Bytes(@"saved"));DurableBackend *backend=Backend(data);NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];Check(store&&[store backupBundle:BID metadata:nil error:&error],@"import durability initial snapshot");
@@ -115,7 +174,7 @@ static void ImportDurability(NSString *base){
     }
     puts("import durability: synced rollback is known failure; failed rollback rename/sync retain recovery copy and report unknown");
 }
-int main(int argc,const char **argv){@autoreleasepool{Check(argc==2,@"fixture argument");NSString *base=@(argv[1]);Mk(base);ArchiveDurability(base);CollectionTests(base);RestoreDurability(base);ImportDurability(base);puts("app-state durability: exclusive abandoned-stage collection/retry, deepest-first directory fsync, pre-identity EIO failures, post-preference file/directory sync and recovery passed");}return 0;}
+int main(int argc,const char **argv){@autoreleasepool{Check(argc==2,@"fixture argument");NSString *base=@(argv[1]);Mk(base);ArchiveDurability(base);CollectionTests(base);RestoreDurability(base);LinkRotationDurability(base);ImportDurability(base);puts("app-state durability: exclusive abandoned-stage collection/retry, deepest-first directory fsync, pre-identity EIO failures, post-preference file/directory sync and recovery passed");}return 0;}
 '''
 
 
@@ -128,7 +187,7 @@ def main():
         wrappers = []
         for name in ("Archive", "State"):
             wrapper = temp / (name + "-instrumented.m")
-            wrapper.write_text('#import <Foundation/Foundation.h>\n#include <unistd.h>\nint DurabilityFsync(int);\nint DurabilityUnlinkat(int,const char *,int);\n#define fsync DurabilityFsync\n' + ('#include <stdio.h>\nint DurabilityRenameatx(int,const char *,int,const char *,unsigned int);\n#define renameatx_np DurabilityRenameatx\n#define unlinkat DurabilityUnlinkat\n' if name == "State" else '') + '#include "' + str(ROOT / "src/AppState" / (name + ".m")) + '"\n')
+            wrapper.write_text('#import <Foundation/Foundation.h>\n#include <unistd.h>\nint DurabilityFsync(int);\nint DurabilityUnlinkat(int,const char *,int);\n#define fsync DurabilityFsync\n' + ('#include <stdio.h>\nint DurabilityRenameatx(int,const char *,int,const char *,unsigned int);\n#define renameatx_np DurabilityRenameatx\n#define unlinkat DurabilityUnlinkat\n' if name == "State" else 'int DurabilityRenameat(int,const char *,int,const char *);\n#define renameat DurabilityRenameat\n') + '#include "' + str(ROOT / "src/AppState" / (name + ".m")) + '"\n')
             wrappers.append(wrapper)
         binary = temp / "durability"
         command = ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-deprecated-declarations", "-g", "-O1", "-framework", "Foundation", "-I" + str(prefix / "include"), "-I" + str(ROOT / "src/AppState"), "-L" + str(prefix / "lib"), "-Wl,-rpath," + str(prefix / "lib"), str(harness), *map(str, wrappers), str(ROOT / "src/AppState/Index.m"), str(ROOT / "src/AppState/DirectoryExchange.c"), "-lsqlite3", "-larchive", "-lzstd", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-o", str(binary)]

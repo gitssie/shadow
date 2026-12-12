@@ -1,4 +1,11 @@
 // Index operations are advisory; original manifests retain operation authority.
+static NSMutableDictionary *IndexEntryFromManifest(NSDictionary *manifest) {
+  NSMutableDictionary *entry = SHDWAppStateCatalogEntry(manifest, NULL);
+  entry[@"bundleID"] = manifest[@"bundleID"];
+  entry[@"appleRelayEmail"] = AppleRelayAddress(manifest[@"appleRelayEmail"]);
+  entry[@"icloudAppleID"] = ICloudAppleID(manifest[@"icloudAppleID"]);
+  return entry;
+}
 + (BOOL)validateCatalogQuery:(NSDictionary *)query error:(NSError **)error {
   NSString *reason = SHDWAppStateCatalogQueryError(query);
   return reason ? FailCode(error, @"invalid_request", reason) : YES;
@@ -70,8 +77,7 @@
         self.indexOperationDirectory.indexWritesFailed = YES;
       return;
     }
-    NSMutableDictionary *entry = SHDWAppStateCatalogEntry(manifest, NULL);
-    entry[@"bundleID"] = manifest[@"bundleID"];
+    NSMutableDictionary *entry = IndexEntryFromManifest(manifest);
     if (fingerprint) {
       entry[@"Fingerprint_Data"] = fingerprint[@"data"];
       if ([NSJSONSerialization isValidJSONObject:fingerprint[@"configuration"]])
@@ -111,8 +117,7 @@
   NSDictionary *manifest = [self previousActiveManifest:bundle idfv:idfv directory:directory error:&failure];
   NSMutableDictionary *entry;
   if (manifest) {
-    entry = SHDWAppStateCatalogEntry(manifest, NULL);
-    entry[@"bundleID"] = manifest[@"bundleID"];
+    entry = IndexEntryFromManifest(manifest);
     NSString *path =
         [[directory.path stringByAppendingPathComponent:@"snapshots"]
             stringByAppendingPathComponent:

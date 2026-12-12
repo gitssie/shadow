@@ -12,15 +12,16 @@ import base64, datetime, json, os, plistlib, stat, sys, time
 assert len(sys.argv) == 5 and sys.argv[1] == "state"
 assert sys.argv[2] == "local.fixture.app"
 action = sys.argv[3]
-if action == "importState":
+if action in ("importState", "cookieGet", "cookieSet"):
     assert sys.argv[4] == "-"
     info = os.fstat(0)
     assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
     assert info.st_nlink == 0
     raw = sys.stdin.buffer.read()
-    assert len(raw) > 8192
     request = plistlib.loads(raw)
-    assert request["state"] == b"\x00\xff\x01\x80" * 300000
+    if action == "importState":
+        assert len(raw) > 8192
+        assert request["state"] == b"\x00\xff\x01\x80" * 300000
 else:
     assert sys.stdin.buffer.read() == b""
     request = plistlib.loads(base64.b64decode(sys.argv[4], validate=True))
@@ -43,6 +44,8 @@ else:
     emit({"event":"progress", "progress":{"phase":"fixture"}})
     data = b"x" * (7 * 1024 * 1024) if mode == "large" else b"\x00\xff"
     result = {"data": data, "stdin": action == "importState"}
+    if action in ("cookieGet", "cookieSet"):
+        result = {"cookies": [], "cookieString": "", "requester": request.get("requester", "phone")}
     if action == "editBusiness":
         assert request == {"idfv":"11111111-2222-3333-4444-555555555555", "business":{"businessStatus":"ordered", "businessNote":"Separate business note", "orderedAt":1796364000.5}}
         result = {"edited": True}
@@ -82,7 +85,7 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(value && !error && [value[@"stdin"]boolValue] && progress==1,@"large binary stdin request");
     value=[client invokeAction:@"exportState" bundleIdentifier:@"local.fixture.app" request:@{@"mode":@"large"} progress:nil error:&error];
     Check(value && !error && [value[@"data"]length]==7*1024*1024,@"external response exceeds old frame limit");
-    for(NSString *action in @[@"externalClaim",@"externalRelease",@"externalOwnership",@"backupAndReset"])
+    for(NSString *action in @[@"externalClaim",@"externalRelease",@"externalOwnership",@"backupAndReset",@"cookieGet",@"cookieSet"])
         Check([client invokeAction:action bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555"} progress:nil error:&error]!=nil,@"ownership action rejected by shared SDK");
     NSUInteger overviewCalls=Calls(path);
     value=[client invokeAction:@"externalBackupOverview" bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error];
@@ -141,6 +144,16 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(![client invokeAction:@"editBusiness" bundleIdentifier:@"local.fixture.app" request:businessRequest progress:nil error:&error] && error.code==4 && [error.userInfo[@"outcomeUnknown"]boolValue] && ![error.userInfo[@"stateMayBePartial"]boolValue],@"business edit interruption lost unknown outcome or claimed live-state mutation");
     Check(Calls(path)==calls+1,@"business edit retried after lost response");
     Check([NSFileManager.defaultManager removeItemAtPath:[path stringByAppendingString:@".mode"] error:NULL], @"business timeout fixture cleanup");
+    SHDWAppStateCookieJar *jar = [client cookieJarForBundleIdentifier:@"local.fixture.app" idfv:@"11111111-2222-3333-4444-555555555555"];
+    jar.requester = @"rv";
+    NSURL *cookieURL = [NSURL URLWithString:@"https://example.invalid/"];
+    Check([[jar getCookieString:cookieURL error:&error] isEqual:@""], @"bound CookieJar read");
+    Check([jar setCookies:@[@"a=b; Max-Age=100"] URL:cookieURL error:&error], @"bound CookieJar write");
+    Check([@"timeout" writeToFile:[path stringByAppendingString:@".mode"] atomically:YES encoding:NSUTF8StringEncoding error:NULL], @"cookie timeout fixture");
+    calls = Calls(path);
+    Check(![jar setCookie:@"a=b; Max-Age=100" URL:cookieURL error:&error] &&
+        [error.userInfo[@"outcomeUnknown"] boolValue] && Calls(path) == calls + 1, @"CookieJar timeout remains unknown without replay");
+    Check([NSFileManager.defaultManager removeItemAtPath:[path stringByAppendingString:@".mode"] error:NULL], @"cookie timeout fixture cleanup");
     puts("shared AppState SDK: bounded stdin, private unlinked input, >8MiB response, validation, caller-thread progress, malformed frames and timeout/no-retry passed");
 } return 0; }
 '''

@@ -16,6 +16,8 @@
 #include <errno.h>
 #include <stdio.h>
 #include <math.h>
+#include <dlfcn.h>
+#include <limits.h>
 #import <CommonCrypto/CommonDigest.h>
 
 static BOOL RotationPending(NSDictionary *pending) { return [pending[@"operation"] isEqual:@"directory-rotation"]; }
@@ -68,6 +70,85 @@ static BOOL BundleValue(NSString *value) {
     return YES;
 }
 static BOOL PlainString(id value) { return [value isKindOfClass:NSString.class] && [value length] > 0 && [value length] <= 4096; }
+
+static NSString *AppleRelayAddress(id value) {
+    if (![value isKindOfClass:NSString.class] || [value length] > 254) return nil;
+    NSString *email = value;
+    NSString *pattern = @"\\A[A-Z0-9_%+-]+(?:\\.[A-Z0-9_%+-]+)*@(?:privaterelay\\.appleid|private\\.icloud)\\.com\\z";
+    return [email rangeOfString:pattern options:NSRegularExpressionSearch | NSCaseInsensitiveSearch].location != NSNotFound
+        ? email : nil;
+}
+
+static NSString *AppleRelayEmailFromKeychain(NSArray<NSDictionary *> *records, NSString *bundleID, BOOL *usedAppleSignIn) {
+    // The value may be an email, a JWT, or an app-specific wrapper around a JWT.
+    static NSRegularExpression *jwt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        jwt = [NSRegularExpression regularExpressionWithPattern:
+            @"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\\.(eyJ[A-Za-z0-9_-]+)\\.[A-Za-z0-9_-]+"
+            options:0 error:NULL];
+    });
+    NSMutableSet<NSString *> *relayAddresses = [NSMutableSet new];
+    NSMutableSet<NSString *> *tokenAddresses = [NSMutableSet new];
+    NSMutableSet<NSString *> *appleUsers = usedAppleSignIn ? [NSMutableSet new] : nil;
+    for (id record in records) {
+        if (![record isKindOfClass:NSDictionary.class]) continue;
+        NSData *bytes = record[@"v_Data"]; // Serialized kSecValueData.
+        if (![bytes isKindOfClass:NSData.class] || bytes.length > 64 * 1024) continue;
+        NSString *value = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+        if (!value.length) continue;
+        NSString *email = AppleRelayAddress(value);
+        if (email) {
+            [relayAddresses addObject:email];
+            continue;
+        }
+        for (NSTextCheckingResult *match in [jwt matchesInString:value options:0 range:NSMakeRange(0, value.length)]) {
+            NSString *base64 = [[value substringWithRange:[match rangeAtIndex:1]]
+                stringByReplacingOccurrencesOfString:@"-" withString:@"+"];
+            base64 = [base64 stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+            NSUInteger paddedLength = (base64.length + 3) & ~(NSUInteger)3;
+            base64 = [base64 stringByPaddingToLength:paddedLength withString:@"=" startingAtIndex:0];
+            NSData *data = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
+            id claims = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            if (![claims isKindOfClass:NSDictionary.class] || ![claims[@"iss"] isEqual:@"https://appleid.apple.com"]) continue;
+            if (usedAppleSignIn && Same(claims[@"aud"], bundleID) && PlainString(claims[@"sub"]))
+                [appleUsers addObject:claims[@"sub"]];
+            NSString *tokenEmail = AppleRelayAddress(claims[@"email"]);
+            if (tokenEmail) [tokenAddresses addObject:tokenEmail];
+        }
+    }
+    if (usedAppleSignIn) *usedAppleSignIn = appleUsers.count == 1;
+    NSSet<NSString *> *addresses = tokenAddresses.count ? tokenAddresses : relayAddresses;
+    return addresses.count == 1 ? addresses.anyObject : nil;
+}
+
+static BOOL ImportedRelayEmailMatches(NSDictionary *manifest, NSDictionary *payloads, NSError **error) {
+    id email = manifest[@"appleRelayEmail"];
+    return !email || Same(email, AppleRelayEmailFromKeychain(payloads[@"keychain"], nil, NULL)) ||
+        FailCode(error, @"invalid_archive", @"The imported Apple relay email does not match the Keychain backup.");
+}
+
+static NSString *ICloudAppleID(id value) {
+    if (!PlainString(value) || [value length] > 254 ||
+        [value rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
+        [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
+        return nil;
+    return value;
+}
+
+static void SetBackupAppleMetadata(NSMutableDictionary *manifest, NSDictionary *previous,
+                                   NSArray<NSDictionary *> *records, id<SHDWAppStateBackend> backend) {
+    BOOL firstBackup = !previous;
+    BOOL usedAppleSignIn = NO;
+    manifest[@"appleRelayEmail"] = AppleRelayEmailFromKeychain(records, manifest[@"bundleID"],
+                                                               firstBackup ? &usedAppleSignIn : NULL);
+    if (previous) {
+        manifest[@"icloudAppleID"] = ICloudAppleID(previous[@"icloudAppleID"]);
+    } else if (usedAppleSignIn && [backend respondsToSelector:@selector(currentICloudAppleID)]) {
+        manifest[@"icloudAppleID"] = ICloudAppleID([backend currentICloudAppleID]);
+    }
+}
+
 static BOOL PrivateNode(struct stat info, BOOL directory, uid_t uid, gid_t gid) {
     return (directory ? S_ISDIR(info.st_mode) : (S_ISREG(info.st_mode) && info.st_nlink == 1)) && info.st_uid == uid && info.st_gid == gid && (info.st_mode & 07777) == (directory ? 0700 : 0600);
 }
@@ -143,7 +224,20 @@ static id LogicalPreferences(id payload) {
         if (![record isKindOfClass:NSDictionary.class] || ![record[@"values"] isKindOfClass:NSDictionary.class] || !record[@"container"] || !record[@"domain"] || !record[@"host"]) return payload;
         if ([record[@"values"] count]) records[@[record[@"container"], record[@"domain"], record[@"host"]]] = record[@"values"];
     }
-    return @{@"version":payload[@"version"] ?: @0, @"records":records};
+    NSMutableDictionary *logical = [@{@"version":payload[@"version"] ?: @0, @"records":records} mutableCopy];
+    if (payload[@"system"]) {
+        NSMutableDictionary *system = [NSMutableDictionary new];
+        for (NSDictionary *record in payload[@"system"])
+            system[@[record[@"domain"], record[@"key"], record[@"identifier"]]] = record[@"value"];
+        logical[@"system"] = system;
+    }
+    if (payload[@"permissions"]) {
+        NSMutableDictionary *permissions = [NSMutableDictionary new];
+        for (NSDictionary *record in payload[@"permissions"])
+            permissions[@[record[@"identifier"], record[@"service"]]] = record[@"granted"];
+        logical[@"permissions"] = permissions;
+    }
+    return logical;
 }
 static BOOL MetadataName(const char *name) {
     return !strcmp(name, ".com.apple.mobile_container_manager.metadata.plist") || !strcmp(name, ".com.apple.mobile_container_manager.acl.plist");
@@ -324,6 +418,14 @@ static void CollectAbandonedSnapshots(int parent) {
 static NSArray *RotationIntent(int left, NSString *leftName, int right, NSString *rightName, NSError **error);
 static BOOL ApplyRotationIntent(id intent, int left, NSString *leftName, int right, NSString *rightName, NSError **error);
 static int RotationOpen(int parent, NSString *name);
+static BOOL CookiePath(NSString *path);
+
+// Cookie file work is isolated from live WebKit and always uses a stopped backup.
+@interface NSHTTPCookieStorage (SHDWCookieFile)
+- (instancetype)_initWithCFHTTPCookieStorage:(CFTypeRef)storage;
+- (void)_saveCookies:(dispatch_block_t)completion;
+@end
+
 
 @implementation SHDWAppStateStore
 #include "StateIndex.inc"
@@ -406,8 +508,11 @@ static int RotationOpen(int parent, NSString *name);
         return nil;
     }
     if (StateImportPending(pending)) {
-        if (UUIDValue(pending[@"transaction"]) && [pending[@"state"] isKindOfClass:NSArray.class] &&
-            [pending[@"manifest"] isKindOfClass:NSArray.class]) return pending;
+        BOOL cookie = CookiePath(pending[@"cookiePath"]) && [pending[@"cookie"] isKindOfClass:NSArray.class];
+        BOOL state = [pending[@"state"] isKindOfClass:NSArray.class] && !pending[@"cookiePath"];
+        BOOL manifest = [pending[@"manifest"] isKindOfClass:NSArray.class];
+        if (UUIDValue(pending[@"transaction"]) && (state || cookie) &&
+            (manifest || (cookie && !pending[@"manifest"]))) return pending;
         Fail(error, @"State import journal is invalid.");
         return nil;
     }
@@ -711,6 +816,7 @@ static int RotationOpen(int parent, NSString *name);
         NSString *digest = fingerprint[@"digest"];
         NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"];
         if ([digest isKindOfClass:NSString.class] && digest.length == 64 && [digest rangeOfCharacterFromSet:hex.invertedSet].location == NSNotFound) manifest[@"digest"] = digest;
+        SetBackupAppleMetadata(manifest, previous, records, self.backend);
         if (!WritePlistAt(stageFD, @"manifest.plist", manifest, error)) return nil;
         for (NSString *name in tree ? @[@"state.tar.zst"] : @[@"data.tar.zst", @"state.tar.zst"]) {
             int archiveFD = openat(stageFD, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); struct stat archiveStat;
@@ -949,6 +1055,8 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         return @{@"data":bytes,@"manifestSHA":TransferHash(metadata),@"stateSHA":manifest[@"stateArchiveInfo"][@"sha256"],@"dataSHA":dataSHA};
     } @finally{if(fd>=0)close(fd);[self finishIndexDirectory:directory failure:(error ? *error : nil)];}
 }
+#include "StateCookies.inc"
+
 - (BOOL)completeStateImport:(NSDictionary *)journal directory:(SHDWStateDirectory *)directory error:(NSError **)error {
     NSString *idfv = journal[@"idfv"];
     NSString *stageName = [@".capture-" stringByAppendingString:journal[@"transaction"]];
@@ -960,12 +1068,17 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
             !PrivateNode(st, YES, self.ownerUID, self.ownerGID))
             return Fail(error, @"The directory backup changed during state import.");
         if (![self checkDirectory:directory error:error] || ![self prepareIndexMutation:directory error:error] ||
-            !ApplyRotationIntent(journal[@"state"], staging, @"state.tar.zst", slot, @"state.tar.zst", error)) return NO;
+            !(journal[@"cookiePath"] ? [self applyCookieImport:journal staging:staging slot:slot error:error] :
+              ApplyRotationIntent(journal[@"state"], staging, @"state.tar.zst", slot, @"state.tar.zst", error))) return NO;
         [self event:@"import" stage:@"manifest"];
-        if (!ApplyRotationIntent(journal[@"manifest"], staging, @"manifest.plist", slot, @"manifest.plist", error)) return NO;
+        if (journal[@"manifest"] && !ApplyRotationIntent(journal[@"manifest"], staging, @"manifest.plist", slot, @"manifest.plist", error)) return NO;
         NSDictionary *manifest = [self manifest:journal[@"bundleID"] idfv:idfv directory:directory verify:NO error:error];
-        NSDictionary *payloads = manifest ? [self payloads:manifest directory:directory error:error] : nil;
-        if (!payloads) return NO;
+        if (!manifest) return NO;
+        NSDictionary *payloads = nil;
+        if (!journal[@"cookiePath"]) {
+            payloads = [self payloads:manifest directory:directory error:error];
+            if (!payloads) return NO;
+        }
         [self recordIndexManifest:manifest fingerprint:payloads[@"fingerprint"] status:nil];
         if (unlinkat(directory.fd, "pending.plist", 0) || fsync(directory.fd)) {
             POSIXFail(error, @"Cannot finish the state import.");
@@ -991,11 +1104,13 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         if (!TransferWrite(stage, @"manifest.plist", metadata, self.ownerUID, self.ownerGID, error) ||
             !TransferWrite(stage, @"state.tar.zst", state, self.ownerUID, self.ownerGID, error)) return NO;
         NSString *path = [[directory.path stringByAppendingPathComponent:stageName] stringByAppendingPathComponent:@"state.tar.zst"];
-        if (![parsed[@"stateArchiveInfo"] isKindOfClass:NSDictionary.class] ||
-            ![self payloads:parsed atPath:path error:error]) {
+        NSDictionary *payloads = [parsed[@"stateArchiveInfo"] isKindOfClass:NSDictionary.class]
+            ? [self payloads:parsed atPath:path error:error] : nil;
+        if (!payloads) {
             if (error && !*error) Fail(error, @"Imported state is invalid.");
             return NO;
         }
+        if (!ImportedRelayEmailMatches(parsed, payloads, error)) return NO;
         NSArray *stateIntent = RotationIntent(stage, @"state.tar.zst", source, @"state.tar.zst", error);
         NSArray *manifestIntent = stateIntent ? RotationIntent(stage, @"manifest.plist", source, @"manifest.plist", error) : nil;
         if (!manifestIntent || ![self prepareIndexMutation:directory error:error]) return NO;
@@ -1032,7 +1147,7 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
             return Fail(error,@"Snapshot changed during transfer.");
         }
         id parsed=[NSPropertyListSerialization propertyListWithData:metadata options:NSPropertyListMutableContainers format:NULL error:error];if(![parsed isKindOfClass:NSDictionary.class])return Fail(error,@"Invalid import manifest.");
-        NSMutableDictionary *a=[original mutableCopy],*b=[parsed mutableCopy];for(NSString *key in @[@"stateArchiveInfo",@"title",@"note",@"digest"]){[a removeObjectForKey:key];[b removeObjectForKey:key];}if(!Same(a,b))return Fail(error,@"Import cannot change snapshot data or identity.");
+        NSMutableDictionary *a=[original mutableCopy],*b=[parsed mutableCopy];for(NSString *key in @[@"stateArchiveInfo",@"title",@"note",@"digest",@"appleRelayEmail"]){[a removeObjectForKey:key];[b removeObjectForKey:key];}if(!Same(a,b))return Fail(error,@"Import cannot change snapshot data or identity.");
         if (tree) {
             if (![self manifest:bundleID idfv:canonical directory:directory verify:YES error:error]) return NO;
             return [self importDirectoryState:metadata state:state parsed:parsed source:source directory:directory error:error];
@@ -1049,7 +1164,7 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
         SHDWStateDirectory *validation=[SHDWStateDirectory new];validation.path=[directory.path stringByAppendingPathComponent:stage];validation.snapshots=dup(snapshots);
         NSDictionary *verified=[self manifest:bundleID idfv:canonical directory:validation verify:YES error:error];
         NSDictionary *verifiedPayloads=verified ? [self payloads:verified directory:validation error:error] : nil;
-        if(!verifiedPayloads)return NO;
+        if(!verifiedPayloads || !ImportedRelayEmailMatches(verified, verifiedPayloads, error))return NO;
         if(![self checkDirectory:directory error:error]||fsync(candidate)||fsync(snapshots)||fsync(stageFD))return Fail(error,@"Cannot synchronize imported snapshot.");
 #if defined(__APPLE__) && defined(RENAME_SWAP)
         if(![self prepareIndexMutation:directory error:error])return NO;
@@ -1242,8 +1357,17 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
     NSDictionary *target = context[@"target"];
     [self event:@"restore" stage:@"recheck"];
     NSArray *actualRecords = [self.backend captureKeychainForTarget:target error:error];
-    NSDictionary *preferences = [self.backend capturePreferencesForTarget:target error:error];
-    if (!actualRecords || !preferences || !Same(LogicalPreferences(payloads[@"preferences"]), LogicalPreferences(preferences)) || ![self records:actualRecords equal:payloads[@"keychain"]]) {
+    BOOL includeSystem = (payloads[@"preferences"][@"system"] || payloads[@"preferences"][@"permissions"]) &&
+        (![self.backend respondsToSelector:@selector(systemPreferencesEnabled)] || [self.backend systemPreferencesEnabled]);
+    NSDictionary *preferences = [self.backend respondsToSelector:@selector(capturePreferencesForTarget:includingSystemPreferences:error:)] ?
+        [self.backend capturePreferencesForTarget:target includingSystemPreferences:includeSystem error:error] :
+        [self.backend capturePreferencesForTarget:target error:error];
+    NSDictionary *expectedPreferences = payloads[@"preferences"];
+    for (NSString *field in @[@"system", @"permissions"]) if (!includeSystem || !expectedPreferences[field]) {
+        NSMutableDictionary *legacy = [preferences mutableCopy]; [legacy removeObjectForKey:field]; preferences = legacy;
+        NSMutableDictionary *expected = [expectedPreferences mutableCopy]; [expected removeObjectForKey:field]; expectedPreferences = expected;
+    }
+    if (!actualRecords || !preferences || !Same(LogicalPreferences(expectedPreferences), LogicalPreferences(preferences)) || ![self records:actualRecords equal:payloads[@"keychain"]]) {
         if (error && !*error) Fail(error, @"Restored data or credentials did not pass verification."); return NO;
     }
     if (![self guard:context directory:directory refresh:YES error:error]) return NO;
