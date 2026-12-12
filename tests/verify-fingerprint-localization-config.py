@@ -45,12 +45,13 @@ int main(void) { @autoreleasepool {
     }
   }
   NSArray *regions = [SHDWFingerprintConfiguration supportedLocalizationRegions];
-  assert([regions isEqual:(@[@"FR", @"GB", @"US"])] && ![regions isKindOfClass:NSMutableArray.class]);
+  assert([regions isEqual:(@[@"FR", @"GB", @"US", @"ES"])] && ![regions isKindOfClass:NSMutableArray.class]);
   NSArray *presets = @[
     @{@"Region":@"FR", @"Language":@"fr-FR", @"TimeZone":@"Europe/Paris"},
     @{@"Region":@"GB", @"Language":@"en-GB", @"TimeZone":@"Europe/London"},
     @{@"Region":@"US", @"Language":@"en-US", @"TimeZone":@"America/New_York"},
-    @{@"Region":@"native", @"Language":@"native", @"TimeZone":@"native"}
+    @{@"Region":@"native", @"Language":@"native", @"TimeZone":@"native"},
+    @{@"Region":@"ES", @"Language":@"es-ES", @"TimeZone":@"Europe/Madrid"}
   ];
   NSDictionary *baseBeforeSelections = [base copy];
   for (NSDictionary *expected in presets) {
@@ -171,7 +172,7 @@ int main(void) { @autoreleasepool {
   assert(![pinned isKindOfClass:NSMutableDictionary.class]);
   assert(![pinned[@"Localization"] isKindOfClass:NSMutableDictionary.class]);
   assert(![native[@"Languages"] isKindOfClass:NSMutableArray.class]);
-  puts("localization config: missing block follows native without changing saved settings, linked immutable selection presets, legacy language normalization, FR/GB/US automatic language/timezones, UK DST, strict choices, immutable native snapshot passed");
+  puts("localization config: missing block follows native without changing saved settings, linked immutable selection presets, legacy language normalization, FR/GB/US/ES automatic language/timezones, UK DST, strict choices, immutable native snapshot passed");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix="shadow-localization-config-") as temporary:

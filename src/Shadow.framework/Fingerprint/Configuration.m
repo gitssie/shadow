@@ -26,7 +26,8 @@ static NSArray<NSDictionary *> *SHDWConfigurationLocalizationPresets(void) {
       @{@"Region":@"native", @"Language":@"native", @"TimeZone":@"native"},
       @{@"Region":@"FR", @"Language":@"fr-FR", @"TimeZone":@"Europe/Paris"},
       @{@"Region":@"GB", @"Language":@"en-GB", @"TimeZone":@"Europe/London"},
-      @{@"Region":@"US", @"Language":@"en-US", @"TimeZone":@"America/New_York"}
+      @{@"Region":@"US", @"Language":@"en-US", @"TimeZone":@"America/New_York"},
+      @{@"Region":@"ES", @"Language":@"es-ES", @"TimeZone":@"Europe/Madrid"}
     ];
   });
   return presets;
@@ -308,6 +309,26 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
     @"Build":@"20A392", @"Darwin":@"22.0.0", @"CFNetwork":@"1390",
     @"Kernel":@"Darwin Kernel Version 22.0.0: Tue Oct  4 16:59:37 PDT 2022; root:xnu-8792.2.15~1/RELEASE_ARM64_T8110",
     @"ProductTypes":@[@"iPhone14,5"]},
+    @{@"ID":@"iphone12-1_ios18.7.1_22H31", @"Name":@"iOS 18.7.1", @"Version":@"18.7.1",
+    @"Build":@"22H31", @"Darwin":@"24.6.0",
+    @"Kernel":@"Darwin Kernel Version 24.6.0: Tue Aug 12 00:00:15 PDT 2025; root:xnu-11417.140.69.700.6~5/RELEASE_ARM64_T8030",
+    @"ProductTypes":@[@"iPhone12,1"]},
+    @{@"ID":@"iphone12-1_ios18.7.2_22H124", @"Name":@"iOS 18.7.2", @"Version":@"18.7.2",
+    @"Build":@"22H124", @"Darwin":@"24.6.0",
+    @"Kernel":@"Darwin Kernel Version 24.6.0: Wed Oct 15 21:14:19 PDT 2025; root:xnu-11417.140.69.702.20~1/RELEASE_ARM64_T8030",
+    @"ProductTypes":@[@"iPhone12,1"]},
+    @{@"ID":@"iphone12-1_ios18.7.8_22H352", @"Name":@"iOS 18.7.8", @"Version":@"18.7.8",
+    @"Build":@"22H352", @"Darwin":@"24.6.0",
+    @"Kernel":@"Darwin Kernel Version 24.6.0: Wed Mar  4 22:13:52 PST 2026; root:xnu-11417.140.69.706.9~1/RELEASE_ARM64_T8030",
+    @"ProductTypes":@[@"iPhone12,1"]},
+    @{@"ID":@"iphone12-1_ios18.4_22E240", @"Name":@"iOS 18.4", @"Version":@"18.4",
+    @"Build":@"22E240", @"Darwin":@"24.4.0", @"CFNetwork":@"3826.500.111.2.2",
+    @"Kernel":@"Darwin Kernel Version 24.4.0: Sat Mar 15 18:25:44 PDT 2025; root:xnu-11417.102.9~20/RELEASE_ARM64_T8030",
+    @"ProductTypes":@[@"iPhone12,1"]},
+    @{@"ID":@"iphone12-1_ios16.3.1_20D67", @"Name":@"iOS 16.3.1", @"Version":@"16.3.1",
+    @"Build":@"20D67", @"Darwin":@"22.3.0", @"CFNetwork":@"1404.0.5",
+    @"Kernel":@"Darwin Kernel Version 22.3.0: Wed Jan  4 21:25:00 PST 2023; root:xnu-8792.82.2~1/RELEASE_ARM64_T8030",
+    @"ProductTypes":@[@"iPhone12,1"]},
     @{@"ID":@"iphonex_ios16.7.12_20H364", @"Name":@"iOS 16.7.12", @"Version":@"16.7.12",
     @"Build":@"20H364", @"Darwin":@"22.6.0",
     @"Kernel":@"Darwin Kernel Version 22.6.0: Tue Jul  2 20:47:35 PDT 2024; root:xnu-8796.142.1.703.8~1/RELEASE_ARM64_T8015",

@@ -124,7 +124,7 @@ int main(void) { @autoreleasepool {
     detail.bundleIdentifier = @"fixture.app"; detail.navigationController = [FixtureNavigation new]; detail.tableView = [UITableView new];
     SHDWConfigurationSelectionController *region = Open(detail, 1);
     assert(region && !region.searchable && !region.multiple && store.writes == 0);
-    assert([[region.options valueForKey:@"ID"] isEqual:(@[@"native", @"FR", @"GB", @"US"])]);
+    assert([[region.options valueForKey:@"ID"] isEqual:(@[@"native", @"FR", @"GB", @"US", @"ES"])]);
     assert([region.selection isEqual:[NSSet setWithObject:@"native"]]);
     // Concurrent store edits after opening must survive the real save callback.
     NSMutableDictionary *latest = [store.configuration mutableCopy];
@@ -138,7 +138,7 @@ int main(void) { @autoreleasepool {
     AssertPreserved(before, store.configuration);
     SHDWConfigurationSelectionController *language = Open(detail, 3);
     assert(language && !language.searchable && !language.multiple && store.writes == 1);
-    assert([[language.options valueForKey:@"ID"] isEqual:(@[@"native", @"fr-FR", @"en-GB", @"en-US"])]);
+    assert([[language.options valueForKey:@"ID"] isEqual:(@[@"native", @"fr-FR", @"en-GB", @"en-US", @"es-ES"])]);
     assert([language.selection isEqual:[NSSet setWithObject:@"en-GB"]]);
     latest = [store.configuration mutableCopy];
     latest[@"Network"] = @{@"RadioTechnologies":@[@"5g"], @"Transport":@"safari184_ios"};

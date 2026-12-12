@@ -894,7 +894,24 @@ int main(int argc, const char **argv) { @autoreleasepool {
       managerProductType = product.UTF8String;
     }
   }
-  for (NSString *product in @[@"iPhone9,2", @"iPhone9,4", @"iPhone12,1", @"iPhone13,2", @"iPhone15,2", @"unknown"]) {
+  managerProductType = "iPhone12,1";
+  assert([SHDWFingerprintConfiguration.defaultConfiguration[@"System"][@"Mode"] isEqual:@"native"]);
+  assert(SHDWFingerprintConfiguration.systemProfilesForCurrentDevice.count == 5);
+  NSDictionary *iphone11Builds = @{@"18.4":@"22E240",@"18.7.1":@"22H31",@"18.7.2":@"22H124",@"18.7.8":@"22H352",@"16.3.1":@"20D67"};
+  for (NSDictionary *profile in SHDWFingerprintConfiguration.systemProfilesForCurrentDevice) {
+    NSMutableDictionary *selected = [SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
+    selected[@"System"] = @{@"Mode":@"profile",@"ProfileID":profile[@"ID"]};
+    assert([SHDWFingerprintConfiguration configurationByValidating:selected error:NULL]);
+    NSDictionary *resolved = [SHDWFingerprintConfiguration resolvedSystemForConfiguration:selected];
+    assert([profile[@"ID"] hasPrefix:@"iphone12-1_ios"]);
+    assert([resolved[@"Build"] isEqual:iphone11Builds[resolved[@"Version"]]]);
+    assert([resolved[@"Kernel"] hasSuffix:@"/RELEASE_ARM64_T8030"] && [resolved[@"CFNetwork"] length]);
+    managerProductType = "iPhone14,5";
+    assert(![SHDWFingerprintConfiguration configurationByValidating:selected error:NULL]);
+    managerProductType = "iPhone12,1";
+  }
+  assert(![SHDWFingerprintConfiguration configurationByValidating:ios184 error:NULL]);
+  for (NSString *product in @[@"iPhone9,2", @"iPhone9,4", @"iPhone13,2", @"iPhone15,2", @"unknown"]) {
     managerProductType = product.UTF8String;
     assert([SHDWFingerprintConfiguration.defaultConfiguration[@"System"][@"Mode"] isEqual:@"native"]);
     assert(SHDWFingerprintConfiguration.systemProfilesForCurrentDevice.count == 0);

@@ -37,10 +37,12 @@ NSDictionary *SHDWFingerprintSystem(NSString *bundleID) { (void)bundleID; return
 @interface ConfigurationStoreDouble : NSObject
 + (instancetype)sharedStore;
 - (NSDictionary *)configurationForApplication:(NSString *)identifier;
+- (NSDictionary *)profileForBundleIdentifier:(NSString *)identifier;
 @end
 @implementation ConfigurationStoreDouble
 + (instancetype)sharedStore { static id store; if (!store) store = [self new]; return store; }
 - (NSDictionary *)configurationForApplication:(NSString *)identifier { (void)identifier; return fixture; }
+- (NSDictionary *)profileForBundleIdentifier:(NSString *)identifier { (void)identifier; return fixtureData; }
 @end
 @interface SettingsDouble : NSObject
 + (instancetype)sharedInstance;
