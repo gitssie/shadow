@@ -135,7 +135,7 @@ static NSDictionary *StateWorker(NSString *mode, NSDictionary *target, NSString 
     if ([mode hasPrefix:@"state-fingerprint-"] || [mode isEqual:@"state-registration"]) value = StateMobileFingerprint(mode, target, request);
     else if ([mode hasPrefix:@"state-preferences-"]) {
         Require(getppid() == keychainParent && TargetStopped(target), @"The application must remain stopped while preferences are accessed");
-        if ([mode isEqual:@"state-preferences-capture"]) value = request[@"includeSystem"] ? StateCapturePreferencesIncludingSystem(target, [request[@"includeSystem"] boolValue]) : StateCapturePreferences(target);
+        if ([mode isEqual:@"state-preferences-capture"]) value = StateCapturePreferences(target);
         else {
             if ([mode isEqual:@"state-preferences-restore"]) StateRestorePreferences(request[@"preferences"], target);
             else StateValidatePreferences(request[@"preferences"], target);
@@ -191,7 +191,6 @@ static NSString *StateReadICloudAppleID(void) {
     }
 }
 @implementation NativeStateBackend
-- (BOOL)systemPreferencesEnabled { return systemPreferencesEnabledForOperation; }
 - (instancetype)init { if ((self = [super init])) _queries = [NSMutableDictionary new]; return self; }
 - (NSString *)currentICloudAppleID {
     __block NSString *appleID = nil;
@@ -291,33 +290,13 @@ static void RequireStateTargetAuthority(NSDictionary *authority) {
     @catch (NSException *exception) { StateFailure(error, exception); return nil; }
 }
 - (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target error:(NSError **)error {
-    return [self capturePreferencesForTarget:target includingSystemPreferences:YES error:error];
-}
-- (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target includingSystemPreferences:(BOOL)includeSystem error:(NSError **)error {
-    @try {
-        id result = StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-capture", @{@"includeSystem":@(includeSystem)});
-        Require([result isKindOfClass:NSDictionary.class], @"Invalid captured application preferences");
-        NSMutableDictionary *captured = [result mutableCopy];
-        if (includeSystem && systemPreferencesEnabledForOperation) captured[@"permissions"] = StateCapturePermissions(target[@"authority"]);
-        return captured;
-    } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
+    @try { id result = StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-capture", nil); Require([result isKindOfClass:NSDictionary.class], @"Invalid captured application preferences"); return result; } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
 }
 - (BOOL)validatePreferences:(NSDictionary *)preferences target:(NSDictionary *)target error:(NSError **)error {
-    @try {
-        StateValidatePreferences(preferences, target[@"authority"]);
-        if (systemPreferencesEnabledForOperation) StateCapturePermissions(target[@"authority"]);
-        return YES;
-    } @catch (NSException *exception) { return StateFailure(error, exception); }
+    @try { StateValidatePreferences(preferences, target[@"authority"]); return YES; } @catch (NSException *exception) { return StateFailure(error, exception); }
 }
 - (BOOL)restorePreferences:(NSDictionary *)preferences target:(NSDictionary *)target error:(NSError **)error {
-    @try {
-        StateParent(); Require([self assertStopped:target error:error], @"The application must remain stopped before preferences are restored");
-        StateValidatePreferences(preferences, target[@"authority"]);
-        mutated = YES;
-        StateRestorePermissions(preferences[@"permissions"], target[@"authority"], YES);
-        StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-restore", @{@"preferences":preferences});
-        return YES;
-    } @catch (NSException *exception) { return StateFailure(error, exception); }
+    @try { StateParent(); Require([self assertStopped:target error:error], @"The application must remain stopped before preferences are restored"); mutated = YES; StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-preferences-restore", @{@"preferences":preferences}); return YES; } @catch (NSException *exception) { return StateFailure(error, exception); }
 }
 - (NSArray *)captureKeychainForTarget:(NSDictionary *)target error:(NSError **)error {
     @try { Require([self assertStopped:target error:error], @"The application must remain stopped while credentials are captured"); id records = StateWorkerValue(self.restoreWorker, target[@"authority"], @"state-export", nil); Require([records isKindOfClass:NSArray.class], @"Invalid captured credentials"); return records; } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
@@ -514,7 +493,6 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
         } else {
             target = [backend resolveBundle:identifier error:&error];
             if (!target) return StateErrorTerminal(error);
-            if (resetting) { StateCaptureSystemPreferences(target[@"authority"]); StateCapturePermissions(target[@"authority"]); }
             preflight = StateWorkerValue(nil, target[@"authority"], resetting ? @"state-fingerprint-reset-check" : @"state-registration", nil);
         }
         NSDictionary *preparedGPS = resetting ? preflight[@"gps"] : nil;
@@ -573,9 +551,8 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
                                 for (NSString *host in @[@"any", @"current"])
                                     [records addObject:@{@"container":container, @"domain":query[@"domain"], @"host":host, @"values":@{}}];
                             }
-                            StateRestorePermissions(@[], authority, NO);
                             StateWorkerValue(nil, authority, @"state-preferences-restore",
-                                @{@"preferences":@{@"version":@1, @"records":records, @"system":@[], @"permissions":@[]}});
+                                @{@"preferences":@{@"version":@1, @"records":records}});
                         } else CleanupRunStep(authority,step,queries,fileScope);
                     }
                     resetStage=@"verify";StateParent();StateOutput(@{@"event":@"progress",@"progress":@{@"phase":@"reset",@"stage":@"verify"}});
@@ -583,8 +560,6 @@ static NSDictionary *StateCommand(int argc, const char *argv[]) {
                         // The backup covers logical preferences. Keep unrelated
                         // host-specific plists and installed-bundle receipts in place.
                         NSDictionary *preferences = StateWorkerValue(nil, authority, @"state-preferences-capture", nil);
-                        Require(![preferences[@"system"] count], @"Application system preferences remained after cleanup");
-                        Require(!StateCapturePermissions(authority).count, @"Application permissions remained after cleanup");
                         for (NSDictionary *record in preferences[@"records"])
                             Require(![record[@"values"] count], @"Application preferences remained after cleanup");
                         CleanupVerify(authority, @[@"files", @"web", @"keychain", @"fingerprint"], queries, fileScope);

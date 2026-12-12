@@ -131,24 +131,10 @@ schema; unknown fields and preference values are preserved. Container preference
 original paths in the data archive; the preferences payload also records scoped
 iOS preference values for cache-coherent import and external preference domains. Restore locks the fingerprint through the backend.
 
-The optional `system` collection in that preference payload preserves individual
-application entries from the shared CFPreferences dictionaries used by Spotlight,
-MetricKit, background refresh, last launch and network-usage baselines. The
-optional `permissions` collection stores the selected application and extension
-IDs' native TCC service choices. Restoration replays allow/deny choices and
-checks native readback; limited Photos access is restored as full access, without
-saving selected assets. Clipboard authorization is excluded from capture and
-cleanup; restoration sets Paste from Other Apps to Allow, including for older
-snapshots. Clipboard contents are not handled. Notification and location
-authorization are not included. The Manager's **System preferences** switch defaults on and
-controls capture, cleanup, restoration and live verification together; disabling
-it leaves saved snapshot bytes intact. An operation passes its selected switch
-value to its workers. Older snapshots without `system` leave current system
-preferences unchanged and do not query these new domains for live verification.
-An explicitly empty `system` collection restores an empty application subset.
-Likewise, missing `permissions` preserves existing nonclipboard TCC choices;
-an empty collection clears only the selected app's nonclipboard services.
-The same switch gates both collections and the paste authorization default.
+This app-preferences-only build does not capture, clear or restore shared system
+preferences or TCC authorizations. Optional `system` and `permissions` exports
+in newer snapshots are accepted and ignored. Application preferences, Keychain
+and fingerprint state continue through the existing restore flow.
 
 A backup with the same IDFV updates that snapshot and retains title/note unless
 explicitly supplied. Staged data and state pass verification before publication

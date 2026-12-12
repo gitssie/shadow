@@ -28,9 +28,6 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
 - (BOOL)validateFingerprint:(NSDictionary *)fingerprint target:(NSDictionary *)target error:(NSError **)error;
 - (BOOL)restoreFingerprint:(NSDictionary *)fingerprint target:(NSDictionary *)target error:(NSError **)error;
 @optional
-- (BOOL)systemPreferencesEnabled;
-- (nullable NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target
-                          includingSystemPreferences:(BOOL)includeSystem error:(NSError **)error;
 // The primary iCloud account on this device, when available.
 - (nullable NSString *)currentICloudAppleID;
 // Stop and settle in one continuous quiet window, when supported by the backend.

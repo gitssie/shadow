@@ -819,42 +819,27 @@ static void StateTests(NSString *base) {
     puts("app-state split snapshots: independent packages, missing/corrupt/swapped state rejection, pending state pin, obsolete format rejection, preferences final verification and atomic preservation passed");
     puts("app-state store: IDFV updates, metadata, stop guards, atomic failure, malformed-live-fingerprint recovery and exact restoration passed");
 }
-@interface SystemPreferencesBackend : FakeBackend
-@property(nonatomic) BOOL corruptSystemReadback;
-@property(nonatomic,copy) NSString *systemField;
-@property(nonatomic) BOOL systemDisabled;
+@interface AppOnlyPreferencesBackend : FakeBackend
 @end
-@implementation SystemPreferencesBackend
-- (BOOL)systemPreferencesEnabled { return !self.systemDisabled; }
-- (NSDictionary *)capturePreferencesForTarget:(NSDictionary *)target error:(NSError **)error {
-    NSDictionary *captured=[super capturePreferencesForTarget:target error:error];
-    if (!self.corruptSystemReadback || ![self.calls containsObject:@"restore-preferences"]) return captured;
-    NSString *field=self.systemField?:@"system";
-    NSMutableDictionary *changed=[captured mutableCopy];NSMutableArray *system=[captured[field]mutableCopy];
-    NSMutableDictionary *record=[system[0]mutableCopy];record[[field isEqual:@"permissions"]?@"granted":@"value"]=[field isEqual:@"permissions"]?@NO:(id)@"incorrect readback";system[0]=record;changed[field]=system;return changed;
-}
+@implementation AppOnlyPreferencesBackend
 - (BOOL)restorePreferences:(NSDictionary *)records target:(NSDictionary *)target error:(NSError **)error {
-    NSDictionary *current=self.preferences;
-    BOOL result=[super restorePreferences:records target:target error:error];
-    if(result)for(NSString *field in @[@"system",@"permissions"])if((!records[field]||self.systemDisabled)&&current[field]){NSMutableDictionary *preserved=[self.preferences mutableCopy];preserved[field]=current[field];self.preferences=preserved;}
-    return result;
+    NSMutableDictionary *application=[records mutableCopy];[application removeObjectForKey:@"system"];[application removeObjectForKey:@"permissions"];
+    return [super restorePreferences:application target:target error:error];
 }
 @end
 static void SystemPreferenceArchiveTests(NSString *base) {
-    for (NSString *field in @[@"system",@"permissions"]) for (NSNumber *directory in @[@NO,@YES]) for (NSNumber *legacy in @[@NO,@YES]) for (NSNumber *disabled in @[@NO,@YES]) {
-        NSString *fixture=[base stringByAppendingPathComponent:[NSString stringWithFormat:@"system-prefs-%@-%@-%@-%@",field,directory,legacy,disabled]];
-        NSString *data=[fixture stringByAppendingPathComponent:@"data"],*root=[fixture stringByAppendingPathComponent:@"store"];Mk(data);Mk(root);Check(!chmod(root.fileSystemRepresentation,0700),@"private system preference store");Put(data,@"Documents/saved",Bytes(@"saved"));
-        SystemPreferencesBackend *backend=[SystemPreferencesBackend new];backend.systemField=field;backend.calls=[NSMutableArray new];backend.target=@{@"bundleID":BID,@"token":@"system-preference-install",@"version":@"1",@"build":@"1",@"containers":@{@"data":data},@"keychainGroups":@[]};backend.fingerprint=FP(A,@"saved",NO);backend.keychain=@[];
-        NSArray *saved=[field isEqual:@"permissions"]?@[@{@"identifier":BID,@"service":@"kTCCServiceCamera",@"granted":@YES}]:@[@{@"domain":@"com.apple.mt.lastLaunch",@"key":@"launches",@"identifier":BID,@"value":[NSDate dateWithTimeIntervalSince1970:123.125]}];
-        NSMutableDictionary *preferences=[@{@"version":@1,@"records":@[]}mutableCopy];if(!legacy.boolValue)preferences[field]=saved;backend.preferences=preferences;
-        NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];store.usesDirectoryBackups=directory.boolValue;Check(store&&[store backupBundle:BID metadata:nil error:&error],@"capture system preference archive");
-        NSArray *current=[field isEqual:@"permissions"]?@[@{@"identifier":BID,@"service":@"kTCCServiceCamera",@"granted":@NO}]:@[@{@"domain":@"com.apple.mt.lastLaunch",@"key":@"launches",@"identifier":BID,@"value":@"current"}];backend.preferences=@{@"version":@1,@"records":@[],field:current};backend.fingerprint=FP(B,@"current",NO);
-        backend.systemDisabled=disabled.boolValue;
-        if(!legacy.boolValue&&!disabled.boolValue){backend.corruptSystemReadback=YES;Reset(backend);Check(![store restoreBundle:BID idfv:A saveCurrent:NO error:&error]&&![backend.calls containsObject:@"restore-fingerprint"],@"incorrect system preference readback passed verification or committed identity");backend.corruptSystemReadback=NO;}
-        if(disabled.boolValue)backend.corruptSystemReadback=YES;
-        Reset(backend);Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,[NSString stringWithFormat:@"restore system preferences: %@",error]);Check([backend.preferences[field]isEqual:(legacy.boolValue||disabled.boolValue)?current:saved],@"system preference archive restore, disabled switch or legacy preservation failed");
+    for(NSNumber *directory in @[@NO,@YES]) {
+        NSString *fixture=[base stringByAppendingPathComponent:[NSString stringWithFormat:@"ignored-system-%@",directory]],*data=[fixture stringByAppendingPathComponent:@"data"],*root=[fixture stringByAppendingPathComponent:@"store"];
+        Mk(data);Mk(root);Check(!chmod(root.fileSystemRepresentation,0700),@"private app-only preference store");Put(data,@"Documents/saved",Bytes(@"saved"));
+        AppOnlyPreferencesBackend *backend=[AppOnlyPreferencesBackend new];backend.calls=[NSMutableArray new];backend.target=@{@"bundleID":BID,@"token":@"app-only-install",@"version":@"1",@"build":@"1",@"containers":@{@"data":data},@"keychainGroups":@[]};backend.fingerprint=FP(A,@"saved",NO);backend.keychain=@[];
+        backend.preferences=@{@"version":@1,@"records":@[],@"system":@[@{@"ignored":@YES}],@"permissions":@[@{@"ignored":@YES}]};
+        NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];store.usesDirectoryBackups=directory.boolValue;
+        Check(store&&[store backupBundle:BID metadata:nil error:&error],@"capture newer preference exports");
+        backend.preferences=@{@"version":@1,@"records":@[]};backend.fingerprint=FP(B,@"current",NO);
+        Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,[NSString stringWithFormat:@"restore app-only compatibility: %@",error]);
+        Check(!backend.preferences[@"system"]&&!backend.preferences[@"permissions"],@"app-only restore imported optional system exports");
     }
-    puts("system preference/permission archives: tar/directory roundtrip, system-only mismatch blocks identity commit, retry, disabled switch bypass and legacy current-value preservation passed");
+    puts("app-only preference archives: newer optional system/permission exports ignored for tar and directory restores passed");
 }
 static void RecoveryAndCatalogTests(NSString *base) {
     NSString *data=[base stringByAppendingPathComponent:@"recovery-data"],*extra=[base stringByAppendingPathComponent:@"recovery-extension"],*root=[base stringByAppendingPathComponent:@"recovery-store"];

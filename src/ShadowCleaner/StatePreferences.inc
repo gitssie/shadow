@@ -3,8 +3,6 @@ typedef CFDictionaryRef (*StatePreferencesCopyAPI)(CFArrayRef, CFStringRef, CFSt
 typedef void (*StatePreferencesSetAPI)(CFStringRef, CFPropertyListRef, CFStringRef, CFStringRef, CFStringRef, CFStringRef);
 typedef Boolean (*StatePreferencesSyncAPI)(CFStringRef, CFStringRef, CFStringRef, CFStringRef);
 typedef void (*StatePreferencesFlushAPI)(CFStringRef, CFStringRef);
-static void StateValidateSystemPreferences(id records, NSDictionary *target);
-#import "StatePermissions.inc"
 static NSString *StatePreferenceContainerID(NSDictionary *target, NSString *identifier) {
     return [identifier isEqual:target[@"bundleID"]] ? @"data" : [@"scope-" stringByAppendingString:identifier];
 }
@@ -36,8 +34,8 @@ static NSArray *StatePreferenceScopes(NSDictionary *target) {
 }
 static void StateValidatePreferences(NSDictionary *payload, NSDictionary *target) {
     Require([payload isKindOfClass:NSDictionary.class] && payload.count == 2 + (payload[@"system"] ? 1 : 0) + (payload[@"permissions"] ? 1 : 0) && [payload[@"version"] isEqual:@1] && [payload[@"records"] isKindOfClass:NSArray.class], @"Invalid archived application preferences");
-    if (payload[@"system"] && systemPreferencesEnabledForOperation) StateValidateSystemPreferences(payload[@"system"], target);
-    if (payload[@"permissions"] && systemPreferencesEnabledForOperation) StateValidatePermissions(payload[@"permissions"], target);
+    // Ignore optional system exports from newer snapshots in this app-only build.
+    for (NSString *field in @[@"system", @"permissions"]) Require(!payload[field] || [payload[field] isKindOfClass:NSArray.class], @"Invalid archived preference extension");
     NSDictionary *containers = StatePreferenceContainers(target); NSMutableSet *seen = [NSMutableSet new];
     for (id item in payload[@"records"]) {
         Require([item isKindOfClass:NSDictionary.class], @"Invalid archived preference record"); NSDictionary *record = item;
@@ -66,27 +64,20 @@ static NSDictionary *StatePreferenceRead(NSDictionary *scope, NSDictionary *cont
     NSDictionary *values = CFBridgingRelease(copied);
     Require([NSPropertyListSerialization propertyList:values isValidForFormat:NSPropertyListBinaryFormat_v1_0], @"Unsupported application preference values"); return values;
 }
-#import "StateSystemPreferences.inc"
-static NSDictionary *StateCapturePreferencesIncludingSystem(NSDictionary *target, BOOL includeSystem) {
+static NSDictionary *StateCapturePreferences(NSDictionary *target) {
     NSDictionary *containers = StatePreferenceContainers(target); NSMutableArray *records = [NSMutableArray new];
     for (NSDictionary *scope in StatePreferenceScopes(target)) {
         NSDictionary *values = StatePreferenceRead(scope, containers);
         if ([scope[@"container"] length] && !values.count) continue;
         NSMutableDictionary *record = [scope mutableCopy]; record[@"values"] = values; [records addObject:record];
     }
-    NSMutableDictionary *payload = [@{@"version":@1, @"records":records} mutableCopy];
-    if (includeSystem && systemPreferencesEnabledForOperation) {
-        payload[@"system"] = StateCaptureSystemPreferences(target);
-    }
-    StateValidatePreferences(payload, target); return payload;
+    NSDictionary *payload = @{@"version":@1, @"records":records}; StateValidatePreferences(payload, target); return payload;
 }
-static NSDictionary *StateCapturePreferences(NSDictionary *target) { return StateCapturePreferencesIncludingSystem(target, YES); }
 static void StateRestorePreferences(NSDictionary *payload, NSDictionary *target) {
     StateValidatePreferences(payload, target);
     StatePreferencesSetAPI set = dlsym(RTLD_DEFAULT, "_CFPreferencesSetValueWithContainer");
     StatePreferencesSyncAPI sync = dlsym(RTLD_DEFAULT, "_CFPreferencesSynchronizeWithContainer");
     Require(set && sync, @"Native preference import APIs unavailable");
-    if (payload[@"system"]) StateRestoreSystemPreferences(payload[@"system"], target);
     NSDictionary *containers = StatePreferenceContainers(target); NSMutableDictionary *desired = [NSMutableDictionary new], *scopes = [NSMutableDictionary new];
     for (NSDictionary *record in payload[@"records"]) { NSArray *key = @[record[@"container"], record[@"domain"], record[@"host"]]; desired[key] = record[@"values"]; scopes[key] = record; }
     for (NSDictionary *scope in StatePreferenceScopes(target)) { NSArray *key = @[scope[@"container"], scope[@"domain"], scope[@"host"]]; if (!scopes[key]) scopes[key] = scope; }

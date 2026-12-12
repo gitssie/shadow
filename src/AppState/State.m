@@ -224,20 +224,7 @@ static id LogicalPreferences(id payload) {
         if (![record isKindOfClass:NSDictionary.class] || ![record[@"values"] isKindOfClass:NSDictionary.class] || !record[@"container"] || !record[@"domain"] || !record[@"host"]) return payload;
         if ([record[@"values"] count]) records[@[record[@"container"], record[@"domain"], record[@"host"]]] = record[@"values"];
     }
-    NSMutableDictionary *logical = [@{@"version":payload[@"version"] ?: @0, @"records":records} mutableCopy];
-    if (payload[@"system"]) {
-        NSMutableDictionary *system = [NSMutableDictionary new];
-        for (NSDictionary *record in payload[@"system"])
-            system[@[record[@"domain"], record[@"key"], record[@"identifier"]]] = record[@"value"];
-        logical[@"system"] = system;
-    }
-    if (payload[@"permissions"]) {
-        NSMutableDictionary *permissions = [NSMutableDictionary new];
-        for (NSDictionary *record in payload[@"permissions"])
-            permissions[@[record[@"identifier"], record[@"service"]]] = record[@"granted"];
-        logical[@"permissions"] = permissions;
-    }
-    return logical;
+    return @{@"version":payload[@"version"] ?: @0, @"records":records};
 }
 static BOOL MetadataName(const char *name) {
     return !strcmp(name, ".com.apple.mobile_container_manager.metadata.plist") || !strcmp(name, ".com.apple.mobile_container_manager.acl.plist");
@@ -1357,17 +1344,8 @@ static BOOL TransferWrite(int parent, NSString *name, NSData *data, uid_t uid, g
     NSDictionary *target = context[@"target"];
     [self event:@"restore" stage:@"recheck"];
     NSArray *actualRecords = [self.backend captureKeychainForTarget:target error:error];
-    BOOL includeSystem = (payloads[@"preferences"][@"system"] || payloads[@"preferences"][@"permissions"]) &&
-        (![self.backend respondsToSelector:@selector(systemPreferencesEnabled)] || [self.backend systemPreferencesEnabled]);
-    NSDictionary *preferences = [self.backend respondsToSelector:@selector(capturePreferencesForTarget:includingSystemPreferences:error:)] ?
-        [self.backend capturePreferencesForTarget:target includingSystemPreferences:includeSystem error:error] :
-        [self.backend capturePreferencesForTarget:target error:error];
-    NSDictionary *expectedPreferences = payloads[@"preferences"];
-    for (NSString *field in @[@"system", @"permissions"]) if (!includeSystem || !expectedPreferences[field]) {
-        NSMutableDictionary *legacy = [preferences mutableCopy]; [legacy removeObjectForKey:field]; preferences = legacy;
-        NSMutableDictionary *expected = [expectedPreferences mutableCopy]; [expected removeObjectForKey:field]; expectedPreferences = expected;
-    }
-    if (!actualRecords || !preferences || !Same(LogicalPreferences(expectedPreferences), LogicalPreferences(preferences)) || ![self records:actualRecords equal:payloads[@"keychain"]]) {
+    NSDictionary *preferences = [self.backend capturePreferencesForTarget:target error:error];
+    if (!actualRecords || !preferences || !Same(LogicalPreferences(payloads[@"preferences"]), LogicalPreferences(preferences)) || ![self records:actualRecords equal:payloads[@"keychain"]]) {
         if (error && !*error) Fail(error, @"Restored data or credentials did not pass verification."); return NO;
     }
     if (![self guard:context directory:directory refresh:YES error:error]) return NO;
