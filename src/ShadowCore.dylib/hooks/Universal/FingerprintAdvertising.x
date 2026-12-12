@@ -15,6 +15,23 @@ static NSString *shdw_advertising_bundle;
 static SHDWHookSession *shdw_advertising_hooks;
 static NSMutableSet *shdw_advertising_attempted_classes;
 static unsigned shdw_advertising_registered;
+static NSString *const shdw_advertising_authorization_key = @"me.jjolano.shadow.advertisingAuthorization";
+
+static NSUInteger shdw_advertising_authorization_status(NSDictionary *profile, NSString *mode) {
+    id version = profile[@"ATTVersion"];
+    NSUInteger fallback = 0;
+    if (profile.count) {
+        if ([mode isEqual:@"zero"] && ![version isEqual:@2]) fallback = 2;
+        else if (!version) fallback = 3;
+    }
+    NSString *environment = profile[@"AdvertisingIdentifier"];
+    if (!SHDWFingerprintAdvertisingUUIDValid(environment)) return fallback;
+    id saved = [NSUserDefaults.standardUserDefaults objectForKey:shdw_advertising_authorization_key];
+    if (![saved isKindOfClass:NSDictionary.class] || ![saved[@"environment"] isEqual:environment]) return fallback;
+    id status = saved[[mode isEqual:@"zero"] ? @"zeroStatus" : @"status"];
+    if (![status isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)status) == CFBooleanGetTypeID()) return fallback;
+    return [status isEqual:@2] ? 2 : (![mode isEqual:@"zero"] && [status isEqual:@3]) ? 3 : fallback;
+}
 
 static BOOL shdw_advertising_override_status(NSUInteger *status) {
     int saved = errno;
@@ -22,7 +39,9 @@ static BOOL shdw_advertising_override_status(NSUInteger *status) {
     if(shdw_fingerprint_is_enabled() && ![Shadow shdwIsInternalRead]) {
         SHADOW_INTERNAL_SCOPE {
             NSString *mode = SHDWFingerprintConfig(shdw_advertising_bundle)[@"Advertising"][@"Mode"] ?: @"zero";
-            result = SHDWFingerprintAdvertisingTrackingStatus(mode, status);
+            NSUInteger authorization = ([mode isEqual:@"perApp"] || [mode isEqual:@"zero"]) ? shdw_advertising_authorization_status(
+                SHDWFingerprintData(shdw_advertising_bundle), mode) : 0;
+            result = SHDWFingerprintAdvertisingTrackingStatus(mode, authorization, status);
         }
     }
     errno = saved;
@@ -30,20 +49,24 @@ static BOOL shdw_advertising_override_status(NSUInteger *status) {
 }
 
 static NSUUID *shdw_advertising_identifier(id manager, SHDWAdvertisingGetter *getter) {
-    NSUUID *native = getter->original(manager, getter->selector);
     int saved = errno;
-    BOOL applies = shdw_fingerprint_is_enabled() && ![Shadow shdwIsInternalRead];
-    NSUUID *result = native;
-    if(applies) {
+    NSUUID *result = nil;
+    BOOL overridden = NO;
+    if(shdw_fingerprint_is_enabled() && ![Shadow shdwIsInternalRead]) {
         SHADOW_INTERNAL_SCOPE {
             NSString *mode = SHDWFingerprintConfig(shdw_advertising_bundle)[@"Advertising"][@"Mode"] ?: @"zero";
-            NSString *value = SHDWFingerprintAdvertisingValue(mode,
-                SHDWFingerprintData(shdw_advertising_bundle)[@"AdvertisingIdentifier"], native.UUIDString);
-            if(value && ![value isEqual:native.UUIDString]) result = [[NSUUID alloc] initWithUUIDString:value] ?: native;
+            if ([mode isEqual:@"perApp"] || [mode isEqual:@"zero"]) {
+                NSDictionary *profile = SHDWFingerprintData(shdw_advertising_bundle);
+                NSString *value = SHDWFingerprintAdvertisingValue(mode,
+                    profile[@"AdvertisingIdentifier"], nil,
+                    [mode isEqual:@"perApp"] ? shdw_advertising_authorization_status(profile, mode) : 0);
+                result = [[NSUUID alloc] initWithUUIDString:value];
+                overridden = YES;
+            }
         }
     }
     errno = saved;
-    return result;
+    return overridden ? result : getter->original(manager, getter->selector);
 }
 
 static BOOL shdw_advertising_getter_supported(Method method) {
@@ -131,7 +154,40 @@ static void shdw_advertising_request(id self, SEL selector, void (^completion)(N
         return;
     }
     int saved = errno;
-    if(completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(status); });
+    uint32_t delayMilliseconds = 300 + arc4random_uniform(301);
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMilliseconds * NSEC_PER_MSEC);
+    if (status == 0) {
+        NSString *mode;
+        SHADOW_INTERNAL_SCOPE { mode = SHDWFingerprintConfig(shdw_advertising_bundle)[@"Advertising"][@"Mode"] ?: @"zero"; }
+        NSUInteger decision = [mode isEqual:@"zero"] ? 2 : 3;
+        dispatch_after(deadline, dispatch_get_main_queue(), ^{
+            NSUInteger resolved = 0;
+            SHADOW_INTERNAL_SCOPE {
+                NSDictionary *profile = SHDWFingerprintData(shdw_advertising_bundle);
+                NSString *environment = profile[@"AdvertisingIdentifier"];
+                resolved = shdw_advertising_authorization_status(profile, mode);
+                if (!resolved && SHDWFingerprintAdvertisingUUIDValid(environment)) {
+                    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+                    id previous = [defaults objectForKey:shdw_advertising_authorization_key];
+                    NSMutableDictionary *updated = [previous isKindOfClass:NSDictionary.class] && [previous[@"environment"] isEqual:environment] ? [previous mutableCopy] : [NSMutableDictionary new];
+                    updated[@"environment"] = environment;
+                    updated[[mode isEqual:@"zero"] ? @"zeroStatus" : @"status"] = @(decision);
+                    [defaults setObject:updated forKey:shdw_advertising_authorization_key];
+                    if ([defaults synchronize]) resolved = shdw_advertising_authorization_status(profile, mode);
+                    if (resolved != decision) {
+                        if (previous) [defaults setObject:previous forKey:shdw_advertising_authorization_key];
+                        else [defaults removeObjectForKey:shdw_advertising_authorization_key];
+                        [defaults synchronize];
+                        resolved = 0;
+                    }
+                }
+            }
+            if (completion) completion(resolved);
+        });
+        errno = saved;
+        return;
+    }
+    if(completion) dispatch_after(deadline, dispatch_get_main_queue(), ^{ completion(status); });
     errno = saved;
 }
 
@@ -152,7 +208,7 @@ void shdw_universal_fingerprint_advertising(SHDWHookSession *hooks, NSString *bu
         if(!method) return NO;
         char type[8] = {0};
         method_getReturnType(method, type, sizeof(type));
-        if(method && method_getNumberOfArguments(method) == 2 && !strcmp(type, @encode(NSUInteger)))
+        if(method_getNumberOfArguments(method) == 2 && !strcmp(type, @encode(NSUInteger)))
             [session hookMessageInClass:metaclass withSelector:status
                 withReplacement:shdw_advertising_status outOldPtr:(void **)&shdw_advertising_original_status];
         return YES;
@@ -165,8 +221,9 @@ void shdw_universal_fingerprint_advertising(SHDWHookSession *hooks, NSString *bu
         Method method = class_getInstanceMethod(metaclass, request);
         if(!method) return NO;
         char result[8] = {0}, argument[8] = {0};
-        if(method) { method_getReturnType(method, result, sizeof(result)); method_getArgumentType(method, 2, argument, sizeof(argument)); }
-        if(method && method_getNumberOfArguments(method) == 3 && result[0] == 'v' && !strcmp(argument, "@?"))
+        method_getReturnType(method, result, sizeof(result));
+        method_getArgumentType(method, 2, argument, sizeof(argument));
+        if(method_getNumberOfArguments(method) == 3 && result[0] == 'v' && !strcmp(argument, "@?"))
             [session hookMessageInClass:metaclass withSelector:request
                 withReplacement:shdw_advertising_request outOldPtr:(void **)&shdw_advertising_original_request];
         return YES;

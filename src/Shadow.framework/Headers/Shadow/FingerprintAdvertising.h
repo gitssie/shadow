@@ -4,15 +4,15 @@ static inline BOOL SHDWFingerprintAdvertisingUUIDValid(id value) {
     NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:value];
     return uuid && ![uuid.UUIDString isEqual:@"00000000-0000-0000-0000-000000000000"];
 }
-static inline BOOL SHDWFingerprintAdvertisingTrackingStatus(NSString *mode, NSUInteger *status) {
-    if ([mode isEqual:@"perApp"]) { if (status) *status = 3; return YES; }
-    if ([mode isEqual:@"zero"]) { if (status) *status = 2; return YES; }
+static inline BOOL SHDWFingerprintAdvertisingTrackingStatus(NSString *mode, NSUInteger authorization, NSUInteger *status) {
+    if ([mode isEqual:@"perApp"]) { if (status) *status = authorization == 2 || authorization == 3 ? authorization : 0; return YES; }
+    if ([mode isEqual:@"zero"]) { if (status) *status = authorization == 2 ? 2 : 0; return YES; }
     return NO;
 }
-static inline NSString *SHDWFingerprintAdvertisingValue(NSString *mode, id saved, NSString *native) {
+static inline NSString *SHDWFingerprintAdvertisingValue(NSString *mode, id saved, NSString *native, NSUInteger authorization) {
     if ([mode isEqual:@"zero"]) return @"00000000-0000-0000-0000-000000000000";
     if ([mode isEqual:@"perApp"]) {
-        if (SHDWFingerprintAdvertisingUUIDValid(saved)) return [[NSUUID alloc] initWithUUIDString:saved].UUIDString;
+        if (authorization == 3 && SHDWFingerprintAdvertisingUUIDValid(saved)) return [[NSUUID alloc] initWithUUIDString:saved].UUIDString;
         return @"00000000-0000-0000-0000-000000000000";
     }
     return native;

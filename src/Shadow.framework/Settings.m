@@ -86,6 +86,10 @@ static BOOL SHDWValidFingerprintData(id value) {
   id nativeBootUUID = value[@"NativeBootSessionUUID"];
   id advertisingIdentifier = value[@"AdvertisingIdentifier"];
   if (advertisingIdentifier && (!SHDWFingerprintAdvertisingUUIDValid(advertisingIdentifier))) return NO;
+  id attVersion = value[@"ATTVersion"];
+  if (attVersion && (![attVersion isKindOfClass:NSNumber.class] ||
+      CFGetTypeID((__bridge CFTypeRef)attVersion) == CFBooleanGetTypeID() ||
+      (![attVersion isEqual:@1] && ![attVersion isEqual:@2]))) return NO;
   id vendorIdentifier = value[@"VendorIdentifier"];
   if (vendorIdentifier) {
     if (![vendorIdentifier isKindOfClass:[NSString class]]) {
@@ -159,6 +163,8 @@ static NSDictionary *SHDWNewFingerprintData(void) {
   NSData *interfaceSeed = [NSData dataWithBytes:seed length:sizeof(seed)];
   return @{
     @"Version" : @1,
+    @"AdvertisingIdentifier" : [NSUUID UUID].UUIDString,
+    @"ATTVersion" : @2,
     @"UpdatedAt" : @(now),
     @"MemoryDelta" : @(delta),
     @"InterfaceSeed" : interfaceSeed,
@@ -562,7 +568,6 @@ static NSDictionary *SHDWFingerprintRuntimeSnapshot(NSDictionary *data) {
         volumeData[@"GPS"] = storedData[@"GPS"];
       }
     }
-    volumeData[@"AdvertisingIdentifier"] = [NSUUID UUID].UUIDString;
     volumeData[@"HomeVolumeCreationTime"] = @(first + arc4random_uniform(count));
     volumeData[@"HomeVolumeCreationTimeZone"] = generatedZone.name;
     volumeData[@"HomeVolumeCreationTimeGeneratedAt"] = @(generatedAt.timeIntervalSince1970);

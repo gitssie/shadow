@@ -65,7 +65,9 @@
         _gpsSpinner.color = SHDWAccent(); _gpsSpinner.hidesWhenStopped = YES;
         for(UIView *part in @[_gpsBadge, _gpsSpinner]) { part.translatesAutoresizingMaskIntoConstraints = NO; part.userInteractionEnabled = NO; [_gpsButton addSubview:part]; }
         NSLayoutConstraint *gpsWidth = [_gpsButton.widthAnchor constraintEqualToConstant:44]; gpsWidth.priority = UILayoutPriorityDefaultHigh;
-        [NSLayoutConstraint activateConstraints:@[gpsWidth, [_gpsButton.heightAnchor constraintEqualToConstant:44],
+        NSLayoutConstraint *gpsHeight = [_gpsButton.heightAnchor constraintEqualToAnchor:_gpsBadge.heightAnchor];
+        gpsHeight.priority = UILayoutPriorityDefaultHigh;
+        [NSLayoutConstraint activateConstraints:@[gpsWidth, gpsHeight,
             [_gpsBadge.widthAnchor constraintEqualToConstant:40], [_gpsBadge.heightAnchor constraintEqualToConstant:14],
             [_gpsBadge.centerXAnchor constraintEqualToAnchor:_gpsButton.centerXAnchor], [_gpsBadge.centerYAnchor constraintEqualToAnchor:_gpsButton.centerYAnchor],
             [_gpsSpinner.centerXAnchor constraintEqualToAnchor:_gpsButton.centerXAnchor], [_gpsSpinner.centerYAnchor constraintEqualToAnchor:_gpsButton.centerYAnchor]]];
@@ -118,8 +120,12 @@
     if(!hit) return nil;
     if(!self.gpsButton.hidden) {
         CGPoint local = [self.gpsButton convertPoint:point fromView:self];
-        if([self.gpsButton pointInside:local withEvent:event])
-            return self.gpsButton.enabled ? [self.gpsButton hitTest:local withEvent:event] : nil;
+        CGRect bounds = self.gpsButton.bounds;
+        CGRect target = CGRectInset(bounds,
+            -MAX(0, (44 - CGRectGetWidth(bounds)) / 2),
+            -MAX(0, (44 - CGRectGetHeight(bounds)) / 2));
+        if(CGRectContainsPoint(target, local))
+            return self.gpsButton.enabled ? self.gpsButton : nil;
     }
     return [hit isDescendantOfView:self.details] ? self.details : hit;
 }

@@ -245,6 +245,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         NSDictionary *fresh = [sharedSettings fingerprintDataForIdentifier:@"a.app"];
         assert(SHDWValidFingerprintData(fresh) && ![a isEqual:fresh]);
         assert(SHDWFingerprintAdvertisingUUIDValid(fresh[@"AdvertisingIdentifier"]));
+        assert([fresh[@"ATTVersion"]isEqual:@2]);
         assert(![fresh[@"AdvertisingIdentifier"] isEqual:fresh[@"VendorIdentifier"]]);
         assert(![fresh[@"VendorIdentifier"] isEqual:a[@"VendorIdentifier"]]);
         // Existing processes retain their original immutable snapshot.

@@ -11,6 +11,7 @@ if sys.platform != "darwin":
 root = Path(__file__).resolve().parents[1]
 hook = (root / "src/ShadowCore.dylib/hooks/Universal/FingerprintAdvertising.x").read_text()
 hook = "\n".join(line for line in hook.splitlines() if not line.startswith("#import"))
+hook = hook.replace("NSUserDefaults.standardUserDefaults", "fixtureDefaults")
 source = r'''
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -23,6 +24,21 @@ static unsigned depth, nativeCalls, nativeRequests;
 static NSUInteger nativeStatus;
 static NSString *mode=@"perApp";
 static NSString *saved=@"22222222-2222-4222-8222-222222222222";
+static BOOL legacyProfile;
+static NSUInteger authorizationVersion=2;
+@interface AdvertisingDefaults:NSUserDefaults
+@property(strong) NSMutableDictionary *values;
+@property NSUInteger writes;
+@property BOOL failSync;
+@end
+@implementation AdvertisingDefaults
+- (instancetype)init { if((self=[super init]))_values=[NSMutableDictionary new];return self; }
+- (id)objectForKey:(NSString *)key {return self.values[key];}
+- (void)setObject:(id)value forKey:(NSString *)key {self.writes++;self.values[key]=value;}
+- (void)removeObjectForKey:(NSString *)key {self.writes++;[self.values removeObjectForKey:key];}
+- (BOOL)synchronize {return !self.failSync;}
+@end
+static AdvertisingDefaults *fixtureDefaults;
 static NSUUID *nativeUUID;
 static id currentManager;
 static BOOL shdw_fingerprint_is_enabled(void) { return enabled; }
@@ -40,7 +56,7 @@ static NSDictionary *SHDWFingerprintConfig(NSString *bundle) {
 }
 static NSDictionary *SHDWFingerprintData(NSString *bundle) {
     assert(depth && [bundle isEqual:@"advertising.fixture"]);
-    return saved ? @{@"AdvertisingIdentifier":saved} : @{};
+    return saved ? (legacyProfile ? @{@"AdvertisingIdentifier":saved} : @{@"AdvertisingIdentifier":saved,@"ATTVersion":@(authorizationVersion)}) : @{};
 }
 @interface SHDWHookSession:NSObject
 @property(strong) NSMutableArray *pending;
@@ -101,13 +117,16 @@ static void VerifyUUID(id object,NSString *expected) {
     uuid_t actual,wanted;[uuid getUUIDBytes:actual];[[[NSUUID alloc]initWithUUIDString:expected] getUUIDBytes:wanted];assert(!memcmp(actual,wanted,16));
 }
 void AdvertisingSwiftSetup(void) {
+    fixtureDefaults=[AdvertisingDefaults new];
     SHDWHookSession *session=[SHDWHookSession new];
     nativeUUID=[[NSUUID alloc]initWithUUIDString:@"11111111-1111-4111-8111-111111111111"];
     Class base=RegisterBase();currentManager=[base new];RegisterATT();
     shdw_universal_fingerprint_advertising(session,@"advertising.fixture");
+    fixtureDefaults.values[shdw_advertising_authorization_key]=@{@"environment":saved,@"status":@3};
 }
 NSUUID *AdvertisingFixtureUUID(void){return Read(currentManager);}
 int main(int argc,const char *argv[]) { @autoreleasepool {
+    fixtureDefaults=[AdvertisingDefaults new];
     reject=argc>1 && !strcmp(argv[1],"reject");
     nativeUUID=[[NSUUID alloc]initWithUUIDString:@"11111111-1111-4111-8111-111111111111"];
     SHDWHookSession *session=[SHDWHookSession new];
@@ -115,7 +134,7 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     enabled=YES;shdw_universal_fingerprint_advertising(session,@"advertising.fixture");assert(session.pending.count==3);
     Class base=RegisterBase();Class middle=RegisterManager("AdvertisingMiddle",base,YES);Class concrete=RegisterManager("AdvertisingConcrete",middle,NO);
     currentManager=[concrete new];[session drain];assert(session.pending.count==2);
-    if(!reject) VerifyUUID(Shared(base),saved);
+    if(!reject) VerifyUUID(Shared(base),@"00000000-0000-0000-0000-000000000000");
     Class att=objc_allocateClassPair(NSObject.class,"ATTrackingManager",0);assert(att);objc_registerClassPair(att);
     [session drain];assert(session.pending.count==2);
     NSString *statusEncoding=[NSString stringWithFormat:@"%s@:",@encode(NSUInteger)];
@@ -128,6 +147,66 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     NSUInteger attempts=session.attempts;
     [session drain];shdw_universal_fingerprint_advertising(session,@"advertising.fixture");assert(session.attempts==attempts);
     if(reject){assert(Read(currentManager)==nativeUUID && Status(att)==nativeStatus);puts("advertising: clean refusal remains native");return 0;}
+    assert(Status(att)==0&&!Tracking(currentManager));
+    assert(fixtureDefaults.writes==0);
+    if(argc>1&&!strcmp(argv[1],"previous-version")){
+        authorizationVersion=1;assert(Status(att)==0);mode=@"zero";assert(Status(att)==2);
+        Request(att,^(NSUInteger value){assert(value==2&&fixtureDefaults.writes==0&&nativeRequests==0);authorizationVersion=2;assert(Status(att)==0);puts("advertising previous version: existing zero mode remains denied without authorizing again");exit(0);});dispatch_main();
+    }
+    if(argc>1&&!strcmp(argv[1],"legacy")){
+        legacyProfile=YES;assert(Status(att)==3&&Tracking(currentManager));VerifyUUID(currentManager,saved);
+        Request(att,^(NSUInteger value){assert(value==3&&fixtureDefaults.writes==0&&nativeRequests==0);mode=@"zero";assert(Status(att)==2);legacyProfile=NO;assert(Status(att)==0);puts("advertising legacy profile: perApp authorized/zero denied without new preferences or repeat authorization; new version starts undecided");exit(0);});dispatch_main();
+    }
+    if(argc>1&&!strcmp(argv[1],"zero-flow")){
+        mode=@"zero";assert(Status(att)==0&&!Tracking(currentManager));VerifyUUID(currentManager,@"00000000-0000-0000-0000-000000000000");
+        Request(att,^(NSUInteger value){
+            assert(value==2&&Status(att)==2&&nativeRequests==0&&fixtureDefaults.writes==1);
+            NSDictionary *persisted=[fixtureDefaults.values copy];fixtureDefaults=[AdvertisingDefaults new];fixtureDefaults.values=[persisted mutableCopy];assert(Status(att)==2);
+            mode=@"perApp";assert(Status(att)==0);
+            Request(att,^(NSUInteger allowed){
+                assert(allowed==3&&Status(att)==3&&fixtureDefaults.writes==1);mode=@"zero";assert(Status(att)==2);
+                Request(att,^(NSUInteger denied){assert(denied==2&&Status(att)==2&&fixtureDefaults.writes==1&&nativeRequests==0);VerifyUUID(currentManager,@"00000000-0000-0000-0000-000000000000");puts("advertising zero flow: undecided -> denied, reload, repeated request and independent perApp decision passed");exit(0);});
+            });
+        });assert(Status(att)==0);dispatch_main();
+    }
+    if(argc>1&&(!strcmp(argv[1],"allow-saved")||!strcmp(argv[1],"deny-saved"))){
+        NSUInteger decided=!strcmp(argv[1],"allow-saved")?3:2;
+        fixtureDefaults.values[shdw_advertising_authorization_key]=@{@"environment":saved,@"status":@(decided)};
+        NSDictionary *persisted=[fixtureDefaults.values copy];fixtureDefaults=[AdvertisingDefaults new];fixtureDefaults.values=[persisted mutableCopy];
+        assert(Status(att)==decided&&Tracking(currentManager)==(decided==3));
+        VerifyUUID(currentManager,decided==3?saved:@"00000000-0000-0000-0000-000000000000");
+        Request(att,^(NSUInteger value){
+            assert(value==decided&&nativeRequests==0&&fixtureDefaults.writes==0);
+            saved=@"33333333-3333-4333-8333-333333333333";assert(Status(att)==0&&!Tracking(currentManager));
+            saved=@"22222222-2222-4222-8222-222222222222";assert(Status(att)==decided);
+            [fixtureDefaults.values removeAllObjects];assert(Status(att)==0);puts("advertising saved decision: reload, allow/deny retention, environment isolation and preference cleanup passed");exit(0);
+        });dispatch_main();
+    }
+    if(argc>1&&(!strcmp(argv[1],"fail")||!strcmp(argv[1],"zero-fail"))){
+        if(!strcmp(argv[1],"zero-fail"))mode=@"zero";
+        fixtureDefaults.failSync=YES;
+        Request(att,^(NSUInteger value){assert(value==0&&Status(att)==0&&nativeRequests==0&&!fixtureDefaults.values.count);VerifyUUID(currentManager,@"00000000-0000-0000-0000-000000000000");puts("advertising failed persistence: remains undecided with zero IDFA");exit(0);});dispatch_main();
+    }
+    if(argc>1&&!strcmp(argv[1],"delay")){
+        NSTimeInterval started=NSProcessInfo.processInfo.systemUptime;
+        Request(att,^(NSUInteger value){
+            assert(value==3 && NSProcessInfo.processInfo.systemUptime-started>=0.3);
+            NSTimeInterval repeated=NSProcessInfo.processInfo.systemUptime;
+            Request(att,^(NSUInteger again){
+                assert(again==3 && NSProcessInfo.processInfo.systemUptime-repeated>=0.3);
+                assert(fixtureDefaults.writes==1);
+                puts("advertising delay: initial and saved callbacks wait at least 300ms without blocking the main queue");exit(0);
+            });
+        });
+        dispatch_async(dispatch_get_main_queue(),^{assert(Status(att)==0 && fixtureDefaults.writes==0);});
+        dispatch_main();
+    }
+    if(argc>1&&!strcmp(argv[1],"nil")){
+        Request(att,nil);assert(Status(att)==0&&nativeRequests==0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),dispatch_get_main_queue(),^{assert(Status(att)==3&&Tracking(currentManager)&&nativeRequests==0);VerifyUUID(currentManager,saved);puts("advertising nil callback: request still advances state asynchronously");exit(0);});
+        dispatch_main();
+    }
+    fixtureDefaults.values[shdw_advertising_authorization_key]=@{@"environment":saved,@"status":@3,@"zeroStatus":@2};
     for(NSString *selected in @[@"perApp",@"zero",@"system"]) {
         mode=selected;
         for(NSUInteger status=0;status<4;status++) {
@@ -150,10 +229,16 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     mode=@"system";nativeStatus=1;__block NSUInteger seen=99;Request(att,^(NSUInteger value){seen=value;});assert(seen==1 && nativeRequests==1);
     depth++;Request(att,^(NSUInteger value){seen=value;});depth--;assert(nativeRequests==2);
     __block unsigned callbacks=0;
-    mode=@"perApp";Request(att,^(NSUInteger value){assert(value==3);callbacks++;});
-    mode=@"zero";Request(att,^(NSUInteger value){assert(value==2);callbacks++;});
+    mode=@"perApp";[fixtureDefaults.values removeAllObjects];assert(Status(att)==0&&!Tracking(currentManager));VerifyUUID(currentManager,@"00000000-0000-0000-0000-000000000000");
+    void (^finished)(void)=^{
+        if(callbacks!=3)return;
+        assert(!depth&&fixtureDefaults.writes==2);mode=@"perApp";assert(Status(att)==3&&Tracking(currentManager));VerifyUUID(currentManager,saved);Request(att,^(NSUInteger value){assert(value==3&&Status(att)==3&&nativeRequests==2&&fixtureDefaults.writes==2);puts("advertising runtime: initial/pending/authorized IDFA and ATT, concurrent/repeated callbacks, UUID bridge and native forwarding passed");exit(0);});
+    };
+    mode=@"perApp";Request(att,^(NSUInteger value){assert(value==3);callbacks++;finished();});
+    Request(att,^(NSUInteger value){assert(value==3);callbacks++;finished();});
+    assert(Status(att)==0&&!Tracking(currentManager));
+    mode=@"zero";Request(att,^(NSUInteger value){assert(value==2);callbacks++;finished();});
     assert(!callbacks && nativeRequests==2);
-    dispatch_async(dispatch_get_main_queue(),^{assert(callbacks==2 && !depth);puts("advertising runtime: config IDFA/ATT/legacy/request callbacks, UUID bytes, late/concrete/inherited classes, native/internal/refusal and errno passed");exit(0);});
 } dispatch_main(); }
 '''
 with tempfile.TemporaryDirectory(prefix="shadow-advertising-runtime-") as directory:
@@ -163,7 +248,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-advertising-runtime-") as direct
     flags=["xcrun","clang","-fobjc-arc","-fblocks","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-fno-omit-frame-pointer","-framework","Foundation","-I",str(root/"src/Shadow.framework/Headers")]
     subprocess.run(flags+[str(test),"-o",str(binary)],check=True)
     env=dict(os.environ,ASAN_OPTIONS="detect_leaks=0",UBSAN_OPTIONS="halt_on_error=1")
-    for mode in ["normal","reject"]:
+    for mode in ["normal","reject","delay","nil","allow-saved","deny-saved","fail","legacy","zero-flow","zero-fail","previous-version"]:
         subprocess.run([str(binary),mode],check=True,env=env,timeout=30)
     header=temporary/"Bridge.h"
     header.write_text('#import <Foundation/Foundation.h>\nvoid AdvertisingSwiftSetup(void);\nNSUUID * _Nonnull AdvertisingFixtureUUID(void);\n')

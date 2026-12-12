@@ -15,21 +15,23 @@ for(NSString *mode in @[@"system",@"zero",@"perApp"]){
  NSMutableDictionary *config=[SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];config[@"Advertising"]=@{@"Mode":mode};assert([SHDWFingerprintConfiguration configurationByValidating:config error:NULL]);
 }
 assert([SHDWFingerprintConfiguration.defaultConfiguration[@"Advertising"][@"Mode"] isEqual:@"zero"]);
-assert([SHDWFingerprintAdvertisingValue(@"perApp",saved,native) isEqual:saved]);
-assert([SHDWFingerprintAdvertisingValue(@"perApp",saved,zero) isEqual:saved]);
-assert([SHDWFingerprintAdvertisingValue(@"zero",saved,native) isEqual:zero]);
-assert([SHDWFingerprintAdvertisingValue(@"system",saved,native) isEqual:native]);
-assert(SHDWFingerprintAdvertisingValue(@"system",saved,nil)==nil);
+assert([SHDWFingerprintAdvertisingValue(@"perApp",saved,native,3) isEqual:saved]);
+assert([SHDWFingerprintAdvertisingValue(@"perApp",saved,zero,3) isEqual:saved]);
+for(NSUInteger state=0;state<3;state++)assert([SHDWFingerprintAdvertisingValue(@"perApp",saved,native,state)isEqual:zero]);
+assert([SHDWFingerprintAdvertisingValue(@"zero",saved,native,3) isEqual:zero]);
+assert([SHDWFingerprintAdvertisingValue(@"system",saved,native,0) isEqual:native]);
+assert(SHDWFingerprintAdvertisingValue(@"system",saved,nil,0)==nil);
 for(id invalid in @[@42,@"bad",zero,NSNull.null]){
  assert(!SHDWFingerprintAdvertisingUUIDValid(invalid));
- assert([SHDWFingerprintAdvertisingValue(@"perApp",invalid,native) isEqual:zero]);
+ assert([SHDWFingerprintAdvertisingValue(@"perApp",invalid,native,3) isEqual:zero]);
 }
-assert([SHDWFingerprintAdvertisingValue(@"perApp",nil,native) isEqual:zero]);
+assert([SHDWFingerprintAdvertisingValue(@"perApp",nil,native,3) isEqual:zero]);
 NSUInteger status=99;
-assert(SHDWFingerprintAdvertisingTrackingStatus(@"perApp",&status) && status==3);
-assert(SHDWFingerprintAdvertisingTrackingStatus(@"zero",&status) && status==2);
-assert(!SHDWFingerprintAdvertisingTrackingStatus(@"system",&status) && status==2);
-assert(SHDWFingerprintAdvertisingTrackingStatus(@"perApp",NULL));
+for(NSUInteger state=0;state<4;state++)assert(SHDWFingerprintAdvertisingTrackingStatus(@"perApp",state,&status)&&status==(state==2||state==3?state:0));
+for(NSUInteger state=0;state<4;state++)assert(SHDWFingerprintAdvertisingTrackingStatus(@"zero",state,&status)&&status==(state==2?2:0));
+assert(SHDWFingerprintAdvertisingTrackingStatus(@"zero",2,&status) && status==2);
+assert(!SHDWFingerprintAdvertisingTrackingStatus(@"system",0,&status) && status==2);
+assert(SHDWFingerprintAdvertisingTrackingStatus(@"perApp",0,NULL));
 NSMutableDictionary *legacy=[SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];[legacy removeObjectForKey:@"Advertising"];assert([SHDWFingerprintConfiguration configurationByValidating:legacy error:NULL]);
 for(id invalid in @[@{@"Mode":@"bad"},@{@"Mode":@"perApp",@"extra":@1},NSNull.null,@[]]){legacy[@"Advertising"]=invalid;assert(![SHDWFingerprintConfiguration configurationByValidating:legacy error:NULL]);}
 puts("PASS: zero default, configuration-derived ATT and zero/system/perApp, absent/invalid saved ID, legacy and strict mode validation");

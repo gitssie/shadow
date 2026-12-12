@@ -94,7 +94,7 @@ static NSString *SHDWLanguageTitle(NSString *language) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; cell.textLabel.textColor = SHDWInk(); cell.imageView.tintColor = SHDWAccent(); cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     if (indexPath.section == 0 && indexPath.row == 0) { cell.textLabel.text = SHDWText(@"Language"); cell.detailTextLabel.text = SHDWLanguageTitle(SHDWLanguage()); cell.imageView.image = SHDWSymbol(@"character.bubble", 17); cell.accessibilityIdentifier = @"settings.language"; }
-    else if (indexPath.section == 0 && indexPath.row == 1) { cell.textLabel.text = SHDWText(@"IP switching"); NSUInteger count = SHDWIPSwitchConfiguration.configurations.count; cell.detailTextLabel.text = count ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : SHDWText(@"Not configured"); cell.imageView.image = SHDWIPSwitchSymbol(17); cell.accessibilityIdentifier = @"settings.ip-switch"; }
+    else if (indexPath.section == 0 && indexPath.row == 1) { cell.textLabel.text = SHDWText(@"IP switching"); NSUInteger count = SHDWIPSwitchConfiguration.configurations.count; cell.detailTextLabel.text = count ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : SHDWText(@"Not configured"); cell.imageView.image = SHDWIPSwitchSymbol(25); cell.accessibilityIdentifier = @"settings.ip-switch"; }
     if (indexPath.section == 1) {
         BOOL ota = indexPath.row == 0;
         NSString *key = ota ? @"DisableOTAUpdates" : @"DisableAppStoreUpdates";

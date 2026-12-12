@@ -137,6 +137,13 @@ Advertising checks exercise configuration-derived IDFA, ATT status and request
 callbacks, legacy tracking state, late classes/selectors, concrete and inherited
 manager implementations, native/internal reads, and UUID string/byte/Swift
 representations. They do not change system authorization settings.
+The advertising hook fixtures also cover an initially undecided per-app state,
+request-time authorization, saved decision reload, environment isolation,
+concurrent/repeated requests and preference synchronization failures.
+Legacy profiles without the authorization-version field retain their previous
+per-app authorized/zero denied behavior without creating a preference or
+requesting again. New profiles exercise both undecided-to-allowed per-app and
+undecided-to-denied zero flows, with decisions retained independently by mode.
 Map checks cover ordinary and zero-size views, selected-country centers, and
 preservation of explicit positions and system defaults.
 Bundle checks use real localized resources and prewarmed caches, including
