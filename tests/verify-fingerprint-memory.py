@@ -77,6 +77,11 @@ NSDictionary *SHDWFingerprintData(NSString *bundleID) {
 @implementation MemoryTestProcessInfo @end
 '''
 hook_prefix = r'''
+static BOOL shdw_fingerprint_local_mib_query(const int *mib, u_int count, void *value, size_t *length,
+    void *newp, size_t newlen, const void *caller, int *result) {
+    (void)mib;(void)count;(void)value;(void)length;(void)newp;(void)newlen;(void)caller;(void)result;return NO;
+}
+
 static unsigned internalDepth, nativePhysicalCalls;
 static BOOL externalCaller = YES, shdw_fingerprint_enabled = YES;
 static NSString *shdw_fingerprint_bundle_id = @"memory.hook";

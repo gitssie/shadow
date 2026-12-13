@@ -13,8 +13,14 @@ assert policy.count('[NSProcessInfo processInfo].systemUptime') == 1
 policy = policy.replace('[NSProcessInfo processInfo].systemUptime', 'testUptime')
 assert policy.count('shdw_interface_native_boot_uuid(),') == 1
 policy = policy.replace('shdw_interface_native_boot_uuid(),', 'testBootUUID,')
+local_policy = (root / "src/ShadowCore.dylib/policy/FingerprintLocalAddresses.m").read_text()
+local_policy = "\n".join(line for line in local_policy.splitlines() if not line.startswith("#import"))
+local_hooks = (root / "src/ShadowCore.dylib/hooks/Universal/FingerprintLocalAddresses.x").read_text()
+local_hooks = "\n".join(line for line in local_hooks.splitlines() if not line.startswith("#import"))
 wrapper = (root / "src/ShadowCore.dylib/hooks/Universal/FingerprintInterfaces.x").read_text()
 wrapper = "\n".join(line for line in wrapper.splitlines() if not line.startswith("#import"))
+local_hooks = local_hooks.replace("sysctl((int *)mib", "testRouteQuery((int *)mib")
+local_hooks = local_hooks.replace('if_nametoindex("en0")', "7")
 assert "usesNetworkPrivacyForConfiguration:" in wrapper
 configuration_source=(root / "src/Shadow.framework/Fingerprint/Configuration.m").read_text()
 start=configuration_source.index("+ (BOOL)usesNetworkPrivacyForConfiguration:")
@@ -60,6 +66,7 @@ NSDictionary *SHDWFingerprintConfig(NSString *bundle) {
 ''' + privacy_method + "\n@end\n"
 prefix = r'''
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 #include <string.h>
 static NSDictionary *testBootData;
 static NSDictionary *testStoredBootData;
@@ -107,10 +114,28 @@ middle = r'''
 #undef calloc
 #undef strdup
 static struct ifaddrs *nativeFixture;
+static NSData *routeNativeData;
+static unsigned routeCalls;
+static int routeResult;
+static int testRouteQuery(int *,u_int,void *,size_t *,void *,size_t);
+static int testLocalSocket(int,struct sockaddr *,socklen_t *);
+static nw_endpoint_t testLocalPath(nw_path_t) NW_RETURNS_RETAINED;
+static unsigned duplicateLocalRegistrations;
+static int nativeExistingIoctl(int fd,unsigned long request,...) { (void)fd;(void)request;return 0; }
+
+static int (*original_ioctl)(int,unsigned long,...);
+static int (*original_sysctl)(int *,u_int,void *,size_t *,void *,size_t);
+int replaced_ioctl(int fd,unsigned long request,...) { (void)fd;(void)request;return 0; }
+int replaced_sysctl(int *mib,u_int count,void *out,size_t *length,void *in,size_t inlen) {
+    return original_sysctl ? original_sysctl(mib,count,out,length,in,inlen) : -1;
+}
+
 static int nativeStatus;
 static unsigned nativeGets, nativeFrees;
 static unsigned hookRequests;
+void *shdw_sym_policy_lookup_local_addresses(const char *name);
 static BOOL failGetInstall, failFreeInstall, missingSymbols;
+static BOOL shdw_fingerprint_is_enabled(void) { return YES; }
 static _Thread_local unsigned internalDepth;
 static _Thread_local BOOL appCaller = YES;
 static NSString *callerBundle = @"test.bundle";
@@ -159,16 +184,26 @@ static void *fakeDlsym(void *handle, const char *name) {
     (void)handle; if(missingSymbols) return NULL;
     if(!strcmp(name, "getifaddrs")) return (void *)nativeGet;
     if(!strcmp(name, "freeifaddrs")) return (void *)nativeFree;
+    if(!strcmp(name,"nw_endpoint_create_address"))return (void *)nw_endpoint_create_address;
+    if(!strcmp(name,"nw_endpoint_get_address"))return (void *)nw_endpoint_get_address;
+    if(!strcmp(name,"nw_path_copy_effective_local_endpoint"))return (void *)testLocalPath;
     assert(0); return NULL;
 }
 #define dlsym fakeDlsym
 @interface SHDWHookSession : NSObject
 - (BOOL)hookRebindSymbol:(NSString *)name withReplacement:(void *)replacement outOldPtr:(void **)cell;
+- (BOOL)performWhenTargetAvailable:(BOOL (^)(SHDWHookSession *))attempt;
 @end
 @implementation SHDWHookSession
+- (BOOL)performWhenTargetAvailable:(BOOL (^)(SHDWHookSession *))attempt { return attempt(self); }
 - (BOOL)hookRebindSymbol:(NSString *)name withReplacement:(void *)replacement outOldPtr:(void **)cell {
     hookRequests++;
     assert(replacement && cell);
+    if([name isEqual:@"ioctl"] || [name isEqual:@"sysctl"]) {
+        duplicateLocalRegistrations++;*cell=replacement;return YES;
+    }
+    if([name isEqual:@"getsockname"]) {*cell=(void *)testLocalSocket;return YES;}
+    if([name isEqual:@"nw_path_copy_effective_local_endpoint"]) {*cell=(void *)testLocalPath;return YES;}
     BOOL get = [name isEqual:@"getifaddrs"];
     BOOL fail = get ? failGetInstall : failFreeInstall;
     *cell = fail ? NULL : get ? (void *)nativeGet : (void *)nativeFree;
@@ -177,6 +212,7 @@ static void *fakeDlsym(void *handle, const char *name) {
 @end
 '''
 suffix = r'''
+void *shdw_sym_policy_lookup_local_addresses(const char *name);
 static struct sockaddr *address(int family, const char *text) {
     struct sockaddr_storage *storage = calloc(1, sizeof(*storage)); assert(storage);
     if(family == AF_INET) {
@@ -225,7 +261,12 @@ static void checkMapped(struct ifaddrs *copy, const struct ifaddrs *source) {
         assert(s && !strcmp(n->ifa_name, s->ifa_name));
         assert(n != s && n->ifa_name != s->ifa_name && n->ifa_flags == s->ifa_flags);
         if(n->ifa_addr) assert(n->ifa_addr != s->ifa_addr);
-        if(n->ifa_netmask) assert(n->ifa_netmask != s->ifa_netmask && !memcmp(n->ifa_netmask, s->ifa_netmask, s->ifa_netmask->sa_len));
+        if(n->ifa_netmask) {
+            assert(n->ifa_netmask != s->ifa_netmask);
+            if(!strcmp(n->ifa_name,"en0") && n->ifa_addr && n->ifa_addr->sa_family==AF_INET)
+                assert(shdw_interface_v4_mask(n->ifa_netmask)==0xffffff00);
+            else assert(!memcmp(n->ifa_netmask,s->ifa_netmask,s->ifa_netmask->sa_len));
+        }
         if(n->ifa_data) assert(n->ifa_data != s->ifa_data && !memcmp(n->ifa_data, s->ifa_data, sizeof(struct if_data)));
     }
     while(s && (!strcmp(s->ifa_name,"unusual-7") || !strcmp(s->ifa_name,"en2"))) s=s->ifa_next;
@@ -243,6 +284,129 @@ static void expectIP(struct ifaddrs *entry, int family, const char *text) {
         (const void *)&((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr;
     assert(!memcmp(actual,expected,family==AF_INET ? 4 : 16));
 }
+
+static int testRouteQuery(int *mib,u_int count,void *value,size_t *length,void *newp,size_t newlen) {
+    (void)mib;assert(count==6 && !newp && !newlen && internalDepth);routeCalls++;
+    errno=EINPROGRESS;
+    if(routeResult)return routeResult;
+    if(value && *length<routeNativeData.length){errno=ENOMEM;return -1;}
+    if(value)memcpy(value,routeNativeData.bytes,routeNativeData.length);
+    *length=routeNativeData.length;return 0;
+}
+static BOOL mapRouteFixture(NSString *bundle,void *buffer,size_t length,unsigned index) {
+    NSData *mapped=SHDWFingerprintCopyRouteAddresses(bundle,buffer,length,index);
+    if(!mapped || mapped.length!=length)return NO;
+    if(length)memcpy(buffer,mapped.bytes,length);
+    return YES;
+}
+static struct sockaddr_in localSocketAddress;
+static int localSocketResult;
+static int testLocalSocket(int fd, struct sockaddr *out, socklen_t *length) {
+    (void)fd;errno=EINPROGRESS;
+    if(localSocketResult)return localSocketResult;
+    if(out && length) { memcpy(out,&localSocketAddress,MIN(*length,(socklen_t)sizeof(localSocketAddress)));*length=sizeof(localSocketAddress); }
+    return 0;
+}
+static nw_endpoint_t testLocalPath(nw_path_t path) NW_RETURNS_RETAINED;
+static nw_endpoint_t testLocalPath(nw_path_t path) {
+    (void)path;return nw_endpoint_create_address((const struct sockaddr *)&localSocketAddress);
+}
+static void checkLocalQueries(void) {
+    uint32_t expected=0;assert(SHDWFingerprintWiFiIPv4(@"test.bundle",&expected));
+    struct ifreq request={0};strlcpy(request.ifr_name,"en0",sizeof(request.ifr_name));
+    struct sockaddr_in real=*(struct sockaddr_in *)findFamily(nativeFixture,"en0",AF_INET)->ifa_addr;
+    memcpy(&request.ifr_addr,&real,sizeof(real));
+    assert(SHDWFingerprintMapInterfaceQuery(@"test.bundle",SIOCGIFADDR,&request));
+    assert(ntohl(((struct sockaddr_in *)&request.ifr_addr)->sin_addr.s_addr)==expected);
+    assert(SHDWFingerprintMapInterfaceQuery(@"test.bundle",SIOCGIFNETMASK,&request));
+    assert(ntohl(((struct sockaddr_in *)&request.ifr_addr)->sin_addr.s_addr)==0xffffff00);
+    assert(SHDWFingerprintMapInterfaceQuery(@"test.bundle",SIOCGIFBRDADDR,&request));
+    assert(ntohl(((struct sockaddr_in *)&request.ifr_addr)->sin_addr.s_addr)==((expected&0xffffff00)|255));
+    struct ifreq entries[2]={request,request};
+    memcpy(&entries[0].ifr_addr,&real,sizeof(real));memcpy(&entries[1].ifr_addr,&real,sizeof(real));strlcpy(entries[1].ifr_name,"pdp_ip0",IFNAMSIZ);
+    struct ifconf configuration={.ifc_len=sizeof(entries),.ifc_buf=(char *)entries};
+    assert(SHDWFingerprintMapInterfaceQuery(@"test.bundle",SIOCGIFCONF,&configuration));
+    assert(ntohl(((struct sockaddr_in *)&entries[0].ifr_addr)->sin_addr.s_addr)==expected);
+    assert(!memcmp(&entries[1].ifr_addr,&real,sizeof(real)));
+    unsigned char route[sizeof(struct ifa_msghdr)+3*sizeof(struct sockaddr_in)]={0};
+    struct ifa_msghdr header={.ifam_msglen=sizeof(route),.ifam_version=5,.ifam_type=0x0c,.ifam_flags=IFF_BROADCAST,
+        .ifam_addrs=(1<<2)|(1<<5)|(1<<7),.ifam_index=7};
+    memcpy(route,&header,sizeof(header));
+    for(unsigned i=0;i<3;i++)memcpy(route+sizeof(header)+i*sizeof(real),&real,sizeof(real));
+    unsigned char before[sizeof(route)];memcpy(before,route,sizeof(route));
+    assert(mapRouteFixture(@"test.bundle",route,sizeof(route),8));assert(!memcmp(before,route,sizeof(route)));
+    assert(mapRouteFixture(@"test.bundle",route,sizeof(route),7));
+    struct sockaddr_in mapped;memcpy(&mapped,route+sizeof(header)+sizeof(real),sizeof(mapped));
+    assert(ntohl(mapped.sin_addr.s_addr)==expected && mapped.sin_port==real.sin_port);
+    memcpy(&mapped,route+sizeof(header),sizeof(mapped));assert(ntohl(mapped.sin_addr.s_addr)==0xffffff00);
+    memcpy(&mapped,route+sizeof(header)+2*sizeof(real),sizeof(mapped));assert(ntohl(mapped.sin_addr.s_addr)==((expected&0xffffff00)|255));
+    for(size_t i=1;i<sizeof(route);i++)assert(!mapRouteFixture(@"test.bundle",before,i,7));
+    shdw_local_native_interfaces=nativeGet;shdw_local_native_free=nativeFree;shdw_local_original_socket=testLocalSocket;
+    shdw_local_original_path=testLocalPath;shdw_local_create_endpoint=nw_endpoint_create_address;shdw_local_endpoint_address=nw_endpoint_get_address;
+    shdw_local_addresses_enabled=YES;
+    localSocketAddress=real;
+    struct sockaddr_in output={0};socklen_t length=sizeof(output);
+    assert(!shdw_local_socket(3,(struct sockaddr *)&output,&length) && errno==EINPROGRESS);
+    assert(ntohl(output.sin_addr.s_addr)==expected && output.sin_port==real.sin_port && length==sizeof(output));
+    assert(shdw_sym_policy_lookup_fingerprint("getsockname")== (void *)&shdw_local_socket);
+    nw_endpoint_t endpoint=shdw_local_path(NULL);
+    const struct sockaddr_in *endpointAddress=(const void *)nw_endpoint_get_address(endpoint);
+    assert(endpointAddress && ntohl(endpointAddress->sin_addr.s_addr)==expected && endpointAddress->sin_port==real.sin_port);
+    memcpy(&request.ifr_addr,&real,sizeof(real));errno=EBUSY;
+    shdw_fingerprint_local_ioctl(SIOCGIFADDR,&request,(void *)1);
+    assert(errno==EBUSY && ntohl(((struct sockaddr_in *)&request.ifr_addr)->sin_addr.s_addr)==expected);
+    for(unsigned disabled=0;disabled<3;disabled++) {
+        shdw_local_addresses_enabled=disabled!=0;appCaller=disabled!=1;internalDepth=disabled==2;
+        length=sizeof(output);assert(!shdw_local_socket(3,(struct sockaddr *)&output,&length));
+        assert(!memcmp(&output,&real,sizeof(real)));
+        endpoint=shdw_local_path(NULL);assert(!memcmp(nw_endpoint_get_address(endpoint),&real,sizeof(real)));
+    }
+    internalDepth=0;appCaller=YES;shdw_local_addresses_enabled=YES;
+    length=4;memset(&output,0xaa,sizeof(output));
+    assert(!shdw_local_socket(3,(struct sockaddr *)&output,&length) && length==sizeof(output));
+    assert(output.sin_addr.s_addr==0xaaaaaaaa);
+    localSocketResult=-1;length=sizeof(output);memset(&output,0,sizeof(output));
+    assert(shdw_local_socket(3,(struct sockaddr *)&output,&length)==-1 && errno==EINPROGRESS && !output.sin_addr.s_addr);localSocketResult=0;
+    assert(inet_pton(AF_INET,"8.8.8.8",&localSocketAddress.sin_addr)==1);
+    length=sizeof(output);assert(!shdw_local_socket(3,(struct sockaddr *)&output,&length));assert(output.sin_addr.s_addr==localSocketAddress.sin_addr.s_addr);
+    routeNativeData=[NSData dataWithBytes:before length:sizeof(before)];
+    int mib[]={CTL_NET,PF_ROUTE,0,AF_INET,NET_RT_IFLIST,0},result=99;
+    size_t routeLength=sizeof(route);
+    assert(shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,NULL,0,(void *)1,&result));
+    assert(result==0 && errno==EINPROGRESS && routeLength==sizeof(route));
+    memcpy(&mapped,route+sizeof(header)+sizeof(real),sizeof(mapped));assert(ntohl(mapped.sin_addr.s_addr)==expected);
+    routeLength=0;assert(shdw_fingerprint_local_mib_query(mib,6,NULL,&routeLength,NULL,0,(void *)1,&result) && result==0 && routeLength==sizeof(route));
+    routeLength=1;assert(shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,NULL,0,(void *)1,&result) && result==-1 && errno==ENOMEM);
+    routeNativeData=[NSData dataWithBytes:before length:5];routeLength=sizeof(route);
+    assert(shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,NULL,0,(void *)1,&result) && result==-1 && errno==EPROTO);
+    assert(result==-1);
+    unsigned char compact[sizeof(header)+8+2*sizeof(real)]={0};
+    header.ifam_msglen=sizeof(compact);memcpy(compact,&header,sizeof(header));
+    memcpy(compact+sizeof(header),&real,8);compact[sizeof(header)]=6;compact[sizeof(header)+1]=AF_UNSPEC;
+    compact[sizeof(header)+4]=255;compact[sizeof(header)+5]=255;
+    memcpy(compact+sizeof(header)+8,&real,sizeof(real));memcpy(compact+sizeof(header)+8+sizeof(real),&real,sizeof(real));
+    routeNativeData=[NSData dataWithBytes:compact length:sizeof(compact)];
+    routeLength=0;assert(shdw_fingerprint_local_mib_query(mib,6,NULL,&routeLength,NULL,0,(void *)1,&result) && result==0 && routeLength==sizeof(route));
+    routeLength=sizeof(compact);assert(shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,NULL,0,(void *)1,&result) && result==-1 && errno==ENOMEM && routeLength==sizeof(route));
+    routeLength=sizeof(route);assert(shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,NULL,0,(void *)1,&result) && result==0);
+    memcpy(&mapped,route+sizeof(header),sizeof(mapped));assert(ntohl(mapped.sin_addr.s_addr)==0xffffff00);
+    memcpy(&mapped,route+sizeof(header)+sizeof(real),sizeof(mapped));assert(ntohl(mapped.sin_addr.s_addr)==expected);
+    unsigned calls=routeCalls;appCaller=NO;assert(!shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,NULL,0,(void *)1,&result));appCaller=YES;
+    assert(!shdw_fingerprint_local_mib_query(mib,6,route,&routeLength,(void *)1,1,(void *)1,&result) && routeCalls==calls);
+    routeNativeData=nil;
+    original_ioctl=nativeExistingIoctl;original_sysctl=testRouteQuery;
+    unsigned oldHooks=hookRequests,oldReads=configurationReads;
+    shdw_universal_fingerprint_local_addresses([SHDWHookSession new]);
+    assert(original_ioctl==nativeExistingIoctl && original_sysctl==testRouteQuery && !duplicateLocalRegistrations);
+    original_ioctl=NULL;original_sysctl=NULL;
+    shdw_universal_fingerprint_local_addresses([SHDWHookSession new]);
+    assert(!original_ioctl && !original_sysctl && !duplicateLocalRegistrations);
+    original_ioctl=nativeExistingIoctl;original_sysctl=testRouteQuery;
+    hookRequests=oldHooks;configurationReads=oldReads;
+    shdw_local_addresses_enabled=NO;
+    puts("local address queries: shared ioctl/socket/route/Network endpoint address, native scope, ports, lengths, malformed route messages and errno passed");
+}
+
 static uint32_t expectCellular(struct ifaddrs *head) {
     struct ifaddrs *cellular = NULL;
     for(struct ifaddrs *n=head;n;n=n->ifa_next) {
@@ -589,6 +753,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     ((struct sockaddr_in6 *)duplicate->ifa_addr)->sin6_scope_id=12;append(&nativeFixture,duplicate);
     struct ifaddrs *embedded=node("embedded-scope",AF_INET6,"fe80:a::1c3c:93ff:fe26:e0eb");
     ((struct sockaddr_in6 *)embedded->ifa_addr)->sin6_scope_id=10;append(&nativeFixture,embedded);
+    if(argc==1)checkLocalQueries();
     NSData *original = serialize(nativeFixture);
     if(argc==2) {
         install();assert(!shdw_fingerprint_interfaces_ready && !shdw_fingerprint_interface_mapping_enabled);
@@ -607,7 +772,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     long allocations = allocationCount; assert(allocations > 30);
     checkMapped(out, nativeFixture); assert([original isEqual:serialize(nativeFixture)]);
     assert(find(out, "unusual-3") && find(out, "v6-odd-5"));
-    expectIP(findFamily(out,"en0",AF_INET),AF_INET,"172.16.19.213");
+    expectIP(findFamily(out,"en0",AF_INET),AF_INET,"172.25.18.183");
+    uint32_t wifiAddress=v4(findFamily(out,"en0",AF_INET));
+    assert((wifiAddress & 0xfff00000)==0xac100000 && (wifiAddress & 255)>=2 && (wifiAddress & 255)<=254);
     assert(!find(out,"en2") && !find(out,"unusual-7"));
     expectIP(find(out,"anpi0"),AF_INET6,"fe80::fab5:8e32:be00:34be");
     expectIP(findFamily(out,"en0",AF_INET6),AF_INET6,"fe80::b359:4dfb:8a50:1872");
@@ -616,7 +783,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     expectIP(find(out,"embedded-scope"),AF_INET6,"fe80:a::6074:e385:d289:f578");
     assert(((struct sockaddr_in6 *)find(out,"llw0")->ifa_addr)->sin6_scope_id==12);
     assert(((struct sockaddr_in6 *)find(out,"embedded-scope")->ifa_addr)->sin6_scope_id==10);
-    assert(!memcmp(findFamily(out,"en0",AF_INET)->ifa_broadaddr,wifi->ifa_broadaddr,sizeof(struct sockaddr_in)));
+    struct ifaddrs *mappedWifi=findFamily(out,"en0",AF_INET);
+    assert(shdw_interface_v4_mask(mappedWifi->ifa_netmask)==0xffffff00);
+    assert(ntohl(((struct sockaddr_in *)mappedWifi->ifa_broadaddr)->sin_addr.s_addr)==((wifiAddress & 0xffffff00)|255));
     for(struct ifaddrs *n=out;n;n=n->ifa_next) {
         if(!strcmp(n->ifa_name,"pdp_ip0")) continue;
         if(n->ifa_addr && n->ifa_addr->sa_family==AF_INET)
@@ -653,15 +822,19 @@ int main(int argc,char **argv) { @autoreleasepool {
     assert(SHDWFingerprintReleaseInterfaces(out) && SHDWFingerprintReleaseInterfaces(second));
     assert(SHDWFingerprintCopyInterfaces(@"another.bundle",nativeFixture,&second));
     assert(![mappedSnapshot isEqual:serialize(second)]);
-    expectIP(findFamily(second,"en0",AF_INET),AF_INET,"172.16.19.213");
+    assert(v4(findFamily(second,"en0",AF_INET))!=wifiAddress);
     assert(memcmp(find(second,"anpi0")->ifa_addr,find(nativeFixture,"anpi0")->ifa_addr,sizeof(struct sockaddr_in6)));
     assert(SHDWFingerprintReleaseInterfaces(second));
     struct ifaddrs *changing=node("en0",AF_INET,"172.16.19.213");
     assert(SHDWFingerprintCopyInterfaces(@"test.bundle",changing,&second));
-    expectIP(second,AF_INET,"172.16.19.213");assert(SHDWFingerprintReleaseInterfaces(second));
+    assert(v4(second)==wifiAddress);assert(SHDWFingerprintReleaseInterfaces(second));
     assert(inet_pton(AF_INET,"192.168.7.23",&((struct sockaddr_in *)changing->ifa_addr)->sin_addr)==1);
     assert(SHDWFingerprintCopyInterfaces(@"test.bundle",changing,&second));
-    expectIP(second,AF_INET,"192.168.7.23");assert(SHDWFingerprintReleaseInterfaces(second));plainFree(changing);
+    assert(v4(second)==wifiAddress);assert(SHDWFingerprintReleaseInterfaces(second));
+    free(changing->ifa_netmask);changing->ifa_netmask=NULL;
+    assert(SHDWFingerprintCopyInterfaces(@"test.bundle",changing,&second));
+    assert(v4(second)==wifiAddress && shdw_interface_v4_mask(second->ifa_netmask)==0xffffff00);
+    assert(SHDWFingerprintReleaseInterfaces(second));plainFree(changing);
     const char *masks[]={"0.0.0.0","255.0.0.0","255.255.0.0","255.255.255.0","255.255.255.128","255.255.255.254","255.255.255.255"};
     const unsigned lengths[]={4,5,6,7,8,8,8};
     for(unsigned i=0;i<7;i++) {
@@ -801,15 +974,15 @@ int main(int argc,char **argv) { @autoreleasepool {
     assert(!shdw_interface_owned_lists && [original isEqual:serialize(nativeFixture)]);
     plainFree(nativeFixture); nativeFixture = NULL;
     assert(configurationReads==1);
-    puts("fingerprint interfaces: cellular dual-stack completion, Wi-Fi IPv4 passthrough/changes, stable address vectors, duplicate IPv6 and scoped forms, whole-interface link-local filtering, compact masks, explicit mapping errors, cloning, native scope, errno, OOM and concurrency passed");
+    puts("fingerprint interfaces: cellular dual-stack completion, seeded private Wi-Fi IPv4 stability across source changes, stable address vectors, duplicate IPv6 and scoped forms, whole-interface link-local filtering, compact masks, explicit mapping errors, cloning, native scope, errno, OOM and concurrency passed");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix="shadow-interface-test-") as tmp:
     src = Path(tmp) / "test.m"
     binary = Path(tmp) / "test"
-    src.write_text(prefix + policy + middle + config_fixture + wrapper + boot_helpers + suffix)
+    src.write_text(prefix + policy + "\n" + local_policy + middle + config_fixture + wrapper + "\n" + local_hooks + boot_helpers + suffix)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-pthread", "-framework", "Foundation", "-I", str(root / "src/ShadowCore.dylib/policy"), str(src), "-o", str(binary)], check=True)
+        "-fsanitize=address,undefined", "-pthread", "-framework", "Foundation", "-framework", "Network", "-I", str(root / "src/ShadowCore.dylib/policy"), str(src), "-o", str(binary)], check=True)
     for _ in range(2):
         subprocess.run([str(binary)], check=True)
     for mode in ["missing","missing-field","false","number","invalid-network","string"]:

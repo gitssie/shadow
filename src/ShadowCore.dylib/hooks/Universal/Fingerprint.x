@@ -87,6 +87,7 @@ void shdw_fingerprint_uname_value(struct utsname *value, const void *caller) {
 
 BOOL shdw_fingerprint_sysctl_mib_query(const int *mib, u_int count, void *value, size_t *length,
     void *newp, size_t newlen, const void *caller, int *result) {
+    if(shdw_fingerprint_local_mib_query(mib, count, value, length, newp, newlen, caller, result)) return YES;
     if(!mib || count != 2 || mib[0] != CTL_KERN || newp || newlen ||
        !shdw_fingerprint_enabled) return NO;
     int saved = errno;
@@ -373,6 +374,7 @@ void shdw_universal_fingerprint_prepare(SHDWHookSession *hooks) {
     shdw_universal_fingerprint_identity_prepare(hooks);
     if(!shdw_fingerprint_enabled) return;
     shdw_universal_fingerprint_advertising(hooks, shdw_fingerprint_bundle_id);
+    shdw_universal_fingerprint_notifications(hooks, shdw_fingerprint_bundle_id);
     shdw_universal_fingerprint_receipts_prepare(hooks);
     shdw_universal_fingerprint_network_prepare(hooks);
     shdw_universal_fingerprint_webkit_prepare(hooks);
@@ -473,6 +475,7 @@ void shdw_universal_fingerprint(SHDWHookSession *hooks) {
     shdw_universal_fingerprint_preferences(hooks);
     shdw_universal_fingerprint_localization(hooks);
     shdw_universal_fingerprint_interfaces(hooks);
+    shdw_universal_fingerprint_local_addresses(hooks);
     shdw_universal_fingerprint_gps(hooks, shdw_fingerprint_bundle_id);
     shdw_universal_url_resources(hooks);
     shdw_universal_file_attributes(hooks);

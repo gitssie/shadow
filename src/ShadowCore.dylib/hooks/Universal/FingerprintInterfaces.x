@@ -46,6 +46,8 @@ static void shdw_fingerprint_freeifaddrs(struct ifaddrs *interfaces) {
 }
 
 void *shdw_sym_policy_lookup_fingerprint(const char *name) {
+    void *local = shdw_sym_policy_lookup_local_addresses(name);
+    if(local) return local;
     if(!shdw_fingerprint_interfaces_ready || !name) return NULL;
     if(!strcmp(name, "getifaddrs") && original_getifaddrs) return (void *)&replaced_getifaddrs;
     if(!strcmp(name, "freeifaddrs") && original_fingerprint_freeifaddrs) return (void *)&shdw_fingerprint_freeifaddrs;

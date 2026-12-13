@@ -737,17 +737,17 @@ int replaced_uname(struct utsname* buf) {
     return result;
 }
 
-// ioctl: pass-through (conservative). The request space is unbounded and
-// no verified JB ioctl signature is probe-gated, so any filtering here
-// would be speculation — a wrong deny breaks drivers. Hooked only for
-// dlsym-policy agreement.
+// Preserve native results; map only successful read-only interface queries.
 int (*original_ioctl)(int fd, unsigned long request, ...);
 int replaced_ioctl(int fd, unsigned long request, ...) {
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
     va_list args;
     va_start(args, request);
     void* argp = va_arg(args, void*);
     va_end(args);
-    return original_ioctl(fd, request, argp);
+    int result = original_ioctl(fd, request, argp);
+    if(result == 0) shdw_fingerprint_local_ioctl(request, argp, caller);
+    return result;
 }
 
 void shdw_universal_antidebugging_rebind_image(SHDWHookSession* hooks, const void* imageHeader) {

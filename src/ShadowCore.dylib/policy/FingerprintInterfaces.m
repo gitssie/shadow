@@ -119,6 +119,21 @@ static uint32_t shdw_interface_v4(NSData *seed, uint32_t address, uint32_t mask)
     return (address & ~hostMask) | host;
 }
 
+static uint32_t shdw_interface_wifi_v4(NSData *seed) {
+    static const char label[] = "wifi-ipv4-v1";
+    unsigned char digest[32];
+    shdw_interface_digest(seed, 4, label, sizeof(label) - 1, digest);
+    return 0xac100000u | ((uint32_t)(digest[0] & 15) << 16) |
+        ((uint32_t)digest[1] << 8) | (2u + digest[2] % 253u);
+}
+
+BOOL SHDWFingerprintWiFiIPv4(NSString *bundleID, uint32_t *address) {
+    NSData *seed = shdw_interface_seed(bundleID);
+    if(seed.length != 32 || !address) return NO;
+    *address = shdw_interface_wifi_v4(seed);
+    return YES;
+}
+
 static void shdw_interface_v6(NSData *seed, struct in6_addr *address) {
     if(IN6_IS_ADDR_LOOPBACK(address) || IN6_IS_ADDR_UNSPECIFIED(address) ||
        IN6_IS_ADDR_MULTICAST(address)) return;
@@ -177,12 +192,21 @@ static BOOL shdw_interface_transform(NSData *seed, struct ifaddrs *node) {
     struct sockaddr *address = node->ifa_addr;
     if(!address || (node->ifa_flags & IFF_LOOPBACK)) return YES;
     if(address->sa_family == AF_INET && address->sa_len >= sizeof(struct sockaddr_in)) {
-        if(node->ifa_name && !strcmp(node->ifa_name, "en0")) return YES;
         struct sockaddr_in *a = (struct sockaddr_in *)address;
         uint32_t original = ntohl(a->sin_addr.s_addr);
         if(!shdw_interface_v4_unicast(original)) return YES;
         uint32_t mask = shdw_interface_v4_mask(node->ifa_netmask);
-        a->sin_addr.s_addr = htonl(shdw_interface_v4(seed, original, mask));
+        BOOL wifi = node->ifa_name && !strcmp(node->ifa_name, "en0");
+        if(wifi) {
+            struct sockaddr_in netmask = {0};
+            netmask.sin_len = sizeof(netmask); netmask.sin_family = AF_INET;
+            mask = 0xffffff00;
+            netmask.sin_addr.s_addr = htonl(mask);
+            struct sockaddr *copy = shdw_interface_address_copy((const struct sockaddr *)&netmask);
+            if(!copy) return NO;
+            free(node->ifa_netmask); node->ifa_netmask = copy;
+            a->sin_addr.s_addr = htonl(shdw_interface_wifi_v4(seed));
+        } else a->sin_addr.s_addr = htonl(shdw_interface_v4(seed, original, mask));
         if(node->ifa_dstaddr && node->ifa_dstaddr->sa_family == AF_INET &&
            node->ifa_dstaddr->sa_len >= sizeof(struct sockaddr_in)) {
             struct sockaddr_in *peer = (struct sockaddr_in *)node->ifa_dstaddr;
@@ -190,7 +214,8 @@ static BOOL shdw_interface_transform(NSData *seed, struct ifaddrs *node) {
                 peer->sin_addr.s_addr = htonl((ntohl(a->sin_addr.s_addr) & mask) | ~mask);
             else if(shdw_interface_v4_unicast(ntohl(peer->sin_addr.s_addr))) {
                 uint32_t peerOriginal = ntohl(peer->sin_addr.s_addr);
-                uint32_t mapped = shdw_interface_v4(seed, peerOriginal, mask);
+                uint32_t mapped = wifi ? (ntohl(a->sin_addr.s_addr) & mask) | 1u :
+                    shdw_interface_v4(seed, peerOriginal, mask);
                 if(peerOriginal != original && mapped == ntohl(a->sin_addr.s_addr)) {
                     errno = EADDRINUSE;
                     return NO;

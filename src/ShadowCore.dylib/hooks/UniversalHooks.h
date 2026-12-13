@@ -18,6 +18,7 @@ BOOL shdw_fingerprint_sysctl_mib_query(const int *mib, u_int count, void *value,
 void shdw_universal_fingerprint(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_localization(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_advertising(SHDWHookSession *hooks, NSString *bundleID);
+void shdw_universal_fingerprint_notifications(SHDWHookSession *hooks, NSString *bundleID);
 void shdw_universal_fingerprint_resources(SHDWHookSession *hooks, NSDictionary *resolved);
 void *shdw_sym_policy_lookup_resources(const char *name);
 void shdw_universal_fingerprint_identity(SHDWHookSession *hooks, NSString *bundleID);
@@ -25,6 +26,11 @@ void shdw_universal_fingerprint_identity_prepare(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_receipts(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_receipts_prepare(SHDWHookSession *hooks);
 void shdw_universal_fingerprint_interfaces(SHDWHookSession *hooks);
+void shdw_universal_fingerprint_local_addresses(SHDWHookSession *hooks);
+void *shdw_sym_policy_lookup_local_addresses(const char *name);
+void shdw_fingerprint_local_ioctl(unsigned long request, void *argument, const void *caller);
+BOOL shdw_fingerprint_local_mib_query(const int *mib, u_int count, void *value, size_t *length,
+    void *newp, size_t newlen, const void *caller, int *result);
 void shdw_universal_fingerprint_gps(SHDWHookSession *hooks, NSString *bundleID);
 NSString *shdw_fingerprint_bundle_identifier_for_caller(const void *caller);
 void shdw_universal_fingerprint_prepare(SHDWHookSession *hooks);

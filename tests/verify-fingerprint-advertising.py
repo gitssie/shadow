@@ -12,6 +12,9 @@ root = Path(__file__).resolve().parents[1]
 hook = (root / "src/ShadowCore.dylib/hooks/Universal/FingerprintAdvertising.x").read_text()
 hook = "\n".join(line for line in hook.splitlines() if not line.startswith("#import"))
 hook = hook.replace("NSUserDefaults.standardUserDefaults", "fixtureDefaults")
+notifications = (root / "src/ShadowCore.dylib/hooks/Universal/FingerprintNotifications.x").read_text()
+notifications = "\n".join(line for line in notifications.splitlines() if not line.startswith("#import"))
+notifications = notifications.replace("NSUserDefaults.standardUserDefaults", "fixtureDefaults")
 source = r'''
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -80,7 +83,7 @@ static NSDictionary *SHDWFingerprintData(NSString *bundle) {
     return YES;
 }
 @end
-''' + hook + r'''
+''' + hook + '\n' + notifications + r'''
 static id NativeIdentifier(id self,SEL selector){(void)self;(void)selector;nativeCalls++;errno=EIO;return nativeUUID;}
 static BOOL NativeTracking(id self,SEL selector){(void)self;(void)selector;errno=EBUSY;return nativeStatus==3;}
 static id NativeShared(id self,SEL selector){(void)self;(void)selector;errno=ERANGE;return currentManager;}
@@ -125,6 +128,69 @@ void AdvertisingSwiftSetup(void) {
     fixtureDefaults.values[shdw_advertising_authorization_key]=@{@"environment":saved,@"status":@3};
 }
 NSUUID *AdvertisingFixtureUUID(void){return Read(currentManager);}
+
+static unsigned notificationNativeRequests;
+static NSInteger NativeNotificationStatus(id object, SEL selector) {(void)object;(void)selector;return 2;}
+static void NativeNotificationRequest(id object, SEL selector, NSUInteger options, void (^callback)(BOOL,NSError *)) {
+    (void)object;(void)selector;(void)options;notificationNativeRequests++;if(callback)callback(YES,nil);
+}
+static NSInteger NotificationStatus(id settings) {
+    return ((NSInteger (*)(id,SEL))objc_msgSend)(settings,sel_registerName("authorizationStatus"));
+}
+static void NotificationRequest(id center,void (^callback)(BOOL,NSError *)) {
+    ((void (*)(id,SEL,NSUInteger,id))objc_msgSend)(center,sel_registerName("requestAuthorizationWithOptions:completionHandler:"),7,callback);
+}
+static void CheckNotifications(Class att, SHDWHookSession *session, const char *test) {
+    enabled=NO;shdw_universal_fingerprint_notifications(session,@"advertising.fixture");assert(!session.pending.count);
+    enabled=YES;shdw_universal_fingerprint_notifications(session,@"advertising.fixture");assert(session.pending.count==2);
+    Class settingsClass=objc_allocateClassPair(NSObject.class,"UNNotificationSettings",0);assert(settingsClass);objc_registerClassPair(settingsClass);
+    [session drain];assert(session.pending.count==2);
+    NSString *statusType=[NSString stringWithFormat:@"%s@:",@encode(NSInteger)];
+    assert(class_addMethod(settingsClass,sel_registerName("authorizationStatus"),(IMP)NativeNotificationStatus,statusType.UTF8String));
+    [session drain];assert(session.pending.count==1);
+    Class centerClass=objc_allocateClassPair(NSObject.class,"UNUserNotificationCenter",0);assert(centerClass);
+    NSString *requestType=[NSString stringWithFormat:@"v@:%s@?",@encode(NSUInteger)];
+    assert(class_addMethod(centerClass,sel_registerName("requestAuthorizationWithOptions:completionHandler:"),(IMP)NativeNotificationRequest,requestType.UTF8String));objc_registerClassPair(centerClass);
+    [session drain];assert(!session.pending.count);
+    NSUInteger attempts=session.attempts;shdw_universal_fingerprint_notifications(session,@"advertising.fixture");[session drain];assert(attempts==session.attempts);
+    id settings=[settingsClass new],center=[centerClass new];
+    if(!strcmp(test,"notifications-legacy") || !strcmp(test,"notifications-v1")) {
+        legacyProfile=!strcmp(test,"notifications-legacy");authorizationVersion=1;
+        assert(NotificationStatus(settings)==1 && fixtureDefaults.writes==0);
+        NotificationRequest(center,^(BOOL allowed,NSError *error){assert(!allowed&&!error&&fixtureDefaults.writes==0&&!notificationNativeRequests);puts("notifications: legacy and version 1 remain denied without new state");exit(0);});dispatch_main();
+    }
+    enabled=NO;assert(NotificationStatus(settings)==2);NotificationRequest(center,^(BOOL allowed,NSError *error){assert(allowed&&!error);});enabled=YES;
+    depth++;assert(NotificationStatus(settings)==2);NotificationRequest(center,^(BOOL allowed,NSError *error){assert(allowed&&!error);});depth--;assert(notificationNativeRequests==2);
+    assert(NotificationStatus(settings)==0 && !fixtureDefaults.writes);
+    fixtureDefaults.values[shdw_notifications_key]=@{@"environment":saved,@"status":@3,@"zeroStatus":@2,@"notificationStatus":@YES};
+    assert(NotificationStatus(settings)==0);
+    fixtureDefaults.values[shdw_notifications_key]=@{@"environment":saved,@"status":@3,@"zeroStatus":@2};
+    if(!strcmp(test,"notifications-fail")){
+        fixtureDefaults.failSync=YES;
+        NSDictionary *before=[fixtureDefaults.values copy];
+        NotificationRequest(center,^(BOOL allowed,NSError *error){assert(!allowed&&error&&NotificationStatus(settings)==0&&[fixtureDefaults.values isEqual:before]);puts("notifications: persistence failure rolls back and reports an error");exit(0);});dispatch_main();
+    }
+    if(!strcmp(test,"notifications-concurrent")) [fixtureDefaults.values removeAllObjects];
+    __block NSUInteger callbacks=0;
+    NSTimeInterval started=NSProcessInfo.processInfo.systemUptime;
+    void (^done)(void)=^{
+        if(callbacks!=3)return;
+        NSDictionary *entry=fixtureDefaults.values[shdw_notifications_key];
+        assert([entry[@"notificationStatus"] isEqual:@1]&&[entry[@"status"] isEqual:@3]);
+        assert(fixtureDefaults.writes==(!strcmp(test,"notifications-concurrent")?2:1));
+        NSDictionary *persisted=[fixtureDefaults.values copy];fixtureDefaults=[AdvertisingDefaults new];fixtureDefaults.values=[persisted mutableCopy];
+        assert(NotificationStatus(settings)==1);
+        NSString *old=saved;saved=@"33333333-3333-4333-8333-333333333333";assert(NotificationStatus(settings)==0);saved=old;assert(NotificationStatus(settings)==1);
+        NotificationRequest(center,^(BOOL allowed,NSError *error){assert(!allowed&&!error&&fixtureDefaults.writes==0);puts("notifications: initial/pending/denied, delay, reload, repeat/nil/concurrent requests, ATT coexistence and native forwarding passed");exit(0);});
+    };
+    NotificationRequest(center,nil);
+    for(int i=0;i<2;i++) NotificationRequest(center,^(BOOL allowed,NSError *error){assert(!allowed&&!error&&NotificationStatus(settings)==1&&NSProcessInfo.processInfo.systemUptime-started>=0.3);callbacks++;done();});
+    Request(att,^(NSUInteger status){assert(status==3);callbacks++;done();});
+    assert(NotificationStatus(settings)==0 && callbacks==0 && fixtureDefaults.writes==0);
+    dispatch_async(dispatch_get_main_queue(),^{assert(NotificationStatus(settings)==0);});
+    dispatch_main();
+}
+
 int main(int argc,const char *argv[]) { @autoreleasepool {
     fixtureDefaults=[AdvertisingDefaults new];
     reject=argc>1 && !strcmp(argv[1],"reject");
@@ -147,6 +213,7 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     NSUInteger attempts=session.attempts;
     [session drain];shdw_universal_fingerprint_advertising(session,@"advertising.fixture");assert(session.attempts==attempts);
     if(reject){assert(Read(currentManager)==nativeUUID && Status(att)==nativeStatus);puts("advertising: clean refusal remains native");return 0;}
+    if(argc>1&&!strncmp(argv[1],"notifications",13)) CheckNotifications(att,session,argv[1]);
     assert(Status(att)==0&&!Tracking(currentManager));
     assert(fixtureDefaults.writes==0);
     if(argc>1&&!strcmp(argv[1],"previous-version")){
@@ -248,7 +315,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-advertising-runtime-") as direct
     flags=["xcrun","clang","-fobjc-arc","-fblocks","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-fno-omit-frame-pointer","-framework","Foundation","-I",str(root/"src/Shadow.framework/Headers")]
     subprocess.run(flags+[str(test),"-o",str(binary)],check=True)
     env=dict(os.environ,ASAN_OPTIONS="detect_leaks=0",UBSAN_OPTIONS="halt_on_error=1")
-    for mode in ["normal","reject","delay","nil","allow-saved","deny-saved","fail","legacy","zero-flow","zero-fail","previous-version"]:
+    for mode in ["normal","reject","delay","nil","allow-saved","deny-saved","fail","legacy","zero-flow","zero-fail","previous-version","notifications","notifications-concurrent","notifications-legacy","notifications-v1","notifications-fail"]:
         subprocess.run([str(binary),mode],check=True,env=env,timeout=30)
     header=temporary/"Bridge.h"
     header.write_text('#import <Foundation/Foundation.h>\nvoid AdvertisingSwiftSetup(void);\nNSUUID * _Nonnull AdvertisingFixtureUUID(void);\n')

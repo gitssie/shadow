@@ -140,6 +140,9 @@ representations. They do not change system authorization settings.
 The advertising hook fixtures also cover an initially undecided per-app state,
 request-time authorization, saved decision reload, environment isolation,
 concurrent/repeated requests and preference synchronization failures.
+The same fixture exercises notification authorization for new and legacy profiles,
+asynchronous denial, persistence failures, reload and environment isolation,
+and concurrent notification/ATT writes to the shared preference dictionary.
 Legacy profiles without the authorization-version field retain their previous
 per-app authorized/zero denied behavior without creating a preference or
 requesting again. New profiles exercise both undecided-to-allowed per-app and
@@ -296,3 +299,7 @@ bytes after extraction and confirms restore and pending finalization do not
 rehash live container files. New captures omit per-file digests and repeated
 post-pack validation, while whole-archive digests and legacy checksum reading
 remain covered. Saved archive integrity checks before restore remain enabled. No installed app or phone is touched.
+
+The interface fixture compares Wi-Fi IPv4 results across interface enumeration,
+read-only interface queries, socket local addresses, route-list messages and
+Network.framework local endpoints, including buffer bounds and native call scope.
