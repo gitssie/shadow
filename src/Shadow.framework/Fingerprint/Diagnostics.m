@@ -37,7 +37,7 @@ static NSDictionary *Fields(NSDictionary *data) {
         NSDictionary *application=[ShadowSettings.sharedInstance storedFingerprintApplicationForIdentifier:owner];
         id value=application[@"Fingerprint_Data"];
         NSDictionary *saved=[value isKindOfClass:NSDictionary.class] ? value : nil;
-        NSDictionary *config=[SHDWFingerprintConfiguration configurationByValidating:application[@"Fingerprint_Config"] error:NULL] ?: SHDWFingerprintConfiguration.defaultConfiguration;
+        NSDictionary *config=[SHDWFingerprintConfiguration configurationForStoredValue:application[@"Fingerprint_Config"]];
         result[@"savedAvailable"]=@(saved != nil);
         NSDictionary *prefs=[ShadowSettings.sharedInstance getPreferencesForIdentifier:owner];
         BOOL active=[prefs[SHDWAppEnabledID] boolValue] && [prefs[SHDWUniversalFingerprintID] boolValue];

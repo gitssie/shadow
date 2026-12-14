@@ -56,6 +56,8 @@
 @interface SHDWFingerprintDetailViewController ()
 @property(nonatomic, copy) NSString *bundleIdentifier;
 @property(nonatomic) BOOL savingGPS;
+@property(nonatomic, strong) SHDWFingerprintSnapshot *snapshot;
+@property(nonatomic, copy) NSDictionary *localization;
 @end
 @implementation SHDWFingerprintDetailViewController
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier name:(NSString *)name {
@@ -65,20 +67,32 @@
     [super viewDidLoad]; SHDWConfigureSettingsTable(self.tableView); self.view.backgroundColor = SHDWBackground(); self.tableView.rowHeight = 46; self.tableView.estimatedRowHeight = 46; self.tableView.accessibilityIdentifier = @"fingerprint.details";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:nil style:UIBarButtonItemStylePlain target:self action:@selector(lockFingerprint)];
     self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"fingerprint.locked";
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadDetails)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadDetails];
+}
+- (void)readSnapshot {
+    self.snapshot = [[SHDWFingerprintStore sharedStore] snapshotForApplication:self.bundleIdentifier];
+    self.localization = [SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:self.snapshot.configuration];
     [self updateLockButton];
 }
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self updateLockButton]; [self.tableView reloadData]; }
+- (void)reloadDetails {
+    [self readSnapshot];
+    [self.tableView reloadData];
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 10 : 2; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; cell.selectionStyle = UITableViewCellSelectionStyleNone; cell.textLabel.textColor = SHDWInk(); cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]; cell.detailTextLabel.font = cell.textLabel.font; cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     if (indexPath.section == 0) {
-        SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
-        NSDictionary *configuration = [store configurationForApplication:self.bundleIdentifier];
+        NSDictionary *configuration = self.snapshot.configuration;
         SHDWFingerprintLockOperation operation = indexPath.row == 9 ? SHDWFingerprintLockOperationGPSEnabled : SHDWFingerprintLockOperationConfiguration;
-        BOOL locked = !SHDWFingerprintLockAllows([store lockedForApplication:self.bundleIdentifier], operation);
+        BOOL locked = !SHDWFingerprintLockAllows(self.snapshot.locked, operation);
         cell.textLabel.textColor = locked ? UIColor.secondaryLabelColor : SHDWInk();
-        NSDictionary *localization = [SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:configuration];
+        NSDictionary *localization = self.localization;
         NSArray *labels = @[@"iOS", SHDWText(@"Region"), SHDWText(@"Time zone"), SHDWText(@"Language"), SHDWText(@"Network"), SHDWText(@"Receipt interception"), SHDWText(@"Advertising tracking"), SHDWText(@"Network privacy"), SHDWText(@"TLS fingerprint"), SHDWText(@"GPS fingerprint")];
         cell.textLabel.text = labels[indexPath.row];
         cell.accessibilityIdentifier = @[@"fingerprint.system", @"fingerprint.region", @"fingerprint.time-zone", @"fingerprint.language", @"fingerprint.network", @"fingerprint.receipts-row", @"fingerprint.advertising-mode", @"fingerprint.network-privacy-row", @"fingerprint.tls-row", @"fingerprint.gps-row"][indexPath.row];
@@ -117,7 +131,7 @@
             [toggle addTarget:self action:@selector(gpsChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             if (toggle.on) {
-                NSDictionary *location = [store profileForBundleIdentifier:self.bundleIdentifier][@"GPS"];
+                NSDictionary *location = self.snapshot.profile[@"GPS"];
                 cell.detailTextLabel.text = SHDWGPSCoordinatesValid(location[@"Latitude"], location[@"Longitude"])
                     ? [NSString stringWithFormat:@"%.4f, %.4f", [location[@"Latitude"] doubleValue], [location[@"Longitude"] doubleValue]]
                     : SHDWText(@"Refresh fingerprint");
@@ -133,21 +147,30 @@
     } else if (indexPath.row == 0) {
         cell.textLabel.text = SHDWText(@"Enable fingerprint");
         UISwitch *toggle = [UISwitch new]; toggle.onTintColor = SHDWAccent();
-        toggle.on = [[SHDWFingerprintStore sharedStore] enabledForApplication:self.bundleIdentifier];
-        toggle.enabled = ![[SHDWFingerprintStore sharedStore] lockedForApplication:self.bundleIdentifier];
+        toggle.on = self.snapshot.enabled;
+        toggle.enabled = !self.snapshot.locked;
         cell.textLabel.textColor = toggle.enabled ? SHDWInk() : UIColor.secondaryLabelColor;
         [toggle addTarget:self action:@selector(enabledChanged:) forControlEvents:UIControlEventValueChanged];
         toggle.accessibilityIdentifier = @"fingerprint.enabled"; cell.accessoryView = toggle;
     } else {
         BOOL enabled = [[SHDWFingerprintStore sharedStore] shadowEnabledForApplication:self.bundleIdentifier];
         cell.textLabel.text = SHDWText(@"Shadow status");
-        UISwitch *status = [UISwitch new]; status.onTintColor = SHDWAccent(); status.on = enabled; status.enabled = ![[SHDWFingerprintStore sharedStore] lockedForApplication:self.bundleIdentifier]; [status addTarget:self action:@selector(shadowChanged:) forControlEvents:UIControlEventValueChanged]; status.accessibilityIdentifier = @"fingerprint.shadow-status"; cell.accessoryView = status;
+        UISwitch *status = [UISwitch new]; status.onTintColor = SHDWAccent(); status.on = enabled; status.enabled = !self.snapshot.locked; [status addTarget:self action:@selector(shadowChanged:) forControlEvents:UIControlEventValueChanged]; status.accessibilityIdentifier = @"fingerprint.shadow-status"; cell.accessoryView = status;
         cell.textLabel.textColor = status.enabled ? SHDWInk() : UIColor.secondaryLabelColor;
     } return cell;
 }
-- (void)enabledChanged:(UISwitch *)toggle { NSError *error = nil; if (![[SHDWFingerprintStore sharedStore] setEnabled:toggle.on forApplication:self.bundleIdentifier error:&error]) { toggle.on = !toggle.on; SHDWShowError(self, error); } }
+- (void)enabledChanged:(UISwitch *)toggle {
+    NSError *error = nil;
+    if (![[SHDWFingerprintStore sharedStore] setEnabled:toggle.on forApplication:self.bundleIdentifier error:&error]) {
+        [self reloadDetails];
+        SHDWShowError(self, error);
+        return;
+    }
+    [self readSnapshot];
+    toggle.on = self.snapshot.enabled;
+}
 - (void)updateLockButton {
-    BOOL locked = [[SHDWFingerprintStore sharedStore] lockedForApplication:self.bundleIdentifier];
+    BOOL locked = self.snapshot.locked;
     self.navigationItem.rightBarButtonItem.image = SHDWSymbol(locked ? @"lock.fill" : @"lock.open", 17);
     self.navigationItem.rightBarButtonItem.accessibilityLabel = SHDWText(locked ? @"Unlock fingerprint" : @"Lock fingerprint");
     self.navigationItem.rightBarButtonItem.enabled = !self.savingGPS && ![SHDWOperationCoordinator isRunning];
@@ -159,44 +182,66 @@
     SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
     if (![store setLocked:![store lockedForApplication:self.bundleIdentifier] forApplication:self.bundleIdentifier error:&error]) SHDWShowError(self, error);
     [SHDWOperationCoordinator endOperation];
-    [self updateLockButton];
-    [self.tableView reloadData];
+    [self reloadDetails];
 }
-- (void)shadowChanged:(UISwitch *)toggle { NSError *error = nil; if (![[SHDWFingerprintStore sharedStore] setShadowEnabled:toggle.on forApplication:self.bundleIdentifier error:&error]) { toggle.on = !toggle.on; SHDWShowError(self, error); } }
+- (void)shadowChanged:(UISwitch *)toggle {
+    NSError *error = nil;
+    SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
+    if (![store setShadowEnabled:toggle.on forApplication:self.bundleIdentifier error:&error]) {
+        toggle.on = [store shadowEnabledForApplication:self.bundleIdentifier];
+        SHDWShowError(self, error);
+    }
+}
 - (BOOL)saveConfiguration:(NSDictionary *)configuration {
-    if ([configuration isEqual:[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier]]) return YES;
     NSError *error = nil;
     BOOL saved = [[SHDWFingerprintStore sharedStore] setConfiguration:configuration forApplication:self.bundleIdentifier error:&error];
     if (!saved) SHDWShowError(self.navigationController.topViewController ?: self, error);
-    [self.tableView reloadData]; return saved;
+    return saved;
+}
+- (NSDictionary *)saveSwitchConfiguration:(NSDictionary *)configuration {
+    BOOL wasLocked = self.snapshot.locked;
+    BOOL saved = [self saveConfiguration:configuration];
+    [self readSnapshot];
+    if (!saved || wasLocked != self.snapshot.locked) [self.tableView reloadData];
+    return self.snapshot.configuration;
 }
 - (void)tlsChanged:(UISwitch *)toggle {
     NSMutableDictionary *configuration = [[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier] mutableCopy];
     NSMutableDictionary *network = [configuration[@"Network"] mutableCopy] ?: [NSMutableDictionary new];
     network[@"Transport"] = toggle.on ? @"auto" : @"native";
     configuration[@"Network"] = network;
-    if (![self saveConfiguration:configuration]) toggle.on = !toggle.on;
+    NSDictionary *saved = [self saveSwitchConfiguration:configuration];
+    toggle.on = [SHDWFingerprintConfiguration usesCurlTransportForConfiguration:saved];
 }
 - (void)networkPrivacyChanged:(UISwitch *)toggle {
     NSMutableDictionary *configuration = [[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier] mutableCopy];
     NSMutableDictionary *network = [configuration[@"Network"] mutableCopy] ?: [NSMutableDictionary new];
     network[@"Privacy"] = @(toggle.on);
     configuration[@"Network"] = network;
-    if (![self saveConfiguration:configuration]) toggle.on = !toggle.on;
+    NSDictionary *saved = [self saveSwitchConfiguration:configuration];
+    toggle.on = [SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:saved];
 }
 - (void)gpsChanged:(UISwitch *)toggle {
+    NSError *operationError = nil;
+    if (![SHDWOperationCoordinator beginOperation:&operationError]) {
+        [self reloadDetails];
+        SHDWShowError(self, operationError);
+        return;
+    }
     BOOL enabled = toggle.on;
     NSString *identifier = self.bundleIdentifier;
     self.savingGPS = YES;
+    self.tableView.userInteractionEnabled = NO;
     [self updateLockButton];
     toggle.enabled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         BOOL saved = [[SHDWFingerprintStore sharedStore] setGPSEnabled:enabled forApplication:identifier error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [SHDWOperationCoordinator endOperation];
             self.savingGPS = NO;
-            [self updateLockButton];
-            [self.tableView reloadData];
+            self.tableView.userInteractionEnabled = YES;
+            [self reloadDetails];
             if (!saved && self.viewIfLoaded.window) {
                 NSString *message = SHDWText(error.localizedDescription ?: @"Could not prepare the GPS fingerprint.");
                 NSError *localized = [NSError errorWithDomain:error.domain ?: @"Shadow" code:error.code
@@ -209,7 +254,8 @@
 - (void)receiptsChanged:(UISwitch *)toggle {
     NSMutableDictionary *configuration = [[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier] mutableCopy];
     configuration[@"Receipts"] = @{@"InterceptEnabled": @(toggle.on)};
-    if (![self saveConfiguration:configuration]) toggle.on = !toggle.on;
+    NSDictionary *saved = [self saveSwitchConfiguration:configuration];
+    toggle.on = [saved[@"Receipts"][@"InterceptEnabled"] boolValue];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -262,7 +308,8 @@
     __weak typeof(self) weakSelf = self; BOOL network = controller.multiple; BOOL advertising=indexPath.row==6;
     controller.saveSelection = ^BOOL(NSSet<NSString *> *selection) {
         typeof(self) self = weakSelf; if (!self) return NO;
-        NSMutableDictionary *latest = [[[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier] mutableCopy];
+        NSDictionary *current = [[SHDWFingerprintStore sharedStore] configurationForApplication:self.bundleIdentifier];
+        NSMutableDictionary *latest = [current mutableCopy];
         if (advertising) {
             latest[@"Advertising"]=@{@"Mode":selection.anyObject ?: @"zero"};
         } else if (network) {
@@ -282,7 +329,7 @@
             NSString *identifier = selection.anyObject ?: @"native";
             latest[@"System"] = [identifier isEqual:@"native"] ? @{@"Mode": @"native"} : @{@"Mode": @"profile", @"ProfileID": identifier};
         }
-        return [self saveConfiguration:latest];
+        return [latest isEqual:current] || [self saveConfiguration:latest];
     };
     [self.navigationController pushViewController:controller animated:YES];
 }

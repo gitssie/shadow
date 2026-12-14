@@ -219,7 +219,7 @@ static NSData *jpegCodingData(NSData *data) {
 }
 
 static void assertPhotoAltitude(NSData *native, CFStringRef type, CLLocationCoordinate2D coordinate, double altitude) {
-    NSData *data = SHDWGPSProjectPhoto(native, coordinate, altitude);
+    NSData *data = SHDWFingerprintProjectPhotoWithTimeZone(native, coordinate, altitude, nil, nil, nil);
     assert(data && data != native);
     NSDictionary *before = properties(native, type);
     NSDictionary *after = properties(data, type);
@@ -270,7 +270,7 @@ static void assertPhoto(NSData *native, CFStringRef type, CLLocationCoordinate2D
 }
 static void assertSystemPhoto(NSData *native, CFStringRef type, BOOL gpsEnabled) {
     CLLocationCoordinate2D coordinate = gpsEnabled ? CLLocationCoordinate2DMake(48.86, 2.35) : CLLocationCoordinate2DMake(NAN, NAN);
-    NSData *data = SHDWFingerprintProjectPhoto(native, coordinate, 202, @"18.7.8");
+    NSData *data = SHDWFingerprintProjectPhotoWithTimeZone(native, coordinate, 202, @"18.7.8", nil, nil);
     assert(data != native);
     NSDictionary *before = properties(native, type);
     NSDictionary *after = properties(data, type);
@@ -472,7 +472,9 @@ int main(int argc, const char **argv) {
         assert(SHDWGPSProjectLocation(invalid, coordinate, NAN) == invalid);
 
         NSData *unsupported = [@"unrecognized bytes" dataUsingEncoding:NSUTF8StringEncoding];
-        assert(SHDWGPSProjectPhoto(unsupported, coordinate, NAN) == unsupported);
+        assert(SHDWFingerprintProjectPhotoWithTimeZone(unsupported, coordinate, NAN, nil, nil, nil) == unsupported);
+        NSData *png = nativePhoto(CFSTR("public.png"), NO);
+        assert(png && SHDWFingerprintProjectPhotoWithTimeZone(png, coordinate, NAN, nil, nil, nil) == png);
         NSData *jpeg = nativePhoto(CFSTR("public.jpeg"), YES);
         assert(jpeg);
         assertTimePhoto(CFSTR("public.jpeg"));

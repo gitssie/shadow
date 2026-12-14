@@ -162,7 +162,7 @@ static BOOL shdw_gps_photo_retains_properties(NSDictionary *original, NSDictiona
     return YES;
 }
 
-static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion, NSDictionary *timeUpdates) {
+static BOOL shdw_gps_photo_verified(NSDictionary *original, NSData *output, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion, NSDictionary *timeUpdates) {
     CGImageSourceRef written = CGImageSourceCreateWithData((__bridge CFDataRef)output, NULL);
     if(!written) return NO;
     NSDictionary *actual = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(written, 0, NULL));
@@ -187,7 +187,6 @@ static BOOL shdw_gps_photo_verified(CGImageSourceRef source, NSData *output, CLL
     }
     if(systemVersion.length && ![actual[(__bridge NSString *)kCGImagePropertyTIFFDictionary]
             [(__bridge NSString *)kCGImagePropertyTIFFSoftware] isEqual:systemVersion]) return NO;
-    NSDictionary *original = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
     for(NSString *group in timeUpdates) {
         for(NSString *key in timeUpdates[group])
             if(![actual[group][key] isEqual:timeUpdates[group][key]]) return NO;
@@ -208,12 +207,12 @@ NSData *SHDWFingerprintProjectPhotoWithTimeZone(NSData *data, CLLocationCoordina
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if(!source) return data;
 
-    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
-    NSDictionary *timeUpdates = shdw_photo_time_properties(properties, sourceZone, targetZone);
     CFStringRef type = CGImageSourceGetType(source);
     NSData *result = data;
     if(type && (CFEqual(type, CFSTR("public.jpeg")) || CFEqual(type, CFSTR("public.heic"))) &&
        CGImageSourceGetCount(source) == 1) {
+        NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+        NSDictionary *timeUpdates = shdw_photo_time_properties(properties, sourceZone, targetZone);
         NSString *latitude = shdw_gps_metadata_coordinate(coordinate.latitude, coordinate.latitude < 0 ? 'S' : 'N');
         NSString *longitude = shdw_gps_metadata_coordinate(coordinate.longitude, coordinate.longitude < 0 ? 'W' : 'E');
         // HEIC only updates EXIF with a replacement metadata set.
@@ -250,7 +249,7 @@ NSData *SHDWFingerprintProjectPhotoWithTimeZone(NSData *data, CLLocationCoordina
                 (__bridge CFMutableDataRef)output, type, 1, NULL);
             if(destination) {
                 if(CGImageDestinationCopyImageSource(destination, source, (__bridge CFDictionaryRef)options, NULL) &&
-                   shdw_gps_photo_verified(source, output, coordinate, altitude, systemVersion, timeUpdates)) result = [output copy];
+                   shdw_gps_photo_verified(properties, output, coordinate, altitude, systemVersion, timeUpdates)) result = [output copy];
                 CFRelease(destination);
             }
         }
@@ -258,12 +257,4 @@ NSData *SHDWFingerprintProjectPhotoWithTimeZone(NSData *data, CLLocationCoordina
     }
     CFRelease(source);
     return result;
-}
-
-NSData *SHDWFingerprintProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude, NSString *systemVersion) {
-    return SHDWFingerprintProjectPhotoWithTimeZone(data, coordinate, altitude, systemVersion, nil, nil);
-}
-
-NSData *SHDWGPSProjectPhoto(NSData *data, CLLocationCoordinate2D coordinate, double altitude) {
-    return SHDWFingerprintProjectPhoto(data, coordinate, altitude, nil);
 }

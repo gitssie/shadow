@@ -19,6 +19,27 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   return NO;
 }
 
+static NSDictionary *SHDWSavedProfile(id data) {
+  return [data isKindOfClass:NSDictionary.class] && [data count] > 0 &&
+      !SHDWFingerprintGPSOnlyData(data) ? [data copy] : nil;
+}
+
+@implementation SHDWFingerprintSnapshot
+- (instancetype)initWithRecord:(NSDictionary *)record {
+  if ((self = [super init])) {
+    BOOL registered = SHDWFingerprintApplicationIsRegistered(record);
+    _enabled = registered && SHDWFingerprintApplicationEnabled(record);
+    _locked = registered && SHDWFingerprintApplicationLocked(record);
+    _profile = SHDWSavedProfile(record[@"Fingerprint_Data"]);
+    _configuration = [[SHDWFingerprintConfiguration configurationForStoredValue:record[@"Fingerprint_Config"]] copy];
+  }
+  return self;
+}
+- (NSString *)displayIdentifier {
+  return _profile ? [SHDWFingerprintProfile displayIdentifierForData:_profile] : nil;
+}
+@end
+
 @implementation SHDWFingerprintStore
 + (NSString *)deviceFingerprintForData:(NSDictionary *)data {
   return [ShadowSettings.sharedInstance isValidFingerprintData:data] ?
@@ -49,6 +70,10 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
   }
 }
 
+- (SHDWFingerprintSnapshot *)snapshotForApplication:(NSString *)bundleID {
+  return [[SHDWFingerprintSnapshot alloc] initWithRecord:[self application:bundleID]];
+}
+
 - (NSArray<NSString *> *)registeredBundleIdentifiers {
   @synchronized(ShadowSettings.sharedInstance) {
     NSUserDefaults *defaults = ShadowSettings.sharedInstance.userDefaults;
@@ -70,8 +95,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
 - (NSDictionary *)profileForBundleIdentifier:(NSString *)bundleID {
   if (![self validIdentifier:bundleID error:nil]) return nil;
   id data = [self application:bundleID][@"Fingerprint_Data"];
-  return [data isKindOfClass:NSDictionary.class] && [data count] > 0 &&
-      !SHDWFingerprintGPSOnlyData(data) ? [data copy] : nil;
+  return SHDWSavedProfile(data);
 }
 
 - (BOOL)saveApplication:(NSDictionary *)app identifier:(NSString *)bundleID
@@ -188,13 +212,7 @@ static BOOL SHDWFingerprintStoreFailure(NSError **error, NSInteger code,
 
 - (NSDictionary *)configurationForApplication:(NSString *)bundleID {
   id configuration = [self application:bundleID][@"Fingerprint_Config"];
-  NSDictionary *validated = [SHDWFingerprintConfiguration configurationByValidating:configuration error:nil];
-  if (validated) return validated;
-  NSMutableDictionary *fallback = [SHDWFingerprintConfiguration.defaultConfiguration mutableCopy];
-  NSMutableDictionary *network = [fallback[@"Network"] mutableCopy];
-  network[@"Privacy"] = @NO;
-  fallback[@"Network"] = [network copy];
-  return [fallback copy];
+  return [SHDWFingerprintConfiguration configurationForStoredValue:configuration];
 }
 
 - (BOOL)setConfiguration:(NSDictionary *)configuration forApplication:(NSString *)bundleID error:(NSError **)error {

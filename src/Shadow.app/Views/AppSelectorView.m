@@ -3,6 +3,12 @@
 #import <Shadow/Fingerprint.h>
 #import "Services/InstalledApplications.h"
 #import "Appearance/Theme.h"
+@interface SHDWApplicationRow : UIButton
+@property(nonatomic, strong) SHDWAppIdentityView *identity;
+@end
+@implementation SHDWApplicationRow
+@end
+
 @interface SHDWAppSelectorView ()
 @property(nonatomic, strong) SHDWAppIdentityView *identity;
 @property(nonatomic, strong) UIImageView *chevron;
@@ -41,22 +47,51 @@
 - (void)showApplications:(NSArray<SHDWInstalledApplication *> *)applications selected:(SHDWInstalledApplication *)selected {
     [self setExpanded:NO animated:NO];
     self.alternatives = [applications filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(SHDWInstalledApplication *app, NSDictionary *bindings) { return ![app.bundleIdentifier isEqualToString:selected.bundleIdentifier]; }]];
-    for (UIView *row in self.rows.arrangedSubviews.copy) { [self.rows removeArrangedSubview:row]; [row removeFromSuperview]; }
-    [self.alternatives enumerateObjectsUsingBlock:^(SHDWInstalledApplication *app, NSUInteger index, BOOL *stop) {
-        UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom]; row.tag = index; row.accessibilityLabel = app.name; row.accessibilityIdentifier = [@"home.switch." stringByAppendingString:app.bundleIdentifier]; [row addTarget:self action:@selector(chooseRow:) forControlEvents:UIControlEventTouchUpInside];
-        UIView *line = [UIView new]; line.backgroundColor = [SHDWInk() colorWithAlphaComponent:0.07];
-        NSString *fingerprint = [[SHDWFingerprintStore sharedStore] deviceFingerprintForApplication:app.bundleIdentifier];
-        SHDWAppIdentityView *identity = [SHDWAppIdentityView new]; [identity showApplication:app fingerprint:fingerprint];
-        row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", app.name, fingerprint ?: @""];
-        for (UIView *view in @[identity, line]) { view.translatesAutoresizingMaskIntoConstraints = NO; view.userInteractionEnabled = NO; [row addSubview:view]; }
-        [NSLayoutConstraint activateConstraints:@[[row.heightAnchor constraintEqualToConstant:70], [identity.leadingAnchor constraintEqualToAnchor:row.leadingAnchor], [identity.trailingAnchor constraintEqualToAnchor:row.trailingAnchor], [identity.topAnchor constraintEqualToAnchor:row.topAnchor], [identity.bottomAnchor constraintEqualToAnchor:row.bottomAnchor], [line.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:14], [line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14], [line.topAnchor constraintEqualToAnchor:row.topAnchor], [line.heightAnchor constraintEqualToConstant:0.5]]];
-        [self.rows addArrangedSubview:row];
-    }];
     self.chevron.hidden = self.alternatives.count == 0;
+}
+- (SHDWApplicationRow *)makeRow {
+    SHDWApplicationRow *row = [SHDWApplicationRow new];
+    [row addTarget:self action:@selector(chooseRow:) forControlEvents:UIControlEventTouchUpInside];
+    UIView *line = [UIView new];
+    line.backgroundColor = [SHDWInk() colorWithAlphaComponent:0.07];
+    SHDWAppIdentityView *identity = [SHDWAppIdentityView new];
+    row.identity = identity;
+    for (UIView *view in @[identity, line]) {
+        view.translatesAutoresizingMaskIntoConstraints = NO;
+        view.userInteractionEnabled = NO;
+        [row addSubview:view];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:70],
+        [identity.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [identity.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [identity.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [identity.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+        [line.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:14],
+        [line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
+        [line.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [line.heightAnchor constraintEqualToConstant:0.5]
+    ]];
+    return row;
+}
+- (void)prepareRows {
+    NSArray<SHDWApplicationRow *> *rows = (NSArray *)self.rows.arrangedSubviews;
+    for (NSUInteger i = self.alternatives.count; i < rows.count; ++i) [rows[i] removeFromSuperview];
+    [self.alternatives enumerateObjectsUsingBlock:^(SHDWInstalledApplication *app, NSUInteger index, BOOL *stop) {
+        SHDWApplicationRow *row = index < rows.count ? rows[index] : [self makeRow];
+        if (!row.superview) [self.rows addArrangedSubview:row];
+        row.tag = index;
+        row.accessibilityIdentifier = [@"home.switch." stringByAppendingString:app.bundleIdentifier];
+        NSString *fingerprint = [[SHDWFingerprintStore sharedStore] deviceFingerprintForApplication:app.bundleIdentifier];
+        [row.identity showApplication:app fingerprint:fingerprint];
+        row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", app.name, fingerprint ?: @""];
+    }];
 }
 - (void)toggleExpanded { if (self.enabled) [self setExpanded:!self.expanded animated:YES]; }
 - (void)setExpanded:(BOOL)expanded animated:(BOOL)animated {
-    expanded = expanded && self.alternatives.count > 0 && self.enabled; self.expanded = expanded;
+    expanded = expanded && self.alternatives.count > 0 && self.enabled;
+    if (expanded && !self.expanded) [self prepareRows];
+    self.expanded = expanded;
     self.isAccessibilityElement = !expanded; self.headerControl.isAccessibilityElement = expanded;
     CGFloat height = 70 + (expanded ? MIN((NSUInteger)3, self.alternatives.count) * 70 : 0);
     self.list.hidden = NO; self.list.userInteractionEnabled = expanded;

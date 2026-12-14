@@ -5,6 +5,7 @@ typedef void (^SHDWBackupCompletion)(id _Nullable result, NSError * _Nullable er
 @interface SHDWBackupService : NSObject
 @property(atomic, readonly) BOOL running;
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
+- (void)loadCurrentSnapshot:(void (^)(NSDictionary * _Nullable snapshot, NSError * _Nullable error))completion;
 - (void)loadCatalog:(void (^)(NSArray * _Nullable items, NSError * _Nullable error))completion;
 - (void)loadCatalogWithIdentity:(void (^)(NSDictionary * _Nullable catalog, NSError * _Nullable error))completion;
 - (void)loadCatalogForSearch:(NSString *)search region:(nullable NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending

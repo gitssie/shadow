@@ -403,6 +403,16 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
            @"CountryCode":country, @"OverridesSystem":@(overrides)};
 }
 
++ (NSDictionary *)configurationForStoredValue:(id)configuration {
+  NSDictionary *validated = [self configurationByValidating:configuration error:nil];
+  if (validated) return validated;
+  NSMutableDictionary *fallback = [self.defaultConfiguration mutableCopy];
+  NSMutableDictionary *network = [fallback[@"Network"] mutableCopy];
+  network[@"Privacy"] = @NO;
+  fallback[@"Network"] = [network copy];
+  return [fallback copy];
+}
+
 + (NSDictionary *)configurationByValidating:(id)value error:(NSError **)error {
   if (!SHDWConfigurationKeys(value, @[@"Version",@"System",@"Network",@"Receipts"], @[@"UpdatedAt",@"Advertising",@"Localization",@"WebKit",@"GPS"]))
     return SHDWConfigurationInvalid(error);

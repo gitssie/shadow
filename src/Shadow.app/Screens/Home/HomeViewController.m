@@ -19,6 +19,12 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
 @interface SHDWHomeViewController () <UIGestureRecognizerDelegate>
 @property(nonatomic, strong) SHDWAppSelectorView *selector;
 @property(nonatomic, strong) SHDWFingerprintActionControl *refreshControl;
+@property(nonatomic, strong) UILabel *backupName;
+@property(nonatomic, strong) UIStackView *backupCaption;
+@property(nonatomic, strong) NSLayoutConstraint *refreshCenter;
+@property(nonatomic, strong) SHDWBackupService *captionQuery;
+@property(nonatomic, copy) NSString *captionBundle;
+@property(nonatomic, copy) NSString *captionIDFV;
 @property(nonatomic, strong) SHDWFingerprintSummaryView *summary;
 @property(nonatomic, strong) UIButton *addButton;
 @property(nonatomic, strong) UIButton *ipSwitchButton;
@@ -56,6 +62,28 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     UIView *operationRegion = [UIView new]; operationRegion.userInteractionEnabled = YES;
     for (UIView *view in @[brand, self.manageButton, self.lockButton, self.selector, operationRegion, self.summary, self.addButton]) { view.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:view]; }
     self.refreshControl.translatesAutoresizingMaskIntoConstraints = NO; [operationRegion addSubview:self.refreshControl];
+    UIView *dot = [UIView new];
+    dot.backgroundColor = SHDWAccent();
+    dot.layer.cornerRadius = 3;
+    self.backupName = [UILabel new];
+    self.backupName.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
+    self.backupName.textColor = UIColor.secondaryLabelColor;
+    self.backupName.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.backupName.accessibilityIdentifier = @"home.active-backup";
+    self.backupCaption = [[UIStackView alloc] initWithArrangedSubviews:@[dot, self.backupName]];
+    self.backupCaption.alignment = UIStackViewAlignmentCenter;
+    self.backupCaption.spacing = 8;
+    self.backupCaption.hidden = YES;
+    self.backupCaption.translatesAutoresizingMaskIntoConstraints = NO;
+    [operationRegion addSubview:self.backupCaption];
+    self.refreshCenter = [self.refreshControl.centerYAnchor constraintEqualToAnchor:operationRegion.centerYAnchor constant:-12];
+    self.refreshCenter.priority = UILayoutPriorityRequired - 1;
+    [NSLayoutConstraint activateConstraints:@[
+        [dot.widthAnchor constraintEqualToConstant:6], [dot.heightAnchor constraintEqualToConstant:6],
+        [self.backupCaption.centerXAnchor constraintEqualToAnchor:operationRegion.centerXAnchor],
+        [self.backupCaption.topAnchor constraintEqualToAnchor:self.refreshControl.bottomAnchor constant:22],
+        [self.backupCaption.widthAnchor constraintLessThanOrEqualToAnchor:operationRegion.widthAnchor constant:-40],
+    ]];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     self.selectorHeight = [self.selector.heightAnchor constraintEqualToConstant:70]; self.selectorHeight.active = YES;
     [NSLayoutConstraint activateConstraints:@[
@@ -64,13 +92,12 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
         [self.selector.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [self.selector.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16], [self.selector.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:20], [self.selector.heightAnchor constraintGreaterThanOrEqualToConstant:70],
         [self.summary.leadingAnchor constraintEqualToAnchor:self.selector.leadingAnchor], [self.summary.trailingAnchor constraintEqualToAnchor:self.selector.trailingAnchor], [self.summary.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20], [self.summary.heightAnchor constraintGreaterThanOrEqualToConstant:76],
         [operationRegion.topAnchor constraintEqualToAnchor:self.selector.topAnchor constant:86], [operationRegion.bottomAnchor constraintEqualToAnchor:self.summary.topAnchor constant:-20], [operationRegion.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [operationRegion.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [self.refreshControl.centerXAnchor constraintEqualToAnchor:operationRegion.centerXAnchor], [self.refreshControl.centerYAnchor constraintEqualToAnchor:operationRegion.centerYAnchor constant:-12], [self.refreshControl.widthAnchor constraintEqualToConstant:160], [self.refreshControl.heightAnchor constraintEqualToAnchor:self.refreshControl.widthAnchor], [self.refreshControl.topAnchor constraintGreaterThanOrEqualToAnchor:operationRegion.topAnchor], [self.refreshControl.bottomAnchor constraintLessThanOrEqualToAnchor:operationRegion.bottomAnchor],
+        [self.refreshControl.centerXAnchor constraintEqualToAnchor:operationRegion.centerXAnchor], self.refreshCenter, [self.refreshControl.widthAnchor constraintEqualToConstant:160], [self.refreshControl.heightAnchor constraintEqualToAnchor:self.refreshControl.widthAnchor], [self.refreshControl.topAnchor constraintGreaterThanOrEqualToAnchor:operationRegion.topAnchor], [self.refreshControl.bottomAnchor constraintLessThanOrEqualToAnchor:operationRegion.bottomAnchor],
         [self.addButton.heightAnchor constraintGreaterThanOrEqualToConstant:56], [self.addButton.widthAnchor constraintGreaterThanOrEqualToConstant:200], [self.addButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor], [self.addButton.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor], [self.addButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:24], [self.addButton.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-24]
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadApplications) name:UIApplicationWillEnterForegroundNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(activityChanged) name:SHDWOperationDidChangeNotification object:nil];
     UITapGestureRecognizer *outsideTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissApplicationSelector)]; outsideTap.delegate = self; outsideTap.cancelsTouchesInView = NO; [self.view addGestureRecognizer:outsideTap];
-    [self reloadApplications];
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.navigationController setNavigationBarHidden:YES animated:animated]; if (self.isViewLoaded && !self.busy) [self reloadApplications]; }
@@ -84,30 +111,67 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     if (!self.selected && !selectedID.length) self.selected = self.registered.firstObject;
     [self renderSelection];
 }
+- (void)setBackupTitle:(NSString *)title {
+    self.backupName.text = title;
+    self.backupCaption.hidden = !title.length;
+    self.refreshCenter.constant = title.length ? -32 : -12;
+}
+- (void)refreshBackupForIDFV:(NSString *)idfv {
+    if (![idfv isKindOfClass:NSString.class]) idfv = nil;
+    NSString *bundle = self.selected.bundleIdentifier;
+    BOOL sameIdentity = [bundle isEqual:self.captionBundle] && [idfv isEqual:self.captionIDFV];
+    if (!sameIdentity) [self setBackupTitle:nil];
+    self.captionBundle = bundle;
+    self.captionIDFV = idfv;
+    if (!bundle.length || !idfv.length || self.busy || [SHDWOperationCoordinator isRunning]) {
+        self.captionQuery = nil;
+        return;
+    }
+    if (sameIdentity && self.captionQuery) return;
+    SHDWBackupService *query = [[SHDWBackupService alloc] initWithBundleIdentifier:bundle];
+    self.captionQuery = query;
+    __weak typeof(self) weakSelf = self;
+    [query loadCurrentSnapshot:^(NSDictionary *snapshot, NSError *error) {
+        typeof(self) self = weakSelf;
+        if (!self || self.captionQuery != query) return;
+        self.captionQuery = nil;
+        NSString *title = snapshot[@"title"];
+        // The current catalog entry keeps its title even when its data is live only.
+        BOOL valid = !error && [snapshot[@"idfv"] isKindOfClass:NSString.class] &&
+            [idfv caseInsensitiveCompare:snapshot[@"idfv"]] == NSOrderedSame &&
+            ![snapshot[@"unavailable"] boolValue];
+        [self setBackupTitle:valid && [title isKindOfClass:NSString.class] ? title : nil];
+    }];
+}
 - (void)renderSelection {
+    if (self.selected) [NSUserDefaults.standardUserDefaults setObject:self.selected.bundleIdentifier forKey:SHDWSelectedApplicationKey];
+    [self.selector showApplications:self.registered selected:self.selected];
+    NSDictionary *profile = [self renderCurrentState];
+    [self refreshBackupForIDFV:profile[@"VendorIdentifier"]];
+}
+- (NSDictionary *)renderCurrentState {
     BOOL switchingIP = SHDWIPSwitchService.sharedService.running;
     self.ipSwitchButton.enabled = !switchingIP && !self.busy && ![SHDWOperationCoordinator isRunning];
     BOOL present = self.selected != nil; BOOL unavailable = self.busy || [SHDWOperationCoordinator isRunning]; self.selector.enabled = !unavailable; self.summary.enabled = !unavailable; self.manageButton.enabled = !unavailable; self.addButton.enabled = !unavailable; self.refreshControl.userInteractionEnabled = !unavailable; self.selector.hidden = !present && !self.registered.count; self.refreshControl.hidden = !present; self.summary.hidden = !present; self.addButton.hidden = present || self.registered.count > 0;
-    if (present) { [NSUserDefaults.standardUserDefaults setObject:self.selected.bundleIdentifier forKey:SHDWSelectedApplicationKey]; [self.selector showApplication:self.selected fingerprint:[[SHDWFingerprintStore sharedStore] deviceFingerprintForApplication:self.selected.bundleIdentifier]]; }
-    if (!present) [self.selector showApplication:nil fingerprint:nil];
-    [self.selector showApplications:self.registered selected:self.selected];
-    SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
-    BOOL locked = present && [store lockedForApplication:self.selected.bundleIdentifier];
-    BOOL enabled = present && [store enabledForApplication:self.selected.bundleIdentifier];
+    SHDWFingerprintSnapshot *snapshot = present ? [[SHDWFingerprintStore sharedStore] snapshotForApplication:self.selected.bundleIdentifier] : nil;
+    [self.selector showApplication:self.selected fingerprint:snapshot.displayIdentifier];
+    BOOL locked = snapshot.locked;
+    BOOL enabled = snapshot.enabled;
     [self.refreshControl setRefreshAllowed:enabled locked:!SHDWFingerprintLockAllows(locked, SHDWFingerprintLockOperationRefresh)];
     self.lockButton.hidden = !present; self.lockButton.enabled = present && !unavailable;
     [self.lockButton setImage:SHDWSymbol(locked ? @"lock.fill" : @"lock.open", 17) forState:UIControlStateNormal]; self.lockButton.tintColor = SHDWAccent();
     self.lockButton.accessibilityLabel = SHDWText(locked ? @"Unlock fingerprint" : @"Lock fingerprint");
-    NSDictionary *configuration = present ? [store configurationForApplication:self.selected.bundleIdentifier] : [SHDWFingerprintConfiguration defaultConfiguration];
+    NSDictionary *configuration = snapshot.configuration ?: [SHDWFingerprintConfiguration defaultConfiguration];
     NSDictionary *systemProfile = [SHDWFingerprintConfiguration systemProfileForConfiguration:configuration];
     [self.summary showSystemVersion:systemProfile[@"Version"] ?: UIDevice.currentDevice.systemVersion region:[SHDWFingerprintConfiguration resolvedLocalizationForConfiguration:configuration][@"CountryCode"] ?: @"—" tlsEnabled:[SHDWFingerprintConfiguration usesCurlTransportForConfiguration:configuration]];
-    NSDictionary *profile = present ? [store profileForBundleIdentifier:self.selected.bundleIdentifier] : nil;
+    NSDictionary *profile = snapshot.profile;
     if(![self.highlightedGPSIdentifier isEqual:self.selected.bundleIdentifier]) self.highlightedGPSIdentifier = nil;
     [self.summary showUpdatedAt:profile[@"UpdatedAt"] GPS:SHDWGPSConfigEnabled(configuration) ? profile[@"GPS"] : nil
         highlighted:self.highlightedGPSIdentifier != nil];
     [self.summary showGPSEnabled:present && SHDWGPSConfigEnabled(configuration)
         refreshAllowed:enabled && SHDWFingerprintLockAllows(locked, SHDWFingerprintLockOperationRefreshGPS) &&
             !unavailable && !switchingIP working:self.refreshingGPS];
+    return profile;
 }
 - (void)chooseIPSwitch {
     if (self.busy) return;
@@ -137,10 +201,16 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     SHDWFingerprintStore *store = [SHDWFingerprintStore sharedStore];
     BOOL locked = [store lockedForApplication:self.selected.bundleIdentifier];
     NSError *error = nil;
-    if (![SHDWOperationCoordinator beginOperation:&error]) { SHDWShowError(self, error); return; }
+    self.busy = YES;
+    if (![SHDWOperationCoordinator beginOperation:&error]) {
+        self.busy = NO;
+        SHDWShowError(self, error);
+        return;
+    }
     if (![store setLocked:!locked forApplication:self.selected.bundleIdentifier error:&error]) SHDWShowError(self, error);
     [SHDWOperationCoordinator endOperation];
-    [self renderSelection];
+    self.busy = NO;
+    [self renderCurrentState];
 }
 - (void)refreshFingerprint {
     if (self.busy || [SHDWOperationCoordinator isRunning] || !self.selected) return;
@@ -169,9 +239,10 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
         !SHDWFingerprintLockAllows([store lockedForApplication:identifier], SHDWFingerprintLockOperationRefreshGPS) ||
         !SHDWGPSConfigEnabled([store configurationForApplication:identifier])) { [self renderSelection]; return; }
     NSError *activityError = nil;
-    if(![SHDWOperationCoordinator beginOperation:&activityError]) { SHDWShowError(self, activityError); return; }
+    self.busy = YES;
+    if(![SHDWOperationCoordinator beginOperation:&activityError]) { self.busy = NO; SHDWShowError(self, activityError); return; }
     [self.selector setExpanded:NO animated:YES];
-    self.busy = YES; self.refreshingGPS = YES; [self renderSelection];
+    self.refreshingGPS = YES; [self renderCurrentState];
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.operationQueue, ^{
         NSError *error = nil;
@@ -185,14 +256,14 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
             [SHDWOperationCoordinator endOperation];
             typeof(self) self = weakSelf; if(!self) return;
             if(success) { self.highlightedGPSIdentifier = changed ? identifier : nil; self.gpsHighlightGeneration++; }
-            self.busy = NO; self.refreshingGPS = NO; [self reloadApplications];
+            self.busy = NO; self.refreshingGPS = NO; [self renderCurrentState];
             if(success && changed) {
                 NSUInteger generation = self.gpsHighlightGeneration;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                     typeof(self) self = weakSelf;
                     if(!self || self.gpsHighlightGeneration != generation || ![self.highlightedGPSIdentifier isEqual:identifier]) return;
                     self.highlightedGPSIdentifier = nil;
-                    [self renderSelection];
+                    [self renderCurrentState];
                 });
             }
             if(![self.selected.bundleIdentifier isEqual:identifier] || !self.view.window ||
@@ -206,7 +277,9 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
         });
     });
 }
-- (void)activityChanged { if (self.isViewLoaded) [self reloadApplications]; }
+- (void)activityChanged {
+    if (self.isViewLoaded && !self.busy) [self reloadApplications];
+}
 - (void)presentCleanupForApplication:(SHDWInstalledApplication *)application {
     if ([SHDWOperationCoordinator isRunning] || !self.view.window || self.tabBarController.selectedViewController != self.navigationController) return;
     SHDWCleanupViewController *controller = [[SHDWCleanupViewController alloc] initWithApplication:application];

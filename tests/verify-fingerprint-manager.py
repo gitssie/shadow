@@ -32,6 +32,8 @@ assert "toggle.enabled = !locked" in tls_row
 assert '@"fingerprint.tls"' in tls_row and "@selector(tlsChanged:)" in tls_row
 tls_handler = re.search(r"- \(void\)tlsChanged:\(UISwitch \*\)toggle \{.*?\n\}", ui, re.S)
 assert tls_handler
+switch_save = re.search(r"- \(NSDictionary \*\)saveSwitchConfiguration:.*?\n\}", ui, re.S)
+assert switch_save
 gps_row = ui.split("else if (indexPath.row == 9) {", 1)[1].split("} else", 1)[0]
 assert '@"fingerprint.gps"' in gps_row and "@selector(gpsChanged:)" in gps_row
 gps_handler = re.search(r"- \(void\)gpsChanged:\(UISwitch \*\)toggle \{.*?\n\}", ui, re.S)
@@ -152,6 +154,7 @@ source += r'''
 @implementation UISwitch
 @end
 @interface TLSStoreDouble : NSObject
+@property(nonatomic) BOOL locked;
 @property(nonatomic, copy) NSDictionary *configuration;
 + (instancetype)sharedStore;
 - (NSDictionary *)configurationForApplication:(NSString *)identifier;
@@ -161,6 +164,11 @@ source += r'''
 - (NSDictionary *)configurationForApplication:(NSString *)identifier { assert([identifier isEqual:@"tls.app"]); return self.configuration; }
 @end
 @interface TLSControllerDouble : NSObject
+@property(nonatomic, strong) TLSStoreDouble *snapshot;
+@property(nonatomic) NSUInteger reloads;
+- (TLSControllerDouble *)tableView;
+- (void)reloadData;
+- (void)readSnapshot;
 @property(nonatomic, copy) NSString *bundleIdentifier;
 @property(nonatomic) BOOL saveFails;
 - (BOOL)saveConfiguration:(NSDictionary *)configuration;
@@ -168,11 +176,17 @@ source += r'''
 - (void)networkPrivacyChanged:(UISwitch *)toggle;
 @end
 @implementation TLSControllerDouble
+- (TLSControllerDouble *)tableView { return self; }
+- (void)reloadData { self.reloads++; }
+- (void)readSnapshot {
+    self.snapshot = TLSStoreDouble.sharedStore;
+}
 - (BOOL)saveConfiguration:(NSDictionary *)configuration {
     if (self.saveFails) return NO;
     TLSStoreDouble.sharedStore.configuration = configuration; return YES;
 }
 '''
+source += switch_save.group(0) + "\n"
 source += tls_handler.group(0).replace("[SHDWFingerprintStore sharedStore]", "[TLSStoreDouble sharedStore]")
 source += "\n" + privacy_handler.group(0).replace("[SHDWFingerprintStore sharedStore]", "[TLSStoreDouble sharedStore]")
 source += r'''
@@ -190,7 +204,7 @@ static void verifyTLSManager(void) {
     assert(!networkOriginal[@"Network"][@"Transport"]);
     NSDictionary *beforeFailure = store.configuration; controller.saveFails = YES;
     toggle.on = NO; [controller tlsChanged:toggle];
-    assert(toggle.on && store.configuration == beforeFailure);
+    assert(toggle.on && store.configuration == beforeFailure && controller.reloads == 1);
     controller.saveFails = NO; toggle.on = NO; [controller tlsChanged:toggle];
     assert([store.configuration[@"Network"][@"Transport"] isEqual:@"native"]);
     assert([store.configuration[@"System"] isEqual:networkOriginal[@"System"]]);
@@ -202,9 +216,13 @@ static void verifyTLSManager(void) {
     assert([store.configuration[@"System"] isEqual:privacyOriginal[@"System"]]);
     NSDictionary *privacyBeforeFailure=store.configuration;controller.saveFails=YES;
     toggle.on=NO;[controller networkPrivacyChanged:toggle];
-    assert(toggle.on && store.configuration==privacyBeforeFailure);
+    assert(toggle.on && store.configuration==privacyBeforeFailure && controller.reloads == 2);
+    // A stale switch can already match storage when the attempted write fails.
+    toggle.on=YES; [controller networkPrivacyChanged:toggle];
+    assert(toggle.on && store.configuration==privacyBeforeFailure && controller.reloads == 3);
     controller.saveFails=NO;toggle.on=NO;[controller networkPrivacyChanged:toggle];
     assert([store.configuration[@"Network"][@"Privacy"] isEqual:@NO]);
+    assert(controller.reloads == 3);
     puts("fingerprint manager TLS/privacy: field preservation and rollback passed");
 }
 @interface FailingDefaults : NSObject
@@ -577,6 +595,10 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(![store profileForBundleIdentifier:@"unregistered.app"]);
   assert(![defaults objectForKey:@"unregistered.app"]);
   assert(![store deviceFingerprintForApplication:@"unregistered.app"]);
+  SHDWFingerprintSnapshot *missing = [store snapshotForApplication:@"unregistered.app"];
+  assert(!missing.enabled && !missing.locked && !missing.profile && !missing.displayIdentifier);
+  assert([missing.configuration isEqual:[store configurationForApplication:@"unregistered.app"]]);
+  assert(![defaults objectForKey:@"unregistered.app"]);
   assert(store.registeredBundleIdentifiers.count == 0);
   NSDictionary *emptyApp = @{SHDWAppEnabledID:@YES, @"Fingerprint_Data":@{}, @"Other":@42};
   [defaults setObject:emptyApp forKey:@"empty.app"];
@@ -609,6 +631,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(![defaults dictionaryForKey:@"b.app"][@"Fingerprint_Data"]);
   assert([store refreshApplication:@"b.app" error:&error]);
   assert([store lockedForApplication:@"b.app"]);
+  SHDWFingerprintSnapshot *savedState = [store snapshotForApplication:@"b.app"];
+  assert(savedState.enabled && savedState.locked);
+  assert([savedState.profile isEqual:[store profileForBundleIdentifier:@"b.app"]]);
+  assert([savedState.displayIdentifier isEqual:[store deviceFingerprintForApplication:@"b.app"]]);
+  assert([savedState.configuration isEqual:[store configurationForApplication:@"b.app"]]);
   NSDictionary *autoLocked = [[defaults dictionaryForKey:@"b.app"] copy];
   assert(![store refreshApplication:@"b.app" error:&error] && error.code == 6);
   assert([[defaults dictionaryForKey:@"b.app"] isEqual:autoLocked]);
@@ -691,6 +718,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert([[store profileForBundleIdentifier:@"b.app"] isEqual:first]);
   assert([store refreshApplication:@"b.app" error:&error]);
   NSDictionary *fresh = [store profileForBundleIdentifier:@"b.app"];
+  assert([savedState.profile isEqual:first]);
+  assert([[store snapshotForApplication:@"b.app"].profile isEqual:fresh]);
   assert([store lockedForApplication:@"b.app"]);
   assert(![first[@"VendorIdentifier"] isEqual:fresh[@"VendorIdentifier"]]);
   assert([fresh[@"UpdatedAt"] doubleValue] > [first[@"UpdatedAt"] doubleValue]);

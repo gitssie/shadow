@@ -42,6 +42,12 @@ static BOOL ValidCurrentIDFV(id value) {
     }
     return result;
 }
+- (void)loadCurrentSnapshot:(void (^)(NSDictionary *, NSError *))completion {
+    // The current snapshot is independent of the paged results.
+    [self queryCatalog:SHDWAppStateCatalogQuery(@"", nil, 0, 1, NO) completion:^(NSDictionary *page, NSError *error) {
+        completion(page[@"currentSnapshot"], error);
+    }];
+}
 - (void)loadCatalog:(void (^)(NSArray *, NSError *))completion {
     [self performAction:@"catalog" request:@{} progress:nil completion:^(id result, NSError *error) {
         if (result && ![result isKindOfClass:NSArray.class]) { error = BackupError(6, @"The backup helper returned an invalid result.", NO); result = nil; }

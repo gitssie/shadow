@@ -6,11 +6,22 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// One saved application record for a single UI refresh.
+@interface SHDWFingerprintSnapshot : NSObject
+@property(nonatomic, readonly, copy) NSDictionary *configuration;
+@property(nonatomic, readonly, copy, nullable) NSDictionary *profile;
+@property(nonatomic, readonly, nullable) NSString *displayIdentifier;
+@property(nonatomic, readonly) BOOL locked;
+@property(nonatomic, readonly) BOOL enabled;
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
 __attribute__((visibility("default")))
 @interface SHDWFingerprintStore : NSObject
 + (instancetype)sharedStore;
 + (nullable NSString *)deviceFingerprintForData:(NSDictionary *)data;
 - (NSArray<NSString *> *)registeredBundleIdentifiers;
+- (SHDWFingerprintSnapshot *)snapshotForApplication:(NSString *)bundleID;
 // Reads a saved snapshot without generating or repairing a profile.
 - (nullable NSDictionary *)profileForBundleIdentifier:(NSString *)bundleID;
 // Registers a selection; fingerprint generation requires refreshApplication:.

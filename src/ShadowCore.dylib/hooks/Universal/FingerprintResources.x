@@ -9,19 +9,16 @@ static BOOL shdw_resource_applies(void) {
     return shdw_resource_languages && ![Shadow shdwIsInternalRead];
 }
 
-static NSArray *shdw_resource_choices(NSArray *available) {
+static NSArray *shdw_resource_choices(NSArray *available, NSString *development) {
     if(!available) return nil;
+    NSArray *preferences = shdw_resource_languages;
+    if(development) preferences = [preferences arrayByAddingObject:development];
     return CFBridgingRelease(CFBundleCopyLocalizationsForPreferences(
-        (__bridge CFArrayRef)available, (__bridge CFArrayRef)shdw_resource_languages));
+        (__bridge CFArrayRef)available, (__bridge CFArrayRef)preferences));
 }
 
 static NSArray *shdw_resource_bundle_choices(NSBundle *bundle) {
-    NSArray *available = bundle.localizations;
-    NSMutableArray *preferences = [shdw_resource_languages mutableCopy];
-    if(bundle.developmentLocalization) [preferences addObject:bundle.developmentLocalization];
-    NSArray *choices = available ? CFBridgingRelease(CFBundleCopyLocalizationsForPreferences(
-        (__bridge CFArrayRef)available, (__bridge CFArrayRef)preferences)) : nil;
-    return choices;
+    return shdw_resource_choices(bundle.localizations, bundle.developmentLocalization);
 }
 
 static NSString *shdw_resource_localization(NSBundle *bundle) {
@@ -57,7 +54,7 @@ static id shdw_resource_select(id self, SEL command, id available) {
     int saved = errno;
     if(!shdw_resource_applies()) { errno = saved; return shdw_resource_original_select(self, command, available); }
     id result;
-    SHADOW_INTERNAL_SCOPE { result = shdw_resource_choices(available); }
+    SHADOW_INTERNAL_SCOPE { result = shdw_resource_choices(available, nil); }
     errno = saved;
     return result ?: shdw_resource_original_select(self, command, available);
 }
@@ -84,36 +81,34 @@ static id shdw_resource_string(id self, SEL command, id key, id value, id table)
     return result;
 }
 
+static NSString *shdw_resource_requested_language(NSBundle *bundle, NSString *localization) {
+    if(localization) return localization;
+    int saved = errno;
+    if(shdw_resource_applies()) {
+        SHADOW_INTERNAL_SCOPE { localization = shdw_resource_localization(bundle); }
+    }
+    errno = saved;
+    return localization;
+}
+
 static id (*shdw_resource_original_url)(id, SEL, id, id, id, id);
 static id shdw_resource_url(id self, SEL command, id name, id extension, id subpath, id localization) {
-    int saved = errno;
-    BOOL applies = !localization && shdw_resource_applies();
-    if(applies) { SHADOW_INTERNAL_SCOPE { localization = shdw_resource_localization(self); } }
-    errno = saved;
+    localization = shdw_resource_requested_language(self, localization);
     return shdw_resource_original_url(self, command, name, extension, subpath, localization);
 }
 static id (*shdw_resource_original_urls)(id, SEL, id, id, id);
 static id shdw_resource_urls(id self, SEL command, id extension, id subpath, id localization) {
-    int saved = errno;
-    BOOL applies = !localization && shdw_resource_applies();
-    if(applies) { SHADOW_INTERNAL_SCOPE { localization = shdw_resource_localization(self); } }
-    errno = saved;
+    localization = shdw_resource_requested_language(self, localization);
     return shdw_resource_original_urls(self, command, extension, subpath, localization);
 }
 static id (*shdw_resource_original_path)(id, SEL, id, id, id, id);
 static id shdw_resource_path(id self, SEL command, id name, id extension, id subpath, id localization) {
-    int saved = errno;
-    BOOL applies = !localization && shdw_resource_applies();
-    if(applies) { SHADOW_INTERNAL_SCOPE { localization = shdw_resource_localization(self); } }
-    errno = saved;
+    localization = shdw_resource_requested_language(self, localization);
     return shdw_resource_original_path(self, command, name, extension, subpath, localization);
 }
 static id (*shdw_resource_original_paths)(id, SEL, id, id, id);
 static id shdw_resource_paths(id self, SEL command, id extension, id subpath, id localization) {
-    int saved = errno;
-    BOOL applies = !localization && shdw_resource_applies();
-    if(applies) { SHADOW_INTERNAL_SCOPE { localization = shdw_resource_localization(self); } }
-    errno = saved;
+    localization = shdw_resource_requested_language(self, localization);
     return shdw_resource_original_paths(self, command, extension, subpath, localization);
 }
 
@@ -182,14 +177,18 @@ static CFArrayRef shdw_resource_cfPreferences(CFArrayRef available, CFArrayRef p
     return shdw_resource_original_cfPreferences(available,
         applies ? (__bridge CFArrayRef)shdw_resource_languages : preferences);
 }
+static NSBundle *shdw_resource_bundle(CFBundleRef bundle) {
+    NSURL *url = CFBridgingRelease(CFBundleCopyBundleURL(bundle));
+    return url ? [NSBundle bundleWithURL:url] : nil;
+}
+
 static CFStringRef (*shdw_resource_original_cfString)(CFBundleRef, CFStringRef, CFStringRef, CFStringRef);
 static CFStringRef shdw_resource_cfString(CFBundleRef bundle, CFStringRef key, CFStringRef value, CFStringRef table) {
     int saved = errno;
     if(!bundle || !shdw_resource_applies()) { errno = saved; return shdw_resource_original_cfString(bundle, key, value, table); }
     CFStringRef result;
     SHADOW_INTERNAL_SCOPE {
-        NSURL *url = CFBridgingRelease(CFBundleCopyBundleURL(bundle));
-        NSBundle *localized = shdw_resource_localized_bundle([NSBundle bundleWithURL:url], (__bridge NSString *)table);
+        NSBundle *localized = shdw_resource_localized_bundle(shdw_resource_bundle(bundle), (__bridge NSString *)table);
         CFBundleRef target = localized ? CFBundleCreate(NULL, (__bridge CFURLRef)localized.bundleURL) : NULL;
         result = shdw_resource_original_cfString(target ?: bundle, key, value, table);
         if(target) CFRelease(target);
@@ -200,8 +199,7 @@ static CFStringRef shdw_resource_cfString(CFBundleRef bundle, CFStringRef key, C
 
 
 static NSString *shdw_resource_cf_localization(CFBundleRef bundle) {
-    NSURL *url = CFBridgingRelease(CFBundleCopyBundleURL(bundle));
-    return url ? shdw_resource_localization([NSBundle bundleWithURL:url]) : nil;
+    return shdw_resource_localization(shdw_resource_bundle(bundle));
 }
 static CFURLRef (*shdw_resource_original_cfURL)(CFBundleRef, CFStringRef, CFStringRef, CFStringRef);
 static CFURLRef shdw_resource_cfURL(CFBundleRef bundle, CFStringRef name, CFStringRef extension, CFStringRef subpath) {

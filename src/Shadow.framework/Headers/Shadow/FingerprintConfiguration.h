@@ -3,6 +3,8 @@ NS_ASSUME_NONNULL_BEGIN
 __attribute__((visibility("default")))
 @interface SHDWFingerprintConfiguration : NSObject
 + (NSDictionary *)defaultConfiguration;
+// Missing or invalid saved settings retain the legacy defaults.
++ (NSDictionary *)configurationForStoredValue:(nullable id)value;
 + (NSArray<NSString *> *)supportedAdvertisingModes;
 + (NSArray<NSString *> *)supportedRadioTechnologies;
 + (BOOL)usesCurlTransportForConfiguration:(NSDictionary *)configuration;

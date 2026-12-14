@@ -38,11 +38,26 @@ static NSDictionary *savedApplication,*prefs;static NSString *owner;
 - (NSString *)fingerprintOwnerIdentifierForIdentifier:(NSString *)identifier{(void)identifier;return owner;}
 @end
 '''+body+r'''
-int main(void){@autoreleasepool{
+int main(int argc, const char **argv){@autoreleasepool{
  assert(![[SHDWFingerprintDiagnostics currentApplicationSnapshot][@"runtimeAvailable"]boolValue]);
  NSDictionary *data=@{@"AdvertisingIdentifier":@"11111111-1111-4111-8111-111111111111",@"UpdatedAt":@1,@"MemoryDelta":@1,@"InterfaceSeed":@"private-seed"};
  NSDictionary *config=SHDWFingerprintConfiguration.defaultConfiguration;
  savedApplication=@{@"Fingerprint_Data":data,@"Fingerprint_Config":config};prefs=@{@"App_Enabled":@YES,@"Universal_Fingerprint":@YES};owner=@"current.app";
+ if(argc > 1 && !strcmp(argv[1], "legacy")) {
+    NSMutableDictionary *fallback = [config mutableCopy];
+    NSMutableDictionary *network = [config[@"Network"] mutableCopy];
+    network[@"Privacy"] = @NO;
+    fallback[@"Network"] = network;
+    savedApplication = @{@"Fingerprint_Data":data};
+    [SHDWFingerprintDiagnostics recordData:data configuration:fallback owner:owner enabled:YES];
+    assert(![[SHDWFingerprintDiagnostics currentApplicationSnapshot][@"stale"] boolValue]);
+    savedApplication = @{@"Fingerprint_Data":data, @"Fingerprint_Config":@{@"Version":@999}};
+    assert(![[SHDWFingerprintDiagnostics currentApplicationSnapshot][@"stale"] boolValue]);
+    savedApplication = @{@"Fingerprint_Data":data, @"Fingerprint_Config":config};
+    assert([[SHDWFingerprintDiagnostics currentApplicationSnapshot][@"stale"] boolValue]);
+    puts("PASS: missing and invalid configurations use the saved-record defaults, real changes remain visible");
+    return 0;
+ }
  [SHDWFingerprintDiagnostics recordData:data configuration:config owner:owner enabled:YES];
  NSDictionary *snapshot=[SHDWFingerprintDiagnostics currentApplicationSnapshot];
  assert(![snapshot[@"networkUserAgentSourceReady"]boolValue]);
@@ -62,3 +77,4 @@ with tempfile.TemporaryDirectory(prefix="shadow-diagnostics-test-") as d:
  p=Path(d);(p/"fixture.m").write_text(fixture)
  subprocess.run(["xcrun","clang","-fobjc-arc","-fblocks","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-framework","Foundation","-I",str(root/"src/Shadow.framework/Headers"),str(p/"fixture.m"),str(root/"src/Shadow.framework/Fingerprint/Configuration.m"),"-o",str(p/"fixture")],check=True)
  subprocess.run([str(p/"fixture")],check=True)
+ subprocess.run([str(p/"fixture"),"legacy"],check=True)

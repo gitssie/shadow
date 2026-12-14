@@ -489,6 +489,8 @@ static NSString *ProgressTitle(NSDictionary *event) {
         if (self.queryPending || ![search isEqualToString:self.searchField.text ?: @""] || ![(region ?: @"") isEqualToString:(self.regionFilter ?: @"")] ||
             ![(business ?: @"") isEqualToString:self.effectiveBusinessFilter ?: @""] || ![(orderedFrom ?: NSNull.null) isEqual:self.orderedFrom ?: NSNull.null] ||
             ![(orderedTo ?: NSNull.null) isEqual:self.orderedTo ?: NSNull.null] || byOrder != self.sortByOrderDate || ascending != self.dateAscending) { [self loadCatalog]; return; }
+        NSUInteger previousCount = self.catalog.count;
+        NSString *previousIDFV = self.liveIDFV;
         self.catalogFailed = error != nil && !append;
         if (page) {
             self.catalog = append ? [self.catalog arrayByAddingObjectsFromArray:page[@"items"]] : page[@"items"];
@@ -500,7 +502,18 @@ static NSString *ProgressTitle(NSDictionary *event) {
             self.hasMore = [page[@"hasMore"] boolValue];
         } else if (!append) { self.catalog = @[]; self.currentBackup = nil; self.recoverySnapshot = nil; self.hasMore = NO; }
         if (error) { self.catalogErrorVisible = YES; self.status.hidden = NO; self.status.text = error.localizedDescription; self.status.textColor = UIColor.systemRedColor; }
-        [self.table reloadData]; [self updateControls];
+        BOOL sameIDFV = previousIDFV == self.liveIDFV || [previousIDFV isEqual:self.liveIDFV];
+        if (!append || !sameIDFV) {
+            [self.table reloadData];
+        } else if (self.catalog.count > previousCount) {
+            NSMutableArray<NSIndexPath *> *paths = [NSMutableArray arrayWithCapacity:self.catalog.count - previousCount];
+            for (NSUInteger row = previousCount; row < self.catalog.count; ++row)
+                [paths addObject:[NSIndexPath indexPathForRow:row inSection:0]];
+            [UIView performWithoutAnimation:^{
+                [self.table insertRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationNone];
+            }];
+        }
+        [self updateControls];
         if (!append && self.catalog.count) [self.table setContentOffset:CGPointZero animated:NO];
     }];
 }
