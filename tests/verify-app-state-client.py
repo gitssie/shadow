@@ -44,6 +44,21 @@ else:
     emit({"event":"progress", "progress":{"phase":"fixture"}})
     data = b"x" * (7 * 1024 * 1024) if mode == "large" else b"\x00\xff"
     result = {"data": data, "stdin": action == "importState"}
+    if action == "importState":
+        result["imported"] = True
+    if action == "exportState":
+        result.update(manifestSHA="a"*64, stateSHA="b"*64, dataSHA="c"*64)
+    if action in ("externalClaim", "externalRelease", "externalOwnership"):
+        result = {"idfv": request["idfv"], "owner": "rv" if action == "externalClaim" else "phone"}
+    if action in ("backupAndReset", "discardAndReset"):
+        result = dict(previous_idfv=request["idfv"], current_idfv="22222222-2222-4222-8222-222222222222", reset=True, verified=True)
+        if action == "backupAndReset":
+            result.update(idfv=request["idfv"], backup_id="snapshot:"+request["idfv"])
+        else:
+            result["backup_created"] = False
+    if action == "externalBackupOverview":
+        result = dict(format="ShadowBackupOverview1",bundle_id=sys.argv[2],backup_count=0,
+                      phone_count=0,rv_count=0,total_size_bytes=0,latest_backup_at="")
     if action in ("cookieGet", "cookieSet"):
         result = {"cookies": [], "cookieString": "", "requester": request.get("requester", "phone")}
     if action == "editBusiness":
@@ -52,7 +67,13 @@ else:
     if action == "queryCatalog":
         assert request == {"search":"Été", "region":"FR", "offset":2, "limit":2, "refresh":True}
         item = {"idfv":"11111111-2222-3333-4444-555555555555", "title":"Été", "note":"voyage", "date":datetime.datetime(2026,1,2), "size":4096, "owner":"phone", "status":"backed_up", "Fingerprint_Config":{"Localization":{"Region":"FR"}}}
-        result = {"items":[item], "total":3, "nextOffset":3, "hasMore":False, "currentSnapshot":item, "restorePending":False}
+        result = {"items":[item], "total":3, "nextOffset":3, "hasMore":0, "currentIDFV":item["idfv"], "currentSnapshot":item, "restorePending":0}
+    if mode == "wrong-result":
+        result = {"unrelated": True}
+    if mode == "wrong-id":
+        result = {"deleted": True, "idfv":"22222222-2222-4222-8222-222222222222"}
+    if mode == "numeric":
+        result = {"deleted": 1, "idfv":request["idfv"]}
     emit({"ok":True, "result":base64.b64encode(plistlib.dumps(result, fmt=plistlib.FMT_BINARY)).decode()})
 '''
 HARNESS = r'''
@@ -85,8 +106,21 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(value && !error && [value[@"stdin"]boolValue] && progress==1,@"large binary stdin request");
     value=[client invokeAction:@"exportState" bundleIdentifier:@"local.fixture.app" request:@{@"mode":@"large"} progress:nil error:&error];
     Check(value && !error && [value[@"data"]length]==7*1024*1024,@"external response exceeds old frame limit");
-    for(NSString *action in @[@"externalClaim",@"externalRelease",@"externalOwnership",@"backupAndReset",@"cookieGet",@"cookieSet"])
+    for(NSString *action in @[@"externalClaim",@"externalRelease",@"externalOwnership",@"backupAndReset",@"discardAndReset",@"cookieGet",@"cookieSet"])
         Check([client invokeAction:action bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555"} progress:nil error:&error]!=nil,@"ownership action rejected by shared SDK");
+    for (NSString *action in @[@"backup", @"restore", @"externalDelete", @"backupAndReset", @"discardAndReset"]) {
+        NSDictionary *bad=@{@"idfv":@"11111111-2222-3333-4444-555555555555", @"mode":@"wrong-result"};
+        NSUInteger before=Calls(path);
+        Check(![client invokeAction:action bundleIdentifier:@"local.fixture.app" request:bad progress:nil error:&error] &&
+              error.code==6 && [error.userInfo[@"outcomeUnknown"] boolValue] && Calls(path)==before+1, @"invalid mutation result accepted or retried");
+    }
+    for (NSString *mode in @[@"numeric", @"wrong-id"]) {
+        NSDictionary *bad=@{@"idfv":@"11111111-2222-3333-4444-555555555555", @"mode":mode};
+        Check(![client invokeAction:@"externalDelete" bundleIdentifier:@"local.fixture.app" request:bad progress:nil error:&error] &&
+              error.code==6, @"non-boolean or mismatched delete receipt accepted");
+    }
+    Check(![client invokeAction:@"externalBackupOverview" bundleIdentifier:@"local.fixture.app" request:@{@"mode":@"wrong-result"} progress:nil error:&error] &&
+          error.code==6 && ![error.userInfo[@"outcomeUnknown"] boolValue], @"invalid overview treated as successful or mutating");
     NSUInteger overviewCalls=Calls(path);
     value=[client invokeAction:@"externalBackupOverview" bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error];
     Check(value && !error && Calls(path)==overviewCalls+1,@"backup overview rejected before helper dispatch");

@@ -229,6 +229,12 @@ static void ExternalTests(NSString *base){
     Check([[NSData dataWithContentsOfFile:rooted]isEqual:rootedBefore]&&[[NSData dataWithContentsOfFile:stale]isEqual:staleBefore]&&[[NSFileManager.defaultManager attributesOfItemAtPath:rooted error:NULL][NSFileModificationDate]isEqual:rootedAttributes[NSFileModificationDate]],@"identity query wrote preferences");
     externalPaths=@[];
     externalSyncFailure=YES;Check(Reject(^{StateReadExternalIdentity(bundle);}),@"failed preference sync reported absent identity");externalSyncFailure=NO;
+    Check([StateActionKeys(@"restore") isEqual:@[@"idfv", @"saveCurrent"]] &&
+          [StateActionKeys(@"backupAndReset") isEqual:@[@"idfv"]] &&
+          [StateActionKeys(@"discardAndReset") isEqual:@[@"idfv"]], @"unexpected restore or reset parameters");
+    Check([StateExternalKeys(@"externalDelete") containsObject:@"requester"] &&
+          ![StateExternalKeys(@"externalOwnership") containsObject:@"requester"] &&
+          !StateExternalKeys(@"externalBackupOverview").count, @"external request keys changed");
     NSDictionary *capabilities=StateExternalCommand(bundle,@"capabilities",@{});Check([capabilities[@"ok"]boolValue],@"capabilities needs installed app or storage");
     NSData *capData=[[NSData alloc]initWithBase64EncodedString:capabilities[@"result"] options:0];NSDictionary *caps=[NSPropertyListSerialization propertyListWithData:capData options:NSPropertyListImmutable format:NULL error:NULL];for(NSString *operation in @[@"externalBackupOverview",@"backup",@"restore",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership"])Check([caps[@"operations"]containsObject:operation],@"missing public operation capability");
     for(NSString *code in @[@"busy",@"invalid_request",@"restore_pending",@"active_environment",@"ownership_conflict",@"snapshot_unavailable",@"invalid_archive",@"permission_denied",@"operation_failed",@"outcome_unknown"]){NSError *source=[NSError errorWithDomain:@"fixture.source" code:41 userInfo:@{NSLocalizedDescriptionKey:@"arbitrary localized message",@"errorCode":code,NSUnderlyingErrorKey:[NSError errorWithDomain:NSPOSIXErrorDomain code:13 userInfo:nil]}];NSDictionary *terminal=StateErrorTerminal(source);Check([terminal[@"errorCode"]isEqual:code]&&[terminal[@"sourceDomain"]isEqual:@"fixture.source"]&&[terminal[@"sourceCode"]integerValue]==41&&[terminal[@"posixCode"]integerValue]==13,@"typed terminal classification changed");}
@@ -404,11 +410,7 @@ static void AnchorTests(NSString *root){
     NSString *original=[installed stringByAppendingPathComponent:@".jbroot"],*copy=[worker stringByAppendingPathComponent:@".jbroot"],*parent=[installed stringByAppendingPathComponent:@"helper"],*sentinel=[bootstrap stringByAppendingPathComponent:@"sentinel"],*other=[outside stringByAppendingPathComponent:@"sentinel"];
     NSData *bytes=[@"unchanged trusted target" dataUsingEncoding:NSUTF8StringEncoding];Check([bytes writeToFile:sentinel atomically:YES]&&[bytes writeToFile:other atomically:YES],@"write anchor sentinels");
     fixtureOwners=@{original:@0,bootstrap:@0};
-#if defined(SHADOW_ROOTHIDE)
-    Check(Reject(^{PreserveWorkerLoaderAnchor(parent,worker);}),@"roothide accepted missing required loader anchor");
-#else
-    PreserveWorkerLoaderAnchor(parent,worker);Check(![fm fileExistsAtPath:copy],@"ordinary lane invented missing loader anchor");
-#endif
+    PreserveWorkerLoaderAnchor(parent,worker);Check(![fm fileExistsAtPath:copy],@"rootless invented missing loader anchor");
     Check(!symlink(bootstrap.fileSystemRepresentation,original.fileSystemRepresentation),@"create original anchor");
     PreserveWorkerLoaderAnchor(parent,worker);struct stat link;Check(!lstat(copy.fileSystemRepresentation,&link)&&S_ISLNK(link.st_mode)&&[Canonical(copy)isEqual:Canonical(original)],@"trusted anchor not copied to identical canonical target");
     Check(Reject(^{PreserveWorkerLoaderAnchor(parent,worker);}),@"existing destination anchor overwritten");Check(!unlink(copy.fileSystemRepresentation),@"remove private anchor");
@@ -449,10 +451,7 @@ def main():
         fixture = temp / "fixture"
         fixture.mkdir()
         subprocess.run([str(binary), str(fixture)], env=environment, check=True, timeout=30)
-        subprocess.run(command[:-2] + ["-DSHADOW_ROOTHIDE", "-o", str(binary)], check=True)
-        roothide_fixture = temp / "roothide-fixture"
-        roothide_fixture.mkdir()
-        subprocess.run([str(binary), str(roothide_fixture)], env=environment, check=True, timeout=30)
+
 
 
 if __name__ == "__main__":

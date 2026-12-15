@@ -66,6 +66,9 @@ int main(int argc,const char **argv) {@autoreleasepool {
     if([NSFileManager.defaultManager fileExistsAtPath:indexPath])Check([NSFileManager.defaultManager removeItemAtPath:indexPath error:&error],@"prepare legacy backups without an index");
     NSMutableDictionary *before=[NSMutableDictionary new];for(NSString *bundle in @[BID,secondBundle])for(NSString *idfv in ids)for(NSString *name in @[@"manifest.plist",@"data.tar.zst",@"state.tar.zst"]){NSString *path=[[[[root stringByAppendingPathComponent:bundle]stringByAppendingPathComponent:@"snapshots"]stringByAppendingPathComponent:idfv]stringByAppendingPathComponent:name];before[path]=[NSData dataWithContentsOfFile:path];}
     Method method=class_getClassMethod(SHDWStateArchive.class,@selector(readPayloadsAtPath:info:names:error:));originalPayloadRead=method_getImplementation(method);method_setImplementation(method,(IMP)ObservedPayloadRead);
+    NSDictionary *overview = [store backupOverviewBundle:BID error:&error];
+    Check([overview[@"backup_count"] isEqual:@3] && payloadReads == 6, @"overview missed legacy snapshots before first page");
+    Check([[store backupOverviewBundle:BID error:&error][@"backup_count"] isEqual:@3] && payloadReads == 6, @"warm overview rescanned archives");
     NSDictionary *page=Page(store,@{@"limit":@1});Check([page[@"total"]isEqual:@3]&&[page[@"items"]count]==1&&[page[@"hasMore"]boolValue],@"initial pagination");Check([page[@"items"][0][@"idfv"]isEqual:A],@"active backup not first");Check(page[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanTrue&&page[@"currentSnapshot"][@"deleteLocked"]==(__bridge id)kCFBooleanTrue,@"migration lost manifest deletion lock or boolean type");Check(payloadReads==6,@"initial migration did not read all applications identity payloads");
     Check([page[@"items"][0][@"appleRelayEmail"]isEqual:relay]&&[page[@"currentSnapshot"][@"appleRelayEmail"]isEqual:relay],@"index rebuild lost relay email");
     Check([page[@"currentSnapshot"][@"icloudAppleID"]isEqual:firstAppleID],@"index rebuild lost first iCloud Apple ID");
@@ -95,7 +98,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
     page=Page(store,@{@"refresh":@YES});Check([page[@"total"]isEqual:@2],@"refresh lost valid backup");current=@"44444444-4444-4444-8444-444444444444";page=Page(store,@{});Check([page[@"currentIDFV"]isEqual:current]&&![page[@"currentSnapshot"]count],@"unbacked current IDFV missing or presented as a saved backup");
     SHDWAppStateIndex *dirty=[[SHDWAppStateIndex alloc]initWithRoot:root ownerUID:geteuid() ownerGID:getegid() error:&error];Check(dirty!=nil,error.localizedDescription);Check([dirty markMigrationRequired:&error],@"mark interrupted index mutation");[dirty close];
     NSString *changedManifest=SnapshotPath(root,C,@"manifest.plist");NSMutableDictionary *changed=[[NSDictionary dictionaryWithContentsOfFile:changedManifest]mutableCopy];changed[@"title"]=@"Recovered Paris second";Check([changed writeToFile:changedManifest atomically:YES]&&!chmod(changedManifest.fileSystemRepresentation,0600),@"simulate source commit before index update");
-    warm=payloadReads;page=Page(store,@{@"search":@"recovered"});Check([page[@"total"]isEqual:@1]&&payloadReads==warm+5,@"dirty index did not recover all applications exactly once");
+    warm=payloadReads;
+    overview = [store backupOverviewBundle:BID error:&error];
+    Check([overview[@"backup_count"] isEqual:@2] && payloadReads == warm+5, @"overview skipped interrupted migration");
+    page=Page(store,@{@"search":@"recovered"});Check([page[@"total"]isEqual:@1]&&payloadReads==warm+5,@"dirty index did not recover all applications exactly once");
     warm=payloadReads;page=Page(store,@{@"refresh":@YES});Check(payloadReads==warm,@"recovered index repeated archive migration");
     NSData *sourceAfterRecovery=[NSData dataWithContentsOfFile:changedManifest];NSString *database=[indexPath stringByAppendingPathComponent:@"backup-index.sqlite"];Check([Bytes(@"broken SQLite fixture")writeToFile:database atomically:NO],@"corrupt only index database fixture");
     warm=payloadReads;page=Page(store,@{@"refresh":@YES});Check([page[@"total"]isEqual:@2]&&payloadReads==warm+5,@"corrupt database did not rebuild all applications");

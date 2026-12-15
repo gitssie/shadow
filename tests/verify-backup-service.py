@@ -35,6 +35,9 @@ def payload(value):
 result = ({"fixture": scenario, "request": request, "verified": True}
           if sys.argv[3] != "catalog" else
           [{"idfv": "11111111-1111-4111-8111-111111111111", "title": "Fixture", "note": "中文", "date": datetime.datetime(2020, 1, 2)}])
+if sys.argv[3] in ("backup", "restore", "delete", "edit"):
+    result.update(idfv=request["idfv"], title="Fixture", size=42, restored=True,
+                  locked=True, deleted=True, edited=True)
 if sys.argv[3] == "catalog" and scenario == "catalog-identity":
     assert request == {"includeCurrentIDFV": True}, request
     result = {"items": result, "currentIDFV": "22222222-2222-4222-8222-222222222222"}
@@ -163,7 +166,7 @@ NSString *JBPath(NSString *value) { return value; }
 - (NSDictionary *)invokeHelper:(NSArray *)arguments error:(NSError **)error { (void)error;if([arguments.firstObject isEqual:@"prepare"])[NSThread sleepForTimeInterval:0.3];return @{@"ok":@YES,@"token":@"fixture-token",@"recheckVerified":@YES}; }
 @end
 static TestBackup *Service(NSString *fixture) { TestBackup *service=[[TestBackup alloc]initWithBundleIdentifier:@"local.fixture.app"];service.fixture=fixture;return service; }
-static NSDictionary *Request(NSString *action) { return @{@"expectedAction":action,@"nested":@{@"unicode":@"中文 🗃"},@"binary":[NSData dataWithBytes:"\0\xff\1\0" length:4],@"date":[NSDate dateWithTimeIntervalSince1970:1000.25]}; }
+static NSDictionary *Request(NSString *action) { return @{@"idfv":@"11111111-1111-4111-8111-111111111111",@"expectedAction":action,@"nested":@{@"unicode":@"中文 🗃"},@"binary":[NSData dataWithBytes:"\0\xff\1\0" length:4],@"date":[NSDate dateWithTimeIntervalSince1970:1000.25]}; }
 static void Later(void (^block)(void)) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),block); }
 static void Next(void);
 static NSArray *Cases(void) {

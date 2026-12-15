@@ -61,8 +61,9 @@ ownership operations continue to validate original snapshot authority.
 `externalBackupOverview` accepts no options and returns `ShadowBackupOverview1`:
 `bundle_id`, `backup_count`, `phone_count`, `rv_count`, `total_size_bytes`, and
 `latest_backup_at`. One SQL aggregate reads existing `backup_entries` rows for
-that bundle. It uses the indexed size directly and does not scan snapshots,
-read state payloads, or query current identity. Counts and totals are zero for
+that bundle. A missing or dirty index first runs the same migration as the paged
+catalog. With a current index, the overview uses indexed sizes directly without
+scanning snapshots, reading state payloads, or querying current identity. Counts and totals are zero for
 an empty result. The latest date is UTC RFC3339, or an empty plist string mapped
 to JSON null by the network adapter. No requester or ownership claim is needed.
 

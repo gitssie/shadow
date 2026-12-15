@@ -18,6 +18,94 @@ static NSError *UnknownError(NSError *error) {
 static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
     return [NSError errorWithDomain:@"me.jjolano.shadow.backup" code:code userInfo:@{NSLocalizedDescriptionKey:message, @"stateMayBePartial":@(partial),@"errorCode":code==1?@"shadow_unavailable":code==2?@"invalid_request":@"operation_failed"}];
 }
+static BOOL ResultFlag(id value) {
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+// Comparisons boxed by the catalog may be NSNumber 0/1 instead of CFBoolean.
+static BOOL CatalogFlag(id value) {
+    return [value isKindOfClass:NSNumber.class] && ([value isEqual:@0] || [value isEqual:@1]);
+}
+
+static BOOL ResultCount(id value) {
+    return [value isKindOfClass:NSNumber.class] && !ResultFlag(value) &&
+           [value isEqual:@([value unsignedLongLongValue])];
+}
+
+static NSUUID *ResultID(id value) {
+    return [value isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:value] : nil;
+}
+
+static BOOL ValidCatalogItems(id items) {
+    if (![items isKindOfClass:NSArray.class]) return NO;
+    for (id item in items)
+        if (![item isKindOfClass:NSDictionary.class] || !ResultID(item[@"idfv"])) return NO;
+    return YES;
+}
+
+static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *request, id result) {
+    if ([action isEqual:@"catalog"] && ![request[@"includeCurrentIDFV"] isEqual:@YES])
+        return ValidCatalogItems(result);
+    if (![result isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *r = result;
+    if ([action isEqual:@"backup"])
+        return ResultID(r[@"idfv"]) && [r[@"title"] isKindOfClass:NSString.class] && ResultCount(r[@"size"]);
+    if ([action isEqual:@"restore"])
+        return [ResultID(r[@"idfv"]) isEqual:ResultID(request[@"idfv"])] &&
+               r[@"restored"] == (__bridge id)kCFBooleanTrue && r[@"locked"] == (__bridge id)kCFBooleanTrue;
+    if ([action isEqual:@"backupAndReset"] || [action isEqual:@"discardAndReset"]) {
+        NSUUID *previous = ResultID(r[@"previous_idfv"]), *current = ResultID(r[@"current_idfv"]);
+        if (![previous isEqual:ResultID(request[@"idfv"])] || !current || [previous isEqual:current] ||
+            r[@"reset"] != (__bridge id)kCFBooleanTrue || r[@"verified"] != (__bridge id)kCFBooleanTrue) return NO;
+        if ([action isEqual:@"discardAndReset"])
+            return r[@"backup_created"] == (__bridge id)kCFBooleanFalse && !r[@"backup_id"];
+        return [previous isEqual:ResultID(r[@"idfv"])] &&
+               [r[@"backup_id"] isEqual:[@"snapshot:" stringByAppendingString:previous.UUIDString]];
+    }
+    if ([action isEqual:@"externalDelete"] || [action isEqual:@"delete"])
+        return r[@"deleted"] == (__bridge id)kCFBooleanTrue && [ResultID(r[@"idfv"]) isEqual:ResultID(request[@"idfv"])];
+    if ([action isEqual:@"externalVerify"] || [action isEqual:@"recheck"]) return r[@"verified"] == (__bridge id)kCFBooleanTrue;
+    if ([action isEqual:@"externalEdit"] || [action isEqual:@"edit"] || [action isEqual:@"editBusiness"])
+        return r[@"edited"] == (__bridge id)kCFBooleanTrue;
+    if ([action isEqual:@"setDeleteLocked"])
+        return [ResultID(r[@"idfv"]) isEqual:ResultID(request[@"idfv"])] &&
+               ResultFlag(r[@"deleteLocked"]) && [r[@"deleteLocked"] isEqual:request[@"deleteLocked"]];
+    if ([action isEqual:@"externalClaim"] || [action isEqual:@"externalRelease"] || [action isEqual:@"externalOwnership"]) {
+        if (![ResultID(r[@"idfv"]) isEqual:ResultID(request[@"idfv"])]) return NO;
+        if ([action isEqual:@"externalClaim"]) return [r[@"owner"] isEqual:@"rv"];
+        if ([action isEqual:@"externalRelease"]) return [r[@"owner"] isEqual:@"phone"];
+        return [@[@"phone", @"rv"] containsObject:r[@"owner"]];
+    }
+    if ([action isEqual:@"importState"]) return r[@"imported"] == (__bridge id)kCFBooleanTrue;
+    if ([action isEqual:@"exportState"])
+        return [r[@"data"] isKindOfClass:NSData.class] && [r[@"manifestSHA"] isKindOfClass:NSString.class] &&
+               [r[@"stateSHA"] isKindOfClass:NSString.class] && [r[@"dataSHA"] isKindOfClass:NSString.class];
+    if ([action isEqual:@"capabilities"])
+        return ResultCount(r[@"apiVersion"]) && [r[@"format"] isKindOfClass:NSString.class] &&
+               [r[@"operations"] isKindOfClass:NSArray.class];
+    if ([action isEqual:@"externalBackupOverview"])
+        return [r[@"bundle_id"] isEqual:bundle] && [r[@"format"] isEqual:@"ShadowBackupOverview1"] &&
+               ResultCount(r[@"backup_count"]) && ResultCount(r[@"phone_count"]) && ResultCount(r[@"rv_count"]) &&
+               ResultCount(r[@"total_size_bytes"]) && [r[@"latest_backup_at"] isKindOfClass:NSString.class];
+    if ([action isEqual:@"externalCatalog"] || [action isEqual:@"externalActiveFingerprint"]) {
+        if (![r[@"bundle_id"] isEqual:bundle] || !([r[@"current_idfv"] isEqual:@""] || ResultID(r[@"current_idfv"]))) return NO;
+        if ([action isEqual:@"externalCatalog"]) return ValidCatalogItems(r[@"backups"]);
+        return ResultFlag(r[@"available"]) && ResultFlag(r[@"enabled"]) && ResultFlag(r[@"locked"]);
+    }
+    if ([action isEqual:@"catalog"] || [action isEqual:@"queryCatalog"]) {
+        if (!ValidCatalogItems(r[@"items"]) || !([r[@"currentIDFV"] isEqual:@""] || ResultID(r[@"currentIDFV"]))) return NO;
+        if ([action isEqual:@"catalog"]) return YES;
+        NSDictionary *snapshot = r[@"currentSnapshot"];
+        if (![snapshot isKindOfClass:NSDictionary.class] ||
+            (snapshot.count && ![ResultID(snapshot[@"idfv"]) isEqual:ResultID(r[@"currentIDFV"])])) return NO;
+        return ResultCount(r[@"total"]) &&
+               ResultCount(r[@"nextOffset"]) && CatalogFlag(r[@"hasMore"]) && CatalogFlag(r[@"restorePending"]);
+    }
+    if ([action isEqual:@"cookieGet"] || [action isEqual:@"cookieSet"])
+        return [r[@"cookies"] isKindOfClass:NSArray.class] && [r[@"cookieString"] isKindOfClass:NSString.class];
+    return NO;
+}
+
 @interface SHDWAppStateClient ()
 @property(nonatomic, copy) NSString *helperPath;
 - (BOOL)validateHelperAtPath:(NSString *)path error:(NSError **)error;
@@ -113,6 +201,7 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
     BOOL ended = NO, exited = NO; int status = 0; NSDictionary *terminal = nil;
     NSMutableData *buffer = [NSMutableData new];
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + self.timeout;
+    NSUInteger scanned = 0;
     while (!invalid && (!ended || !exited)) {
         @autoreleasepool {
             if (NSProcessInfo.processInfo.systemUptime >= deadline) { invalid = YES; break; }
@@ -126,23 +215,24 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
                     if (NSProcessInfo.processInfo.systemUptime >= deadline) { invalid = YES; break; }
                     if ((NSUInteger)count > frameLimit - MIN(buffer.length, frameLimit)) { invalid = YES; break; }
                     [buffer appendBytes:bytes length:(NSUInteger)count];
-                    for (;;) {
+                    while (scanned < buffer.length) {
                         @autoreleasepool {
-                        const unsigned char *raw = buffer.bytes;
-                        const unsigned char *newline = memchr(raw, '\n', buffer.length);
-                        if (!newline) break;
-                        NSUInteger length = (NSUInteger)(newline - raw);
-                        if (!length || length > frameLimit || terminal) { invalid = YES; break; }
-                        NSData *line = [buffer subdataWithRange:NSMakeRange(0, length)];
-                        [buffer replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
-                        id frame = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
-                        if (![frame isKindOfClass:NSDictionary.class]) { invalid = YES; break; }
-                        if ([frame[@"event"] isEqual:@"progress"]) {
-                            NSDictionary *event = frame[@"progress"];
-                            if (![event isKindOfClass:NSDictionary.class] || event.count > 16) { invalid = YES; break; }
-                            if (progress) progress(event);
-                        } else if ([frame[@"ok"] isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)frame[@"ok"]) == CFBooleanGetTypeID()) terminal = frame;
-                        else { invalid = YES; break; }
+                            const unsigned char *raw = buffer.bytes;
+                            const unsigned char *newline = memchr(raw + scanned, '\n', buffer.length - scanned);
+                            if (!newline) { scanned = buffer.length; break; }
+                            scanned = 0;
+                            NSUInteger length = (NSUInteger)(newline - raw);
+                            if (!length || length > frameLimit || terminal) { invalid = YES; break; }
+                            NSData *line = [buffer subdataWithRange:NSMakeRange(0, length)];
+                            [buffer replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
+                            id frame = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+                            if (![frame isKindOfClass:NSDictionary.class]) { invalid = YES; break; }
+                            if ([frame[@"event"] isEqual:@"progress"]) {
+                                NSDictionary *event = frame[@"progress"];
+                                if (![event isKindOfClass:NSDictionary.class] || event.count > 16) { invalid = YES; break; }
+                                if (progress) progress(event);
+                            } else if ([frame[@"ok"] isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)frame[@"ok"]) == CFBooleanGetTypeID()) terminal = frame;
+                            else { invalid = YES; break; }
                         }
                     }
                     if (invalid || buffer.length > frameLimit) { invalid = YES; break; }
@@ -191,7 +281,7 @@ static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
     NSString *payload = terminal[@"result"];
     NSData *data = [payload isKindOfClass:NSString.class] ? [[NSData alloc] initWithBase64EncodedString:payload options:0] : nil;
     id result = data ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL] : nil;
-    if (![result isKindOfClass:NSDictionary.class] && ![result isKindOfClass:NSArray.class]) {
+    if (!ValidResult(action, bundleIdentifier, request, result)) {
         if (error) { *error = BackupError(6, @"The backup helper returned an invalid result.", partial); if (mutating) *error = UnknownError(*error); }
         return nil;
     }

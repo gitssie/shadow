@@ -342,6 +342,7 @@ static NSMutableDictionary *IndexEntryFromManifest(NSDictionary *manifest) {
   SHDWAppStateIndex *index = [[SHDWAppStateIndex alloc] initWithRoot:self.root
       ownerUID:self.ownerUID ownerGID:self.ownerGID error:error];
   @try {
+    if (!index || ![self migrateIndex:index error:error]) return nil;
     return [index backupOverviewForBundle:bundleID error:error];
   } @finally {
     [index close];
