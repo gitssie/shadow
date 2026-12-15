@@ -173,12 +173,11 @@
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, success ? SHDWText(@"Cleanup completed") : self.failedRow.accessibilityValue);
         if (success) {
             __weak typeof(self) completedSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 typeof(self) self = completedSelf;
                 if (self.completedSuccessfully && !self.service.running && self.presentingViewController && self.presentingViewController.presentedViewController == self && !self.isBeingDismissed) [self dismissViewControllerAnimated:YES completion:nil];
             });
         }
-        if (self.completion) self.completion();
     }];
 }
 - (SHDWCleanupRow *)rowForStep:(NSString *)step { for (SHDWCleanupRow *row in self.rows) if ([row.step isEqualToString:step]) return row; return nil; }

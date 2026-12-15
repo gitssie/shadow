@@ -283,7 +283,6 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
 - (void)presentCleanupForApplication:(SHDWInstalledApplication *)application {
     if ([SHDWOperationCoordinator isRunning] || !self.view.window || self.tabBarController.selectedViewController != self.navigationController) return;
     SHDWCleanupViewController *controller = [[SHDWCleanupViewController alloc] initWithApplication:application];
-    __weak typeof(self) weakSelf = self; controller.completion = ^{ [weakSelf reloadApplications]; };
     [self presentViewController:controller animated:YES completion:nil];
 }
 - (void)showCleanup {
@@ -293,13 +292,7 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     self.cleanupBackupService = [[SHDWBackupService alloc] initWithBundleIdentifier:application.bundleIdentifier];
     SHDWBackupPromptViewController *prompt = [[SHDWBackupPromptViewController alloc] initWithApplication:application service:self.cleanupBackupService];
     __weak typeof(self) weakSelf = self;
-    prompt.proceed = ^(BOOL cleanupCompleted) {
-        if (cleanupCompleted) {
-            [weakSelf reloadApplications];
-        } else {
-            [weakSelf presentCleanupForApplication:application];
-        }
-    };
+    prompt.openDirectCleanup = ^{ [weakSelf presentCleanupForApplication:application]; };
     if (self.view.window && self.tabBarController.selectedViewController == self.navigationController) [self presentViewController:prompt animated:YES completion:nil];
 }
 - (void)showDetails { if (self.busy || [SHDWOperationCoordinator isRunning] || !self.selected) return; [self.selector setExpanded:NO animated:NO]; [self.navigationController pushViewController:[[SHDWFingerprintDetailViewController alloc] initWithBundleIdentifier:self.selected.bundleIdentifier name:self.selected.name] animated:YES]; }

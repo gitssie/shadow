@@ -70,7 +70,16 @@ enum { UIMenuElementStateOff, UIMenuElementStateOn };
     UIMenu *menu=[self new]; menu.children=children; return menu;
 }
 @end
+@implementation NSIndexPath (TableRows)
++ (instancetype)indexPathForRow:(NSUInteger)row inSection:(NSUInteger)section {
+    NSUInteger indexes[] = {section, row};
+    return [self indexPathWithIndexes:indexes length:2];
+}
+@end
+enum { UITableViewRowAnimationNone };
+#define UIButton UIView
 @interface UIView : NSObject
+@property(strong) UIView *leftBarButtonItem, *customView;
 @property NSUInteger accessibilityTraits;
 @property BOOL enabled, hidden, userInteractionEnabled, dragging, decelerating, animating, on;
 @property double constant, alpha;
@@ -91,6 +100,10 @@ enum { UIMenuElementStateOff, UIMenuElementStateOn };
 - (void)stopAnimating;
 @end
 @implementation UIView
++ (void)performWithoutAnimation:(dispatch_block_t)block { block(); }
+- (void)insertRowsAtIndexPaths:(NSArray *)paths withRowAnimation:(NSInteger)animation {
+    NSCAssert(paths.count && animation == UITableViewRowAnimationNone, @"expected nonanimated insert");
+}
 - (void)setImage:(id)image forState:(NSInteger)state { (void)state; self.image=image; }
 - (void)setWorking:(BOOL)value { (void)value; }
 - (void)setTitle:(NSString *)title forState:(NSInteger)state { (void)state; self.text=title; }
@@ -140,6 +153,7 @@ enum { UIMenuElementStateOff, UIMenuElementStateOn };
 }
 @end
 @interface Controller : NSObject
+@property(strong) UIView *navigationItem;
 @property(strong) Service *service;
 @property(strong) UIView *regionButton, *searchField, *status, *table, *tableHeight, *selector, *action, *pagingSpinner, *listBackground, *listSpinner, *selected, *emptyIcon, *sortButton, *businessFilterButton;
 @property(nonatomic,copy) NSArray *catalog, *visibleCatalog;
@@ -232,21 +246,36 @@ int main(void) { @autoreleasepool {
     restore.service.running=NO; [restore close];
     Check(restore.dismissed && refreshes==1,@"restore close refreshes without waiting for animation completion");
     [restore close]; Check(refreshes==1,@"restore close refreshes only once");
-    RestoreController *restored=[RestoreController new], *presenter=[RestoreController new];
-    restored.service=[Service new]; restored.action=[UIView new]; restored.action.symbol=[UIView new];
-    restored.closeButton=[UIView new]; restored.hint=[UIView new]; restored.status=[UIView new];
-    restored.snapshot=@{@"idfv":@"saved"}; restored.completion=^{refreshes++;};
-    restored.presentingViewController=presenter; presenter.presentedViewController=restored;
-    [restored restore];
-    void (^finishRestore)(id,NSError *)=restored.service.operationCompletion;
-    restored.service.operationCompletion=nil; finishRestore(@{},nil);
-    Check(!restored.dismissed && refreshes==1 && [restored.action.text isEqual:@"Restore completed"] &&
-          [restored.action.symbol.image isEqual:@"checkmark.circle"] && restored.hint.hidden,
-          @"restore shows the completion button before dismissal");
-    Check(restoreDismissal!=nil,@"successful restore schedules dismissal");
-    if(restoreDismissal) restoreDismissal();
-    Check(restored.dismissed && refreshes==2,@"timed dismissal refreshes the catalog once");
-    restoreDismissal=nil;
+    for (int manual=0; manual<=1; manual++) {
+        refreshes=0;
+        RestoreController *restored=[RestoreController new], *presenter=[RestoreController new];
+        restored.service=[Service new]; restored.action=[UIView new]; restored.action.symbol=[UIView new];
+        restored.closeButton=[UIView new]; restored.hint=[UIView new]; restored.status=[UIView new];
+        restored.snapshot=@{@"idfv":@"saved"}; restored.completion=^{refreshes++;};
+        restored.presentingViewController=presenter; presenter.presentedViewController=restored;
+        [restored restore];
+        if (manual) {
+            NSError *failure=[NSError errorWithDomain:@"fixture" code:1 userInfo:nil];
+            restored.service.operationCompletion(nil,failure);
+            Check(!refreshes && !restoreDismissal && !restored.dismissed,@"failed restore stays open without refreshing the list");
+            [restored.service finishPage:Page(@[restored.snapshot],1,NO) error:nil];
+            Check(restored.action.enabled,@"failed restore can retry");
+            [restored restore];
+        }
+        void (^finishRestore)(id,NSError *)=restored.service.operationCompletion;
+        restored.service.operationCompletion=nil; finishRestore(@{},nil);
+        Check(!restored.dismissed && refreshes==1 && [restored.action.text isEqual:@"Restore completed"] &&
+              [restored.action.symbol.image isEqual:@"checkmark.circle"] && restored.hint.hidden,
+              @"success immediately refreshes once while showing completion");
+        Check(restoreDismissal!=nil,@"successful restore schedules dismissal");
+        if (manual) {
+            [restored close];
+            Check(restored.dismissed && refreshes==1,@"manual close does not refresh again");
+        }
+        if(restoreDismissal) restoreDismissal();
+        Check(restored.dismissed && refreshes==1,@"timer never repeats the success refresh");
+        restoreDismissal=nil;
+    }
     Controller *c=Fixture(); Service *s=c.service;
     NSDictionary *first=@{@"idfv":@"one"}, *second=@{@"idfv":@"two"};
     NSError *error=[NSError errorWithDomain:@"fixture" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Temporary query failure"}];

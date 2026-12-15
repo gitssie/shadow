@@ -190,7 +190,8 @@ static NSString *ProgressTitle(NSDictionary *event) {
             [self.action setTitle:SHDWText(@"Restore completed") forState:UIControlStateNormal];
             self.action.symbol.image = SHDWSymbol(@"checkmark.circle", 20);
             self.hint.hidden = YES;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [self notifyCompletion];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 typeof(self) self = weakSelf;
                 if (self.completed && self.presentingViewController.presentedViewController == self && !self.isBeingDismissed)
                     [self close];

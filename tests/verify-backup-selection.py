@@ -57,8 +57,8 @@ static BOOL running;
 ''')
 prelude = prelude.replace('+ (BOOL)isRunning { return NO; }', '+ (BOOL)isRunning { extern BOOL SelectionRunning(void); return SelectionRunning(); }')
 prelude = prelude.replace('- (void)reloadApplications { NSCAssert(NO,@"unexpected application reload"); }', '- (void)loadCatalog {}')
-prelude = re.sub(r'^- \(void\)(toggleDateOrder|toggleRegion|loadMore|loadMoreIfNeeded|scrollViewDidScroll:|scrollViewWillBeginDragging:|loadPage:|updateControls|updateRelativeOrderDateFilter|perform:).*?;\n|^- \(NSDictionary \*\)currentSnapshot;\n', '', prelude, flags=re.M)
-prelude = re.sub(r'^static .*?(UIAccessibilityPostNotification|SHDWText|SHDWAccent|CanonicalIDFV|ProgressTitle)\(.*?\n', '', prelude, flags=re.M)
+prelude = re.sub(r'^- \(void\)(toggleDateOrder|toggleBusinessStatusFilter|updateBusinessFilterMenu|toggleRegion|loadMore|loadMoreIfNeeded|scrollViewDidScroll:|scrollViewWillBeginDragging:|loadPage:|updateControls|updateRelativeOrderDateFilter|perform:).*?;\n|^- \(NSDictionary \*\)currentSnapshot;\n', '', prelude, flags=re.M)
+prelude = re.sub(r'^static .*?(UIAccessibilityPostNotification|SHDWText|SHDWAccent|SHDWBackupBusinessStatusTitle|CanonicalIDFV|ProgressTitle)\(.*?\n', '', prelude, flags=re.M)
 code = '#import <Foundation/Foundation.h>\n' + constants + '\n' + prelude
 code = code.replace('@implementation Controller', r'''static NSUserDefaults *testDefaults;
 @interface SelectionDefaults : NSObject
@@ -139,5 +139,5 @@ with tempfile.TemporaryDirectory(prefix="shadow-backup-selection-") as directory
     (temp / "main.m").write_text(code)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-framework", "Foundation", "-framework", "CoreGraphics",
-                    "-I" + str(ROOT / "src/Shadow.app"), str(temp / "main.m"), "-o", str(temp / "check")], check=True)
+                    "-I" + str(ROOT / "src/Shadow.app"), "-I" + str(ROOT / "sdk/AppState"), str(temp / "main.m"), "-o", str(temp / "check")], check=True)
     subprocess.run([str(temp / "check")], env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=1"), check=True, timeout=30)

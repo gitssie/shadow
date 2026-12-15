@@ -122,7 +122,7 @@
 }
 - (void)backup {
     if (!self.action.enabled || self.working || self.finishing || [SHDWOperationCoordinator isRunning]) return;
-    if (self.cleanupCompleted) { [self finishWithCleanupCompleted:YES]; return; }
+    if (self.cleanupCompleted) { [self close]; return; }
     self.operationError = nil;
     self.working = YES; self.message.textColor = UIColor.secondaryLabelColor; self.message.hidden = YES;
     self.direct.hidden = YES; self.progressCard.hidden = NO;
@@ -168,7 +168,7 @@
             [self.presentationController.containerView layoutIfNeeded];
             [self scrollToView:self.action animated:NO];
             UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, SHDWText(@"Backup and cleanup complete"));
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 typeof(self) self = weakSelf;
                 if (self.cleanupCompleted && self.presentingViewController.presentedViewController == self && !self.isBeingDismissed)
                     [self close];
@@ -176,14 +176,16 @@
         }
     }];
 }
-- (void)continueToCleanup { if (self.direct.enabled) [self finishWithCleanupCompleted:NO]; }
-- (void)finishWithCleanupCompleted:(BOOL)cleanupCompleted {
-    if (self.working || self.finishing || [SHDWOperationCoordinator isRunning]) return;
-    self.finishing = YES; self.action.enabled = NO; self.direct.enabled = NO; self.closeButton.enabled = NO;
-    void (^proceed)(BOOL) = [self.proceed copy]; [self dismissViewControllerAnimated:YES completion:^{ if (proceed) proceed(cleanupCompleted); }];
+- (void)continueToCleanup {
+    if (!self.direct.enabled || self.working || self.finishing || [SHDWOperationCoordinator isRunning]) return;
+    self.finishing = YES;
+    [self updateControls];
+    self.closeButton.enabled = NO;
+    [self dismissViewControllerAnimated:YES completion:self.openDirectCleanup];
 }
 - (void)close {
-    if (self.cleanupCompleted) { [self finishWithCleanupCompleted:YES]; return; }
-    if (!self.working && !self.finishing) [self dismissViewControllerAnimated:YES completion:nil];
+    if (self.working || self.finishing || self.isBeingDismissed) return;
+    self.finishing = YES;
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 @end
