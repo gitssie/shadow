@@ -83,6 +83,7 @@ enum { UITableViewRowAnimationNone };
 @property NSUInteger accessibilityTraits;
 @property BOOL enabled, hidden, userInteractionEnabled, dragging, decelerating, animating, on;
 @property double constant, alpha;
+@property BOOL showingWorking;
 @property CGPoint contentOffset;
 @property CGRect bounds;
 @property CGSize contentSize;
@@ -105,7 +106,7 @@ enum { UITableViewRowAnimationNone };
     NSCAssert(paths.count && animation == UITableViewRowAnimationNone, @"expected nonanimated insert");
 }
 - (void)setImage:(id)image forState:(NSInteger)state { (void)state; self.image=image; }
-- (void)setWorking:(BOOL)value { (void)value; }
+- (void)setWorking:(BOOL)value { self.showingWorking=value; }
 - (void)setTitle:(NSString *)title forState:(NSInteger)state { (void)state; self.text=title; }
 - (void)reloadData {}
 - (void)setContentOffset:(CGPoint)point animated:(BOOL)animated { self.contentOffset=point; (void)animated; }
@@ -281,6 +282,10 @@ int main(void) { @autoreleasepool {
     NSError *error=[NSError errorWithDomain:@"fixture" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Temporary query failure"}];
     [c loadCatalog];
     Check(c.loading && s.offset==0 && s.refresh,@"first page request bounds/refresh");
+    Check(!c.action.showingWorking,@"catalog refresh must not animate the backup action");
+    c.working=YES; [c updateControls];
+    Check(c.action.showingWorking,@"actual operation must animate the backup action");
+    c.working=NO; [c updateControls];
     [s finishPage:Page(@[first],1,YES) error:nil];
     Check([c.catalog isEqual:@[first]] && c.hasMore && c.table.userInteractionEnabled && !c.pagingSpinner.animating,@"first page allows scrolling with idle spinner");
     NSUInteger requests=s.requests;

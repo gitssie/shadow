@@ -534,7 +534,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
     self.table.userInteractionEnabled = !busy && (!self.loading || self.loadingMore) && !self.catalogFailed;
     self.action.enabled = self.selected && !self.loading && !self.catalogFailed && !busy && canAct;
     self.action.alpha = self.action.enabled || self.working || self.loading ? 1 : 0.5;
-    [self.action setWorking:self.working || (self.loading && !self.loadingMore)];
+    [self.action setWorking:self.working];
     if (!self.working) {
         NSString *title = @"Back up current data";
         if (pending) title = SHDWBackupFinalizationOnly(self.recoverySnapshot, recoveryActive) ? @"Finish verification" : @"Retry restore";
