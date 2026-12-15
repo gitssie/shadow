@@ -180,6 +180,7 @@ verify-cleanup:
 	python3 verify-documents-reset.py
 	python3 verify-process-stop.py
 	python3 verify-cleanup-engine.py
+	python3 verify-safari-website-data.py
 	python3 verify-ownership-diagnostics.py
 	python3 verify-entitlement-der.py
 	python3 verify-cleanup-service.py

@@ -428,6 +428,17 @@ static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL pre
         if (perform) Require(RemoveAt(parent, name.fileSystemRepresentation), @"Unable to remove application data");
     }
 }
+static int OpenCleanupContainer(NSDictionary *container) {
+    int fd = open([container[@"path"] fileSystemRepresentation], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    Require(fd >= 0, @"Cannot open application container");
+    struct stat st;
+    if (fstat(fd, &st) || st.st_ino != [container[@"inode"] unsignedLongLongValue] ||
+        (uint64_t)st.st_dev != [container[@"device"] unsignedLongLongValue]) {
+        close(fd);
+        Fail(@"Container identity changed");
+    }
+    return fd;
+}
 static void ContainerStep(NSDictionary *target, NSString *step, BOOL perform, NSUInteger *count) {
     // Other UI steps own external directories, never subsets of this container.
     if (![step isEqual:@"files"]) return;
@@ -637,6 +648,7 @@ static void PreferenceCache(NSArray *queries, BOOL verify, BOOL refresh) {
 }
 static double MonotonicSeconds(void);
 #include "ProcessStop.inc"
+#include "SafariWebsiteData.inc"
 static NSMutableDictionary *KeychainQuery(NSString *group, id itemClass) {
     NSMutableDictionary *query = [@{(__bridge id)kSecClass:itemClass, (__bridge id)kSecAttrAccessGroup:group,
         (__bridge id)kSecAttrSynchronizable:(__bridge id)kSecAttrSynchronizableAny} mutableCopy];
@@ -954,6 +966,7 @@ static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArr
 #ifdef SHADOW_STATE_SUPPORT
     if ([argument isEqual:@"files"]) { mutated = YES; ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@YES}); }
 #endif
+    if ([argument isEqual:@"web"]) count += ClearSafariWebsiteData();
     return count;
 }
 static void CleanupFinalize(NSDictionary *target, NSArray *steps) {
