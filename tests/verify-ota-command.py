@@ -37,7 +37,53 @@ static NSDictionary *RunBounded(NSString *path, NSArray *args, double timeout) {
 }
 '''
 main = r'''
+@interface Reminder : NSObject <OTAFollowUpItem>
+@property(copy) NSString *clientIdentifier;
+@property(copy) NSString *uniqueIdentifier;
+@end
+@implementation Reminder
+@end
+@interface FollowUps : NSObject
+@property(copy) NSArray *items;
+@property NSUInteger clears;
+@property BOOL keepItem;
+@end
+@implementation FollowUps
+- (NSArray *)pendingFollowUpItems:(NSError **)error {
+    if (!_items) *error = [NSError errorWithDomain:@"fixture" code:1 userInfo:nil];
+    return _items;
+}
+- (BOOL)clearPendingFollowUpItemsWithUniqueIdentifiers:(NSArray *)ids error:(NSError **)error {
+    assert([ids isEqual:@[OTAUpdateAvailable]]);
+    _clears++;
+    if (!_keepItem) self.items = [_items subarrayWithRange:NSMakeRange(1, _items.count - 1)];
+    return YES;
+}
+@end
+static void TestReminders(void) {
+    FollowUps *service = [FollowUps new];
+    id<OTAFollowUpController> controller = (id)service;
+    assert(!ClearOTAUpdate(controller) && !service.clears);
+    Reminder *update = [Reminder new], *setup = [Reminder new], *other = [Reminder new];
+    update.clientIdentifier = other.clientIdentifier = OTAClient;
+    update.uniqueIdentifier = OTAUpdateAvailable;
+    other.uniqueIdentifier = @"other-update";
+    setup.clientIdentifier = @"com.apple.purplebuddy";
+    setup.uniqueIdentifier = @"com.apple.purplebuddy.revisitSkippedSteps";
+    service.items = @[update, setup, other];
+    service.keepItem = YES;
+    assert(!ClearOTAUpdate(controller) && service.clears == 1);
+    service.keepItem = NO;
+    assert(ClearOTAUpdate(controller) && service.clears == 2);
+    assert(([service.items isEqual:@[setup, other]]));
+    setup.uniqueIdentifier = OTAUpdateAvailable;
+    assert(ClearOTAUpdate(controller) && service.clears == 2);
+    service.items = @[];
+    assert(ClearOTAUpdate(controller) && service.clears == 2);
+}
+
 int main(int argc, const char **argv) { @autoreleasepool {
+ TestReminders();
  assert(argc == 2); plistPath = @(argv[1]);
  assert([@{@"unrelated.service":@YES} writeToFile:plistPath atomically:YES]);
  assert([DisableUpdates(@"ota")[@"ok"] boolValue] && calls == 4 && mutated);
