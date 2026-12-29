@@ -19,6 +19,8 @@ External adapters first request `capabilities` and require API version 1, format
 | externalActiveFingerprint | empty dictionary | bundle_id, source, available, enabled, locked, current_idfv, fingerprint_config, fingerprint_data |
 | externalBackupOverview | empty dictionary | format=ShadowBackupOverview1, bundle_id, backup_count, phone_count, rv_count, total_size_bytes, latest_backup_at |
 | externalCatalog | empty dictionary | bundle_id, current_idfv, backups |
+| externalQueryCatalog | search/region/offset/limit/dateOrder/businessStatus/orderedFrom/orderedTo/sortBy | bundle_id, current_idfv, backups, total, next_offset, has_more, restore_pending, current_snapshot, recovery_snapshot |
+| externalBackupDetail | idfv | bundle_id, backup (including Fingerprint_Data as NSData) |
 | externalEdit | idfv, metadata containing title/note | edited |
 | backup | optional metadata containing title and/or note | concise snapshot metadata |
 | restore | idfv, saveCurrent | restoration result |
@@ -157,3 +159,28 @@ are `unset`, `listing`, `listed`, `ordered`, `printed`, `shipped`, `awaiting_ins
 `withdrawing`, `completed`, `item_verification`, and `dead`. The result is `{edited: true}`. These local
 SQLite fields appear in indexed queries; they do not alter snapshot manifests,
 the snapshot note, or the snapshot transfer format.
+
+### Indexed list and detail
+
+`externalCatalog` retains its existing full-list response and accepts no query options.
+`externalQueryCatalog` uses the same validated query parameters as Manager, except
+that external callers cannot request `refresh` or an index rebuild. The default
+page size is 100 and the maximum is 200. Search matches title, note and businessNote;
+region matches `Fingerprint_Config.Localization.Region`. Business status `set`
+means any status other than `unset`. Order dates use Unix seconds and a half-open
+range `[orderedFrom, orderedTo)`. `sortBy` accepts `date` or `orderedAt`;
+`dateOrder` accepts `asc` or `desc` (default). Current identity is ordered first
+among matching rows, followed by the requested order and IDFV as a stable tie-breaker.
+`total` counts matching rows, not all backups. Offset pages are live queries;
+changes between calls may shift rows, so clients should restart paging after a mutation.
+
+The paged result includes all non-BLOB SQLite fields and normal availability flags.
+`Fingerprint_Config` is a dictionary; `Fingerprint_Data` is omitted from backups,
+current_snapshot and recovery_snapshot. The latter two are independent of the page
+filters and represented by empty dictionaries when absent in the plist transport.
+`externalBackupDetail` looks up one `(bundleID, idfv)` and returns the same metadata
+plus the saved Fingerprint_Data binary plist as NSData when present. It does not
+read Keychain, apply a fingerprint or restore a snapshot. Both actions read current
+identity from saved settings without resolving installed app containers or starting
+scoped workers. A missing detail returns `snapshot_unavailable`; old helpers are
+rejected through operation capability negotiation.

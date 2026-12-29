@@ -30,6 +30,7 @@ NS_ASSUME_NONNULL_BEGIN
                 idfv:(NSString *)idfv
                error:(NSError **)error;
 - (nullable NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error;
+- (nullable NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv rawData:(BOOL)rawData error:(NSError **)error;
 - (nullable NSDictionary *)backupOverviewForBundle:(NSString *)bundle error:(NSError **)error;
 - (nullable NSDictionary *)queryBundle:(NSString *)bundle
                                  query:(NSDictionary *)query

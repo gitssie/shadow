@@ -8,6 +8,7 @@ and do not require Theos or the `THEOS` environment variable.
 
 | Check | Command |
 | --- | --- |
+| external SQLite catalog projection and BLOB boundaries (macOS Foundation) | `python3 tests/verify-external-catalog.py` |
 | runtime file identity (pure C) | `make -C tests verify-runtime-image-identity` |
 | loaded-image registry (macOS Foundation; skipped on other hosts) | `make -C tests verify-loaded-image-registry` |
 | svc path-rewrite (pure C) | `make -C tests verify-path-rewrite` |

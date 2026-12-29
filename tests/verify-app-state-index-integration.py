@@ -73,6 +73,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
     Check([page[@"items"][0][@"appleRelayEmail"]isEqual:relay]&&[page[@"currentSnapshot"][@"appleRelayEmail"]isEqual:relay],@"index rebuild lost relay email");
     Check([page[@"currentSnapshot"][@"icloudAppleID"]isEqual:firstAppleID],@"index rebuild lost first iCloud Apple ID");
     for(NSString *path in before)Check([before[path]isEqual:[NSData dataWithContentsOfFile:path]],@"index changed original backup bytes");
+    NSDictionary *detail=[store backupDetailBundle:BID idfv:A error:&error];
+    Check(detail && [detail[@"Fingerprint_Data"]isKindOfClass:NSData.class] && [detail[@"idfv"]isEqual:A],@"indexed detail must return the saved fingerprint BLOB");
+    NSDictionary *decoded=[NSPropertyListSerialization propertyListWithData:detail[@"Fingerprint_Data"] options:0 format:NULL error:&error];
+    SHDWAppStateIndex *rawIndex=[[SHDWAppStateIndex alloc]initWithRoot:root ownerUID:geteuid() ownerGID:getegid() error:&error];
+    NSDictionary *rawIndexed=[rawIndex entryForBundle:BID idfv:A rawData:YES error:&error];
+    Check([rawIndexed[@"Fingerprint_Data"]isEqual:detail[@"Fingerprint_Data"]],@"detail must preserve the indexed BLOB bytes exactly");[rawIndex close];
+    Check([decoded[@"VendorIdentifier"]isEqual:A] && payloadReads==6,@"detail decoded wrong fingerprint or reopened an archive");
+    Check(!page[@"items"][0][@"Fingerprint_Data"] && page[@"items"][0][@"Fingerprint_Config"],@"list must retain JSON config and omit the fingerprint BLOB");
+    error=nil;Check(![store backupDetailBundle:BID idfv:@"invalid" error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"invalid_request"],@"invalid detail identity accepted");
+    error=nil;Check(![store backupDetailBundle:BID idfv:@"99999999-9999-4999-8999-999999999999" error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"snapshot_unavailable"],@"missing indexed detail accepted");error=nil;
     NSUInteger warm=payloadReads;NSDictionary *other=[store queryCatalogBundle:secondBundle query:@{} error:&error];Check([other[@"total"]isEqual:@3]&&payloadReads==warm,@"initial migration omitted other applications");
     Check(other[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanFalse,@"legacy manifest deletion lock did not default false");
     page=Page(store,@{@"refresh":@YES});Check(payloadReads==warm,@"normal refresh repeated archive migration");

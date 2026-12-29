@@ -87,6 +87,25 @@ static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *reques
         return [r[@"bundle_id"] isEqual:bundle] && [r[@"format"] isEqual:@"ShadowBackupOverview1"] &&
                ResultCount(r[@"backup_count"]) && ResultCount(r[@"phone_count"]) && ResultCount(r[@"rv_count"]) &&
                ResultCount(r[@"total_size_bytes"]) && [r[@"latest_backup_at"] isKindOfClass:NSString.class];
+    if ([action isEqual:@"externalBackupDetail"]) {
+        NSDictionary *entry=r[@"backup"];
+        return [r[@"bundle_id"] isEqual:bundle] && [entry isKindOfClass:NSDictionary.class] &&
+            [ResultID(entry[@"idfv"]) isEqual:ResultID(request[@"idfv"])] &&
+            (!entry[@"Fingerprint_Data"] || [entry[@"Fingerprint_Data"] isKindOfClass:NSData.class]);
+    }
+    if ([action isEqual:@"externalQueryCatalog"]) {
+        if (![r[@"bundle_id"] isEqual:bundle] || !ValidCatalogItems(r[@"backups"]) ||
+            !([r[@"current_idfv"] isEqual:@""] || ResultID(r[@"current_idfv"])) ||
+            !ResultCount(r[@"total"]) || !ResultCount(r[@"next_offset"]) || !CatalogFlag(r[@"has_more"]) || !CatalogFlag(r[@"restore_pending"])) return NO;
+        for (NSDictionary *entry in r[@"backups"]) if (entry[@"Fingerprint_Data"]) return NO;
+        for (NSString *key in @[@"current_snapshot", @"recovery_snapshot"]) {
+            NSDictionary *entry=r[key]; if (![entry isKindOfClass:NSDictionary.class] || entry[@"Fingerprint_Data"] ||
+                (entry.count && !ResultID(entry[@"idfv"]))) return NO;
+        }
+        NSDictionary *current=r[@"current_snapshot"];
+        if (current.count && ![ResultID(current[@"idfv"]) isEqual:ResultID(r[@"current_idfv"])]) return NO;
+        return YES;
+    }
     if ([action isEqual:@"externalCatalog"] || [action isEqual:@"externalActiveFingerprint"]) {
         if (![r[@"bundle_id"] isEqual:bundle] || !([r[@"current_idfv"] isEqual:@""] || ResultID(r[@"current_idfv"]))) return NO;
         if ([action isEqual:@"externalCatalog"]) return ValidCatalogItems(r[@"backups"]);
@@ -138,15 +157,16 @@ static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *reques
 }
 - (id)invokeAction:(NSString *)action bundleIdentifier:(NSString *)bundleIdentifier request:(NSDictionary *)request progress:(SHDWAppStateClientProgress)progress error:(NSError **)error {
     if (error) *error = nil;
-    BOOL external = [@[@"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership", @"cookieGet", @"cookieSet"] containsObject:action];
-    NSArray *allowed = @[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck", @"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership", @"cookieGet", @"cookieSet"];
+    BOOL external = [@[@"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalQueryCatalog", @"externalBackupDetail", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership", @"cookieGet", @"cookieSet"] containsObject:action];
+    NSArray *allowed = @[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck", @"capabilities", @"externalActiveFingerprint", @"externalBackupOverview", @"externalCatalog", @"externalQueryCatalog", @"externalBackupDetail", @"externalEdit", @"exportState", @"importState", @"externalDelete", @"externalVerify", @"externalClaim", @"externalRelease", @"externalOwnership", @"cookieGet", @"cookieSet"];
     if (![allowed containsObject:action] || ![bundleIdentifier isKindOfClass:NSString.class] || !bundleIdentifier.length ||
         [bundleIdentifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"] invertedSet]].location != NSNotFound ||
         ![request isKindOfClass:NSDictionary.class] || !isfinite(self.timeout) || self.timeout <= 0) {
         if (error) *error = BackupError(2, @"Invalid backup request.", NO); return nil;
     }
-    if([action isEqual:@"queryCatalog"]) {
+    if([action isEqual:@"queryCatalog"] || [action isEqual:@"externalQueryCatalog"]) {
         NSString *reason=SHDWAppStateCatalogQueryError(request);
+        if ([action isEqual:@"externalQueryCatalog"] && request[@"refresh"]) reason=@"Unknown backup query option.";
         if(reason){if(error)*error=BackupError(2,reason,NO);return nil;}
     }
     if ([action isEqual:@"editBusiness"]) {
@@ -156,6 +176,10 @@ static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *reques
         if (![[NSUUID alloc] initWithUUIDString:[request[@"idfv"] isKindOfClass:NSString.class] ? request[@"idfv"] : @""])
             reason = @"Invalid snapshot identity.";
         if (reason) { if (error) *error = BackupError(2, reason, NO); return nil; }
+    }
+    if ([action isEqual:@"externalBackupDetail"] && (request.count != 1 ||
+        ![[NSUUID alloc] initWithUUIDString:[request[@"idfv"] isKindOfClass:NSString.class] ? request[@"idfv"] : @""])) {
+        if (error) *error = BackupError(2, @"Invalid backup identity.", NO); return nil;
     }
     NSUInteger frameLimit = external ? 130 * 1024 * 1024 : MaximumFrame;
     BOOL useInput = [@[@"importState", @"cookieGet", @"cookieSet"] containsObject:action];

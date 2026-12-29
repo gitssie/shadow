@@ -64,6 +64,13 @@ else:
     if action == "editBusiness":
         assert request == {"idfv":"11111111-2222-3333-4444-555555555555", "business":{"businessStatus":"ordered", "businessNote":"Separate business note", "orderedAt":1796364000.5}}
         result = {"edited": True}
+    if action == "externalQueryCatalog":
+        item = {"idfv":"11111111-2222-3333-4444-555555555555", "title":"saved", "note":"", "size":42}
+        if request.get("search") == "badblob": item["Fingerprint_Data"] = b"unexpected"
+        result = dict(bundle_id=sys.argv[2], current_idfv=item["idfv"], backups=[item], total=1, next_offset=1, has_more=False,
+                      restore_pending=False, current_snapshot={}, recovery_snapshot={})
+    if action == "externalBackupDetail":
+        result = {"bundle_id":sys.argv[2], "backup":{"idfv":request["idfv"], "Fingerprint_Data":b"binary-plist"}}
     if action == "queryCatalog":
         assert request == {"search":"Été", "region":"FR", "offset":2, "limit":2, "refresh":True}
         item = {"idfv":"11111111-2222-3333-4444-555555555555", "title":"Été", "note":"voyage", "date":datetime.datetime(2026,1,2), "size":4096, "owner":"phone", "status":"backed_up", "Fingerprint_Config":{"Localization":{"Region":"FR"}}}
@@ -106,6 +113,12 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(value && !error && [value[@"stdin"]boolValue] && progress==1,@"large binary stdin request");
     value=[client invokeAction:@"exportState" bundleIdentifier:@"local.fixture.app" request:@{@"mode":@"large"} progress:nil error:&error];
     Check(value && !error && [value[@"data"]length]==7*1024*1024,@"external response exceeds old frame limit");
+    value=[client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"offset":@0,@"limit":@1} progress:nil error:&error];
+    Check(value && [value[@"total"]isEqual:@1] && !value[@"backups"][0][@"Fingerprint_Data"],@"external page must validate pagination and omit BLOBs");
+    Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"search":@"badblob"} progress:nil error:&error],@"external page accepted a BLOB");
+    Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"refresh":@YES} progress:nil error:&error],@"external page accepted index rebuild option");
+    value=[client invokeAction:@"externalBackupDetail" bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555"} progress:nil error:&error];
+    Check([value[@"backup"][@"Fingerprint_Data"]isKindOfClass:NSData.class],@"external detail must preserve binary fields over plist transport");
     for(NSString *action in @[@"externalClaim",@"externalRelease",@"externalOwnership",@"backupAndReset",@"discardAndReset",@"cookieGet",@"cookieSet"])
         Check([client invokeAction:action bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555"} progress:nil error:&error]!=nil,@"ownership action rejected by shared SDK");
     for (NSString *action in @[@"backup", @"restore", @"externalDelete", @"backupAndReset", @"discardAndReset"]) {

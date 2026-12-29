@@ -211,6 +211,7 @@ verify-directory-exchange:
 
 verify-backups: verify-app-state
 	python3 verify-app-state-client.py
+	python3 verify-external-catalog.py
 	python3 verify-backup-service.py
 	python3 verify-backup-query-request.py
 	python3 verify-backup-pagination.py

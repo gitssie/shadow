@@ -361,7 +361,7 @@ static NSDictionary *StateErrorTerminal(NSError *error) {
     return value;
 }
 #import "StateFingerprintQuery.inc"
-static BOOL StateExternalAction(NSString *action) { return [@[@"capabilities",@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalEdit",@"exportState",@"importState",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"] containsObject:action]; }
+static BOOL StateExternalAction(NSString *action) { return [@[@"capabilities",@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalQueryCatalog",@"externalBackupDetail",@"externalEdit",@"exportState",@"importState",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"] containsObject:action]; }
 static NSDictionary *StateSavedAction(SHDWAppStateStore *store,NSString *bundle,NSString *action,NSDictionary *request,NSError **error) {
     if([action isEqual:@"externalClaim"])return [store claimBundle:bundle idfv:request[@"idfv"] error:error];
     if([action isEqual:@"externalRelease"])return [store releaseBundle:bundle idfv:request[@"idfv"] error:error];
@@ -369,7 +369,24 @@ static NSDictionary *StateSavedAction(SHDWAppStateStore *store,NSString *bundle,
     if([action isEqual:@"externalDelete"])return [store deleteBundle:bundle idfv:request[@"idfv"] error:error]?@{@"deleted":@YES,@"idfv":[[NSUUID alloc]initWithUUIDString:request[@"idfv"]].UUIDString}:nil;
     return [store recheckBundle:bundle idfv:request[@"idfv"] error:error]?@{@"verified":@YES}:nil;
 }
+static NSDictionary *StateExternalPage(NSDictionary *page, NSString *bundle) {
+    NSMutableArray *items = [NSMutableArray new];
+    for (NSDictionary *value in page[@"items"]) {
+        NSMutableDictionary *item = [value mutableCopy]; [item removeObjectForKey:@"Fingerprint_Data"]; [items addObject:item];
+    }
+    NSMutableDictionary *result = [@{@"bundle_id":bundle, @"current_idfv":page[@"currentIDFV"] ?: @"", @"backups":items,
+        @"total":page[@"total"] ?: @0, @"next_offset":page[@"nextOffset"] ?: @0, @"has_more":page[@"hasMore"] ?: @NO,
+        @"restore_pending":page[@"restorePending"] ?: @NO} mutableCopy];
+    for (NSString *key in @[@"currentSnapshot", @"recoverySnapshot"]) {
+        NSMutableDictionary *item = [page[key] mutableCopy] ?: [NSMutableDictionary new]; [item removeObjectForKey:@"Fingerprint_Data"];
+        result[[key isEqual:@"currentSnapshot"] ? @"current_snapshot" : @"recovery_snapshot"] = item;
+    }
+    return result;
+}
 static NSArray<NSString *> *StateExternalKeys(NSString *action) {
+    if ([action isEqual:@"externalBackupDetail"]) return @[@"idfv"];
+    if ([action isEqual:@"externalQueryCatalog"]) { NSMutableArray *keys=[SHDWAppStateCatalogQueryKeys() mutableCopy]; [keys removeObject:@"refresh"]; return keys; }
+
     if ([action isEqual:@"exportState"]) return @[@"idfv", @"part", @"stateSHA", @"requester"];
     if ([action isEqual:@"importState"]) return @[@"idfv", @"manifest", @"state", @"expectedManifestSHA", @"requester"];
     if ([action isEqual:@"externalEdit"]) return @[@"idfv", @"metadata", @"requester"];
@@ -396,8 +413,10 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
     NSArray *allowed = StateExternalKeys(action);
     for (id key in request) Require([allowed containsObject:key], @"Unknown external application state option");
     if (request[@"requester"]) Require([@[@"phone", @"rv"] containsObject:request[@"requester"]], @"Invalid backup requester");
+    if ([action isEqual:@"externalQueryCatalog"]) Require([SHDWAppStateStore validateCatalogQuery:request error:NULL], @"Invalid backup query.");
+    if ([action isEqual:@"externalBackupDetail"]) Require([[NSUUID alloc] initWithUUIDString:[request[@"idfv"] isKindOfClass:NSString.class] ? request[@"idfv"] : @""] != nil, @"Invalid backup identity.");
     NSError *error=nil;id result=nil;
-    if([action isEqual:@"capabilities"])result=@{@"apiVersion":@1,@"format":@"ShadowAppState2",@"operations":@[@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalEdit",@"exportState",@"importState",@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"]};
+    if([action isEqual:@"capabilities"])result=@{@"apiVersion":@1,@"format":@"ShadowAppState2",@"operations":@[@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalQueryCatalog",@"externalBackupDetail",@"externalEdit",@"exportState",@"importState",@"backup",@"backupAndReset",@"discardAndReset",@"restore",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"]};
     else if([action isEqual:@"externalActiveFingerprint"]) {
         stateFailureCode=@"permission_denied";Require(geteuid()==0,@"Cannot enter fingerprint settings context");
         stateFailureCode=@"operation_failed";int lock=SessionLockForAccess(identifier,NO);
@@ -405,7 +424,7 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
     }
     else {
         stateFailureCode=@"permission_denied";Require(geteuid()==0,@"Cannot enter backup storage context");
-        BOOL reading = [@[@"externalBackupOverview", @"externalCatalog", @"exportState",
+        BOOL reading = [@[@"externalBackupOverview", @"externalCatalog", @"externalQueryCatalog", @"externalBackupDetail", @"exportState",
                           @"externalVerify", @"externalOwnership"] containsObject:action];
         stateFailureCode = @"operation_failed";
         int lock = SessionLockForAccess(identifier, !reading);
@@ -413,6 +432,7 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
             NativeStateBackend *backend=[NativeStateBackend new];
             struct stat storageInfo;BOOL missing=reading&&lstat(StateStorage.fileSystemRepresentation,&storageInfo)&&errno==ENOENT;
             SHDWAppStateStore *store=missing?nil:[[SHDWAppStateStore alloc]initWithRoot:StateStorage ownerUID:501 ownerGID:501 backend:backend readOnly:reading error:&error];
+            if (missing && [action isEqual:@"externalQueryCatalog"]) result=StateExternalPage(@{@"currentIDFV":StateReadExternalIdentity(identifier)}, identifier);
             if(missing&&[action isEqual:@"externalBackupOverview"])result=@{@"format":@"ShadowBackupOverview1",@"bundle_id":identifier,@"backup_count":@0,@"phone_count":@0,@"rv_count":@0,@"total_size_bytes":@0,@"latest_backup_at":@""};
             if(missing&&[action isEqual:@"externalCatalog"])result=@{@"bundle_id":identifier,@"current_idfv":StateReadExternalIdentity(identifier),@"backups":@[]};
             if(missing&&!result)error=[NSError errorWithDomain:SHDWAppStateErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey:@"Snapshot is unavailable.",@"errorCode":@"snapshot_unavailable"}];
@@ -420,7 +440,17 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
                 store.requester=request[@"requester"]?:@"phone";
                 store.currentIdentityProvider=^NSString *(NSString *bundle){return StateReadExternalIdentity(bundle);};
                 if([action isEqual:@"externalVerify"])store.progressHandler=StateProgressHandler(^(NSDictionary *frame){StateOutput(frame);});
-                if([action isEqual:@"externalBackupOverview"])result=[store backupOverviewBundle:identifier error:&error];
+                if ([action isEqual:@"externalQueryCatalog"]) {
+                    NSString *current=StateReadExternalIdentity(identifier);
+                    store.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return current;};
+                    NSDictionary *page=[store queryCatalogBundle:identifier query:request error:&error];
+                    if (page) result=StateExternalPage(page,identifier);
+                } else if ([action isEqual:@"externalBackupDetail"]) {
+                    NSString *current=StateReadExternalIdentity(identifier);
+                    store.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return current;};
+                    NSDictionary *entry=[store backupDetailBundle:identifier idfv:request[@"idfv"] error:&error];
+                    if (entry) result=@{@"bundle_id":identifier,@"backup":entry};
+                } else if([action isEqual:@"externalBackupOverview"])result=[store backupOverviewBundle:identifier error:&error];
                 else if ([@[@"cookieGet", @"cookieSet"] containsObject:action]) {
                     if ([action isEqual:@"cookieSet"] && ![request[@"setCookies"] isKindOfClass:NSArray.class]) {
                         error = [NSError errorWithDomain:SHDWAppStateErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey:@"Expected Set-Cookie headers.", @"errorCode":@"invalid_request"}];
@@ -428,8 +458,10 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
                         setCookies:[action isEqual:@"cookieSet"] ? request[@"setCookies"] : nil error:&error];
                 }
                 else if([action isEqual:@"externalCatalog"]){
-                    NSString *current=StateReadExternalIdentity(identifier);
-                    NSArray *catalog=[store catalogBundle:identifier error:&error];if(catalog)result=@{@"bundle_id":identifier,@"current_idfv":current,@"backups":StateConciseCatalog(catalog)};
+                    NSString *current = StateReadExternalIdentity(identifier);
+                    store.currentIdentityProvider = ^NSString *(NSString *bundle) { (void)bundle; return current; };
+                    NSArray *catalog = [store catalogBundle:identifier error:&error];
+                    if (catalog) result = @{@"bundle_id":identifier, @"current_idfv":current, @"backups":StateConciseCatalog(catalog)};
                 }else if([action isEqual:@"exportState"])result=[store exportBundle:identifier idfv:request[@"idfv"] part:request[@"part"] expectedStateSHA:request[@"stateSHA"] error:&error];
                 else if([action isEqual:@"importState"]){if([store importBundle:identifier idfv:request[@"idfv"] manifest:request[@"manifest"] state:request[@"state"] expectedManifestSHA:request[@"expectedManifestSHA"] error:&error])result=@{@"imported":@YES};}
                 else if([@[@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"]containsObject:action])result=StateSavedAction(store,identifier,action,request,&error);

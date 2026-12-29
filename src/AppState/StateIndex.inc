@@ -439,3 +439,37 @@ static NSMutableDictionary *IndexEntryFromManifest(NSDictionary *manifest) {
     [directory releaseLock];
   }
 }
+
+- (NSDictionary *)backupDetailBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error {
+  if (error) *error = nil;
+  NSString *identity = UUIDValue(idfv);
+  if (!BundleValue(bundleID) || !identity || ![self checkRoot:error]) {
+    if (error && !*error) FailCode(error, @"invalid_request", @"Invalid backup identity.");
+    return nil;
+  }
+  SHDWAppStateIndex *index = [[SHDWAppStateIndex alloc] initWithRoot:self.root ownerUID:self.ownerUID ownerGID:self.ownerGID error:error];
+  SHDWStateDirectory *directory = nil;
+  @try {
+    if (!index || ![self migrateIndex:index error:error]) return nil;
+    BOOL missing = NO;
+    directory = [self directory:bundleID create:NO exclusive:NO missing:&missing error:error];
+    if (!directory) {
+      if (missing) FailCode(error, @"snapshot_unavailable", @"Snapshot is unavailable.");
+      return nil;
+    }
+    NSDictionary *pending = [self pending:directory error:error];
+    if (!pending) return nil;
+    NSDictionary *entry = [index entryForBundle:bundleID idfv:identity rawData:YES error:error];
+    if (!entry.count) {
+      if (error && !*error) FailCode(error, @"snapshot_unavailable", @"Snapshot is unavailable.");
+      return nil;
+    }
+    NSString *current = self.currentIdentityProvider ? UUIDValue(self.currentIdentityProvider(bundleID)) : nil;
+    NSMutableDictionary *result = [[self decorateIndexEntry:entry pending:pending current:current directory:directory] mutableCopy];
+    if (entry[@"Fingerprint_Data"]) result[@"Fingerprint_Data"] = entry[@"Fingerprint_Data"];
+    return [self checkDirectory:directory error:error] ? result : nil;
+  } @finally {
+    [directory releaseLock];
+    [index close];
+  }
+}

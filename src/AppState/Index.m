@@ -627,6 +627,9 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     return entry;
 }
 - (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error {
+    return [self entryForBundle:bundle idfv:idfv rawData:NO error:error];
+}
+- (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv rawData:(BOOL)rawData error:(NSError **)error {
     sqlite3_stmt *s = [self prepare:[NSString stringWithFormat:
                                      @"SELECT %@ FROM backup_entries WHERE bundleID=? AND idfv=?", IndexColumns]
                              values:@[ bundle, idfv ]
@@ -634,7 +637,9 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     if (!s)
         return nil;
     int result = sqlite3_step(s);
-    NSDictionary *entry = result == SQLITE_ROW ? [self readEntry:s includeData:YES] : @{};
+    NSMutableDictionary *entry = result == SQLITE_ROW ? [[self readEntry:s includeData:!rawData] mutableCopy] : [NSMutableDictionary new];
+    if (result == SQLITE_ROW && rawData && sqlite3_column_type(s, 10) != SQLITE_NULL)
+        entry[@"Fingerprint_Data"] = [NSData dataWithBytes:sqlite3_column_blob(s, 10) length:sqlite3_column_bytes(s, 10)];
     sqlite3_finalize(s);
     if (result != SQLITE_ROW && result != SQLITE_DONE) {
         IndexError(error, @"Cannot read indexed backup.");
@@ -721,7 +726,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     BOOL orderBySale = [query[@"sortBy"] isEqual:@"orderedAt"];
     NSString *sql = [NSString stringWithFormat:
         @"SELECT %@ FROM backup_entries%@ ORDER BY (idfv=?) DESC,%@%@ %@,idfv ASC LIMIT ? OFFSET ?",
-        IndexColumns, where, orderBySale ? @"(orderedAt IS NULL) ASC," : @"",
+        [IndexColumns stringByReplacingOccurrencesOfString:@"Fingerprint_Data," withString:@"NULL AS Fingerprint_Data,"], where, orderBySale ? @"(orderedAt IS NULL) ASC," : @"",
         orderBySale ? @"orderedAt" : @"date", [query[@"dateOrder"] isEqual:@"asc"] ? @"ASC" : @"DESC"];
     [values addObjectsFromArray:@[ idfv ?: @"", @(limit), @(offset) ]];
     sqlite3_stmt *s = [self prepare:sql values:values error:error];
