@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run deletion-lock cases against production Core/Archive and shared FakeBackend."""
+"""Run business-status deletion rules and legacy field compatibility against the store."""
 import importlib.util
 from pathlib import Path
 
@@ -14,43 +14,32 @@ static void DeleteLockTests(NSString *base) {
     SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];
     Check(store&&[store backupBundle:BID metadata:nil error:&error],@"initial backup");
     NSString *path=SnapshotPath(root,A,@"manifest.plist");
-    NSDictionary *old=[NSDictionary dictionaryWithContentsOfFile:path];
     NSString *d=Digest(SnapshotPath(root,A,@"data.tar.zst")),*s=Digest(SnapshotPath(root,A,@"state.tar.zst"));
-    Check([store setDeleteLockedBundle:BID idfv:A locked:YES error:&error],@"lock backup");
-    NSDictionary *locked=[NSDictionary dictionaryWithContentsOfFile:path];
-    NSMutableDictionary *unchanged=[locked mutableCopy];[unchanged removeObjectForKey:@"deleteLocked"];
-    Check([unchanged isEqual:old],@"lock changed other metadata");
-    NSDictionary *before=Tree(root);
-    Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"backup_locked"],@"locked backup deleted");
-    Check([before isEqual:Tree(root)],@"failed deletion changed source");
-    Check([store editBundle:BID idfv:A metadata:@{@"title":@"locked title",@"note":@""} error:&error],@"locked edit failed");
-    Check([d isEqual:Digest(SnapshotPath(root,A,@"data.tar.zst"))]&&[s isEqual:Digest(SnapshotPath(root,A,@"state.tar.zst"))],@"metadata changed archives");
-    Check([store backupBundle:BID metadata:nil error:&error]!=nil,@"locked update failed");
-    Check([[NSDictionary dictionaryWithContentsOfFile:path][@"deleteLocked"]boolValue],@"update dropped lock");
-    backend.fingerprint=FP(B,@"other",YES);
-    Check([store claimBundle:BID idfv:A error:&error]!=nil,@"locked claim failed");store.requester=@"rv";
-    Check(![store setDeleteLockedBundle:BID idfv:A locked:NO error:&error],@"RV toggled lock");
-    Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"backup_locked"],@"RV deleted locked backup");
-    NSDictionary *exported=[store exportBundle:BID idfv:A part:@"manifest" expectedStateSHA:nil error:&error];
-    NSDictionary *state=[store exportBundle:BID idfv:A part:@"state" expectedStateSHA:exported[@"stateSHA"] error:&error];
-    NSMutableDictionary *forged=[[NSPropertyListSerialization propertyListWithData:exported[@"data"] options:NSPropertyListMutableContainers format:NULL error:NULL]mutableCopy];[forged removeObjectForKey:@"deleteLocked"];
-    NSData *bytes=[NSPropertyListSerialization dataWithPropertyList:forged format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
-    Check(![store importBundle:BID idfv:A manifest:bytes state:state[@"data"] expectedManifestSHA:exported[@"manifestSHA"] error:&error],@"import removed lock");
-    Check([store releaseBundle:BID idfv:A error:&error]!=nil,@"locked release failed");store.requester=nil;
-    Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,@"locked restore failed");
-    NSDictionary *valid=[NSDictionary dictionaryWithContentsOfFile:path];
-    for (id bad in @[@1,@"YES"]) {
-        NSMutableDictionary *damaged=[valid mutableCopy];damaged[@"deleteLocked"]=bad;
-        Check([damaged writeToFile:path atomically:YES],@"malformed lock fixture");
-        NSData *damagedBytes=[NSData dataWithContentsOfFile:path];
-        Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"invalid_archive"],@"invalid lock allowed deletion");
-        Check([damagedBytes isEqual:[NSData dataWithContentsOfFile:path]],@"invalid lock deletion changed manifest");
+    Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"backup_not_dead"],@"legacy unset business status allowed deletion");
+    for (NSNumber *legacyLock in @[@NO,@YES]) {
+        Check([store setDeleteLockedBundle:BID idfv:A locked:legacyLock.boolValue error:&error],@"retain legacy field API");
+        for (NSString *status in @[@"unset",@"listing",@"listed",@"ordered",@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"item_verification"]) {
+            Check([store editBusinessBundle:BID idfv:A business:@{@"businessStatus":status,@"businessNote":@""} error:&error],@"set non-deletable business status");
+            NSData *manifest=[NSData dataWithContentsOfFile:path];
+            Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"backup_not_dead"],@"non-dead backup deleted");
+            Check([manifest isEqual:[NSData dataWithContentsOfFile:path]]&&[d isEqual:Digest(SnapshotPath(root,A,@"data.tar.zst"))]&&[s isEqual:Digest(SnapshotPath(root,A,@"state.tar.zst"))],@"rejected deletion changed backup files");
+        }
     }
-    Check([valid writeToFile:path atomically:YES],@"restore valid lock");
-    Check([store setDeleteLockedBundle:BID idfv:A locked:NO error:&error],@"unlock failed");
-    Check([store deleteBundle:BID idfv:A error:&error],@"unlocked delete failed");
-    puts("backup deletion lock: metadata, update, restore, ownership, import and deletion passed");
+    Check([store editBusinessBundle:BID idfv:A business:@{@"businessStatus":@"dead",@"businessNote":@""} error:&error],@"mark dead");
+    backend.fingerprint=FP(B,@"other",YES);
+    Check([store claimBundle:BID idfv:A error:&error]!=nil,@"claim backup");
+    Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"ownership_conflict"],@"dead status bypassed ownership");
+    store.requester=@"rv";
+    Check([store editBusinessBundle:BID idfv:A business:@{@"businessStatus":@"ordered",@"businessNote":@""} error:&error],@"change status after details were read");
+    Check(![store deleteBundle:BID idfv:A error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"backup_not_dead"],@"external deletion trusted stale dead status");
+    Check([store releaseBundle:BID idfv:A error:&error]!=nil,@"release backup");store.requester=nil;
+    Check([store editBusinessBundle:BID idfv:A business:@{@"businessStatus":@"dead",@"businessNote":@""} error:&error],@"mark dead again");
+    Check([[NSDictionary dictionaryWithContentsOfFile:path][@"deleteLocked"]boolValue],@"legacy field was discarded");
+    Check([store deleteBundle:BID idfv:A error:&error],@"dead backup with legacy lock could not be deleted");
+    Check(![NSFileManager.defaultManager fileExistsAtPath:path],@"deleted backup remained published");
+    puts("backup deletion: only dead business status, ignored legacy lock, current database state, ownership and immutable rejected sources passed");
 }
+
 '''
 start = fixture.HARNESS.index("int main(int argc,const char *argv[])")
 fixture.HARNESS = "#pragma clang diagnostic ignored \"-Wunused-function\"\n" + fixture.HARNESS[:start] + CASES + r'''

@@ -463,8 +463,7 @@ static NSDictionary *SHDWConfigurationNativeLocalization(void) {
   normalized[@"Network"] = normalizedNetwork;
   normalized[@"Localization"] = localization;
   normalized[@"GPS"] = gps ?: @{@"Enabled":@NO};
-  return [NSPropertyListSerialization propertyListWithData:
-    [NSPropertyListSerialization dataWithPropertyList:normalized format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil]
-    options:NSPropertyListImmutable format:NULL error:nil];
+  return CFBridgingRelease(CFPropertyListCreateDeepCopy(
+      kCFAllocatorDefault, (__bridge CFPropertyListRef)normalized, kCFPropertyListImmutable));
 }
 @end

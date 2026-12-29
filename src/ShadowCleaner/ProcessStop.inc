@@ -260,6 +260,8 @@ static BOOL TargetStopped(NSDictionary *target) { return TargetProcesses(target)
 static NSDictionary *StopAndSettle(NSDictionary *target, double quietDuration, void (^checkAuthority)(void)) {
     if (checkAuthority) checkAuthority();
     NSMutableDictionary *tracked = [TargetProcesses(target) mutableCopy];
+    if (!tracked.count)
+        return @{@"applicationProcesses":@0, @"webKitProcesses":@0, @"waitSeconds":@0};
     NSUInteger apps = 0, web = 0;
     NSMutableSet *signalled = [NSMutableSet new];
     for (NSNumber *pid in tracked) {

@@ -5,7 +5,7 @@
 static NSString *const SHDWBackupStatusBackingUp = @"backing_up";
 static NSString *const SHDWBackupStatusBackedUp = @"backed_up";
 static NSString *const SHDWBackupStatusResetting = @"resetting";
-static NSString *const SHDWBackupStatusResetCompleted = @"reset_completed";
+static NSString *const SHDWBackupStatusResetCompleted = @"backed_up";
 static NSString *const SHDWBackupStatusRestoring = @"restoring";
 static NSString *const SHDWBackupStatusIdentityPending = @"identity-pending";
 static NSString *const SHDWBackupStatusIdentityCommitted = @"identity-committed";

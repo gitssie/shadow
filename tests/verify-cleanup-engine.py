@@ -259,6 +259,8 @@ int main(int argc, const char *argv[]) {
         int protectedRoot = open(root.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
         Require(protectedRoot >= 0, @"open protected fixture");
         Require(!RemoveAt(protectedRoot, ".") && !RemoveAt(protectedRoot, "..") && !RemoveAt(protectedRoot, "../outside") && !RemoveAt(protectedRoot, ""), @"unsafe deletion component accepted");
+        mutated = NO;
+        Require(RemoveAt(protectedRoot, "already-absent") && !mutated, @"missing file treated as failure or mutation");
         close(protectedRoot);
         Require([NSFileManager.defaultManager fileExistsAtPath:outside], @"protected sibling deleted");
         Require(!BundleIdentifier(@"..") && !BundleIdentifier(@".") && !BundleIdentifier(@"example..app") && !BundleIdentifier(@"example.app.") && BundleIdentifier(@"local.sdkprobe.app"), @"bundle identifier validation");

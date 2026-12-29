@@ -28,7 +28,7 @@ int main(void) { @autoreleasepool {
  NSMutableDictionary *snapshot=[@{@"title":@"Saved name",@"note":@"Saved note: a complete multiline description which must remain available in full without ellipsis, including every trailing character.\nSecond line: preserved end.",@"version":@"1.2.3",@"build":@"99",@"date":[NSDate dateWithTimeIntervalSince1970:0],@"idfv":@"ABCDEF12-3456-7890-ABCD-1234567890AB",@"digest":@"saved-digest",@"owner":@"rv",@"size":@1024,@"status":@"backed_up",@"Fingerprint_Config":config} mutableCopy];
  NSDictionary *before=[NSPropertyListSerialization propertyListWithData:[NSPropertyListSerialization dataWithPropertyList:snapshot format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL] options:0 format:NULL error:NULL];
  NSArray *fields=SHDWBackupDetailFields(snapshot, nil);
- NSArray *labels=@[@"Name",@"iOS",@"Region",@"Time zone",@"Language",@"Network",@"Receipt interception",@"Advertising tracking",@"TLS fingerprint",@"Backup size",@"Backup date",@"Note"];
+ NSArray *labels=@[@"Name",@"iOS",@"Region",@"Time zone",@"Language",@"Network",@"Network privacy",@"Receipt interception",@"Advertising tracking",@"TLS fingerprint",@"Backup size",@"Backup date",@"Note"];
  assert([[fields valueForKey:@"label"] isEqual:labels]);
  for (NSDictionary *field in fields) {
   BOOL isNote = [field[@"label"] isEqual:@"Note"];
@@ -51,6 +51,16 @@ int main(void) { @autoreleasepool {
  assert([value(fields,@"TLS fingerprint") isEqual:@"Disabled"]);
  assert([value(fields,@"iOS") isEqual:@"unknown-profile"]);
  assert([snapshot isEqual:before]);
+ assert([value(fields,@"Network privacy") isEqual:@"Disabled"]);
+ config[@"Network"]=@{@"Privacy":@YES};
+ assert([value(SHDWBackupDetailFields(snapshot,nil),@"Network privacy") isEqual:@"Enabled"]);
+ config[@"Network"]=@{@"Privacy":@NO};
+ assert([value(SHDWBackupDetailFields(snapshot,nil),@"Network privacy") isEqual:@"Disabled"]);
+ snapshot[@"activeWithoutBackup"]=@YES;
+ assert([value(SHDWBackupDetailFields(snapshot,nil),@"Backup size") isEqual:[NSByteCountFormatter stringFromByteCount:1024 countStyle:NSByteCountFormatterCountStyleFile]]);
+ [snapshot removeObjectForKey:@"activeWithoutBackup"];
+ assert([value(SHDWBackupDetailFields(snapshot,nil),@"Backup size") isEqual:[NSByteCountFormatter stringFromByteCount:1024 countStyle:NSByteCountFormatterCountStyleFile]]);
+
  config[@"System"]=@{@"Mode":@"profile",@"ProfileID":@"iphone14-5_ios18.4_22E240"};
  assert([value(SHDWBackupDetailFields(snapshot, nil),@"iOS") isEqual:@"18.4"]);
  config[@"Localization"]=@{@"Region":@"native",@"Language":@"native",@"TimeZone":@"native"};
@@ -65,6 +75,7 @@ int main(void) { @autoreleasepool {
  snapshot[@"unavailable"]=@YES; snapshot[@"error"]=@"broken archive";
  fields=SHDWBackupDetailFields(snapshot, nil);
  assert([value(fields,@"TLS fingerprint") isEqual:@"Not set"]);
+ assert([value(fields,@"Network privacy") isEqual:@"Not set"]);
  assert([value(fields,@"Advertising tracking") isEqual:@"Not set"]);
  assert([value(fields,@"Error") isEqual:@"broken archive"]);
  assert([fields.lastObject[@"label"] isEqual:@"Note"]);
@@ -175,7 +186,7 @@ static UIEdgeInsets UIEdgeInsetsMake(double top, double left, double bottom, dou
 - (void)toggleDetails;
 @end
 @implementation ToggleFixture
-- (UIStackView *)detailContent { assert(SHDWBackupDetailFields(self.snapshot, self.currentIDFV).count==11); self.sectionBuilds++; return [UIStackView new]; }
+- (UIStackView *)detailContent { assert(SHDWBackupDetailFields(self.snapshot, self.currentIDFV).count==12); self.sectionBuilds++; return [UIStackView new]; }
 - (void)requestSheetLayout { self.layoutRequests++; }
 ''' + toggle + r'''
 @end
@@ -207,7 +218,7 @@ static void verifyToggle(void) {
  assert([fixture.sheetTitle isEqual:@"Backup details"]);
 }
 '''
-detail_content = actions[actions.index("- (UIStackView *)detailContent {"):actions.index("- (void)updateDeleteLock {")]
+detail_content = actions[actions.index("- (UIStackView *)detailContent {"):actions.index("- (void)toggleDetails {")]
 doubles += r'''
 @interface ContentFixture : NSObject
 @property(strong) NSDictionary *snapshot;
@@ -229,7 +240,7 @@ static void verifyDetailContent(void) {
   NSArray *fields=SHDWBackupDetailFields(snapshot,nil);
   UIStackView *content=[fixture detailContent];
   assert(content.axis==UILayoutConstraintAxisVertical);
-  assert(content.arrangedSubviews.count==8);
+  assert(content.arrangedSubviews.count==(includeError.boolValue?9:8));
   assert(content.subviews.count==content.arrangedSubviews.count);
   NSMutableArray *rendered=[NSMutableArray new];
   NSUInteger placeholders=0, fullWidthFields=0;
@@ -245,7 +256,7 @@ static void verifyDetailContent(void) {
    assert(row.arrangedSubviews.count==2);
    for (UIView *fieldView in row.arrangedSubviews) {
     if (fieldView.field) [rendered addObject:fieldView.field];
-    else { placeholders++; assert(index==5); }
+    else { placeholders++; assert(index==content.arrangedSubviews.count-3); }
    }
   }
   UIView *noteView=content.arrangedSubviews.lastObject;
@@ -260,7 +271,7 @@ static void verifyDetailContent(void) {
   assert([fields[fields.count-3][@"label"] isEqual:@"Backup size"]);
   assert([fields[fields.count-2][@"label"] isEqual:@"Backup date"]);
   assert([rendered isEqual:fields]);
-  assert(placeholders==(includeError.boolValue?0:1));
+  assert(placeholders==(includeError.boolValue?1:0));
  }
 }
 '''

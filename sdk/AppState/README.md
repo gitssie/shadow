@@ -2,7 +2,8 @@
 
 This Foundation-only SDK invokes the installed Shadow helper on demand. It does
 not start a daemon or access backup files. Shadow Manager and external adapters
-compile `SHDWAppStateClient.m`; all storage rules remain in Shadow AppState.
+compile `SHDWAppStateClient.m` with the headers and `.inc` file in this directory.
+The Manager also uses this transport for cleanup. Storage rules remain in Shadow AppState.
 
 Call `invokeAction:bundleIdentifier:request:progress:error:` on a worker queue.
 Progress executes on that queue. UI callers dispatch progress/completion to their

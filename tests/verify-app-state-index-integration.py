@@ -103,6 +103,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     page=Page(store,@{@"search":@"tail"});Check([page[@"total"]isEqual:@1],@"search truncated metadata at embedded NUL");
     current=C;backend.fingerprint=IndexedFP(C,@"FR");Check([store claimBundle:BID idfv:A error:&error]!=nil,error.localizedDescription);page=Page(store,@{@"search":@"renamed"});Check([page[@"items"][0][@"owner"]isEqual:@"rv"],@"claim did not update owner index");Check([store releaseBundle:BID idfv:A error:&error]!=nil,error.localizedDescription);
     current=B;backend.fingerprint=IndexedFP(B,@"GB");Reset(backend);Check([store restoreBundle:BID idfv:A saveCurrent:YES error:&error]!=nil,error.localizedDescription);current=A;page=Page(store,@{});Check([page[@"currentSnapshot"][@"status"]isEqual:SHDWBackupStatusRestored],@"restore completion status not persisted");
+    Check([store editBusinessBundle:BID idfv:B business:@{@"businessStatus":@"dead",@"businessNote":@""} error:&error],error.localizedDescription);
     Check([store deleteBundle:BID idfv:B error:&error],error.localizedDescription);page=Page(store,@{});Check([page[@"total"]isEqual:@2],@"delete not removed from index");
     NSString *state=SnapshotPath(root,C,@"state.tar.zst"),*held=[state stringByAppendingString:@".held"];Check(!rename(state.fileSystemRepresentation,held.fileSystemRepresentation),@"temporarily remove source archive");page=Page(store,@{@"refresh":@YES,@"search":@"Paris second"});Check([page[@"items"][0][@"unavailable"]boolValue],@"refresh concealed missing source archive");Check(!rename(held.fileSystemRepresentation,state.fileSystemRepresentation),@"restore source archive");
     page=Page(store,@{@"refresh":@YES});Check([page[@"total"]isEqual:@2],@"refresh lost valid backup");current=@"44444444-4444-4444-8444-444444444444";page=Page(store,@{});Check([page[@"currentIDFV"]isEqual:current]&&![page[@"currentSnapshot"]count],@"unbacked current IDFV missing or presented as a saved backup");
@@ -119,7 +120,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     warm=payloadReads;page=Page(store,@{@"refresh":@YES});Check(payloadReads==warm,@"repaired database repeated archive migration");
     backend.fingerprint=IndexedFP(A,@"FR");current=A;Reset(backend);
     Check([store backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;NSMutableDictionary *fresh=[IndexedFP(@"44444444-4444-4444-8444-444444444444",@"FR")mutableCopy];fresh[@"locked"]=@YES;backend.fingerprint=fresh;return @{@"verified":@YES};} error:&error]!=nil,error.localizedDescription);
-    current=backend.fingerprint[@"data"][@"VendorIdentifier"];page=Page(store,@{@"search":@"renamed"});Check([page[@"items"][0][@"status"]isEqual:SHDWBackupStatusResetCompleted],@"backup/reset completion status lost");
+    current=backend.fingerprint[@"data"][@"VendorIdentifier"];page=Page(store,@{@"search":@"renamed"});Check([page[@"items"][0][@"status"]isEqual:SHDWBackupStatusBackedUp],@"backup/reset completion status lost");
     Check([page[@"items"][0][@"appleRelayEmail"]isEqual:relay],@"backup/reset lost relay email");
     Check([page[@"items"][0][@"icloudAppleID"]isEqual:firstAppleID]&&backend.icloudReads==1,@"replacement backup looked up or changed the first iCloud Apple ID");
     NSUInteger count=[Page(store,@{})[@"total"]unsignedIntegerValue];Reset(backend);NSString *discarded=current;
@@ -130,7 +131,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     firstStore.usesDirectoryBackups=YES;backend.icloudAppleID=nil;backend.keychain=@[AppleTokenRecord(BID,relay)];
     firstStore.currentIdentityProvider=^NSString *(NSString *bundle){(void)bundle;return backend.fingerprint[@"data"][@"VendorIdentifier"];};
     Check([firstStore backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;NSMutableDictionary *fresh=[IndexedFP(B,@"GB")mutableCopy];fresh[@"locked"]=@YES;backend.fingerprint=fresh;return @{@"verified":@YES};} error:&error]!=nil,error.localizedDescription);
-    page=Page(firstStore,@{});Check([page[@"items"]count]==1&&[page[@"items"][0][@"status"]isEqual:SHDWBackupStatusResetCompleted],@"first backup/reset before any query lost lifecycle status");
+    page=Page(firstStore,@{});Check([page[@"items"]count]==1&&[page[@"items"][0][@"status"]isEqual:SHDWBackupStatusBackedUp],@"first backup/reset before any query lost lifecycle status");
     Check(!page[@"items"][0][@"icloudAppleID"]&&[page[@"items"][0][@"appleRelayEmail"]isEqual:relay]&&backend.icloudReads==2,@"missing iCloud account blocked backup or gained an Apple ID");
     NSString *businessRoot=[base stringByAppendingPathComponent:@"business-backups"];
     SHDWAppStateStore *businessStore=[[SHDWAppStateStore alloc]initWithRoot:businessRoot backend:backend error:&error];Check(businessStore!=nil,error.localizedDescription);

@@ -27,8 +27,9 @@ saved Shadow display fingerprint. `Fingerprint_Data` is a binary plist BLOB;
 `Localization.Region`. `status` records the saved environment's workflow state;
 its shared constants live in `BackupStatus.h`. `deleteLocked` is a boolean
 projection of the authoritative manifest field, defaulting to false when absent.
-It blocks snapshot deletion only and is independent of `Fingerprint_Locked`;
-index rebuilds restore the projection from each manifest.
+It is retained for compatibility and no longer controls deletion; index rebuilds
+restore the projection from each manifest. Deletion requires SQLite
+`businessStatus` to be `dead`, in addition to the ownership and pending-operation checks.
 
 `businessStatus`, nullable `orderedAt`, `businessNote`, and nullable
 `businessUpdatedAt` are local business metadata stored only in SQLite. They are
@@ -232,9 +233,9 @@ must report failures through `NSError`; progress callbacks should not mutate
 the store or application state.
 
 Restore verifies both complete archives and all payloads before clearing target files.
-The native stop barrier requires all selected App, extension and owned WebKit
-processes to remain absent for one continuous second before proceeding. Any
-reappearance restarts that quiet window within the existing overall deadline.
+If the app, its extensions and its owned WebKit processes are already absent,
+the native stop operation returns immediately. The store checks the target and
+storage paths before proceeding.
 Before stopping or mutating the target, restore reads its current IDFV from the
 backend. If it equals the selected snapshot's IDFV, restoration is rejected
 regardless of `saveCurrent`, including an ordinary pending retry. A matching IDFV denotes
@@ -247,7 +248,7 @@ An existing pending recovery still retries without capturing partial live data.
 
 
 The storage transition barrier is independent of UI progress pacing. Native
-directory switching and backup use one continuous three-second quiet window
+directory switching, archive restore and backup use a two-second quiet window
 after the last related process exits. During that window the helper checks
 processes and container authority; a return of the target resets the quiet window.
 Legacy restore retains the additional waits around its own write boundaries.

@@ -9,7 +9,7 @@ SHDWAppStateCatalogEntry(NSDictionary *manifest, NSError **error) {
   for (NSString *key in @[
          @"idfv", @"title", @"note", @"date", @"version", @"build", @"digest",
          @"owner", @"restorePending", @"recoverySource", @"resetPending",
-         @"finalizationPending", @"unavailable", @"error", @"status"
+         @"finalizationPending", @"activeWithoutBackup", @"unavailable", @"error", @"status"
        ])
     if (manifest[key])
       entry[key] = manifest[key];
@@ -23,6 +23,10 @@ SHDWAppStateCatalogEntry(NSDictionary *manifest, NSError **error) {
   entry[@"deleteLocked"] = deleteLocked ?: @NO;
   if ([manifest[@"unavailable"] boolValue] || (manifest[@"size"] && [manifest[@"resetPending"] boolValue])) {
     entry[@"size"] = @0;
+    return entry;
+  }
+  if ([manifest[@"activeWithoutBackup"] boolValue] && manifest[@"size"]) {
+    entry[@"size"] = manifest[@"size"];
     return entry;
   }
   NSNumber *dataSize = (manifest[@"archiveInfo"][@"archiveSize"] ?: manifest[@"archiveInfo"][@"logicalSize"]),

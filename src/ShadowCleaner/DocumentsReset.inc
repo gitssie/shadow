@@ -136,7 +136,7 @@ static NSDictionary *StateResetDocuments(NSDictionary *target, id defaults,
             @"Invalid Documents reset baseline");
     for (NSNumber *index in active)
       StateDocumentsPin(&nodes[index.unsignedIntegerValue]);
-    {
+    if (![baseline isEqual:stored]) {
       NSString *identifier = target[@"bundleID"];
       NSMutableDictionary *updated = [app mutableCopy];
       updated[@"Fingerprint_ResetBaseline"] = baseline;

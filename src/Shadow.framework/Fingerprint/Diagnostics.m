@@ -42,7 +42,12 @@ static NSDictionary *Fields(NSDictionary *data) {
         NSDictionary *prefs=[ShadowSettings.sharedInstance getPreferencesForIdentifier:owner];
         BOOL active=[prefs[SHDWAppEnabledID] boolValue] && [prefs[SHDWUniversalFingerprintID] boolValue];
         BOOL ownerMatches=[[ShadowSettings.sharedInstance fingerprintOwnerIdentifierForIdentifier:NSBundle.mainBundle.bundleIdentifier] isEqual:owner];
-        result[@"stale"]=@(!ownerMatches || active != [runtimeSnapshot[@"fingerprintEnabled"] boolValue] || !saved || ![Fields(saved) isEqual:runtimeSnapshot[@"fields"]] || ![config isEqual:runtimeSnapshot[@"configuration"]]);
+        BOOL stale = !ownerMatches ||
+            active != [runtimeSnapshot[@"fingerprintEnabled"] boolValue] ||
+            !saved ||
+            ![Fields(saved) isEqual:runtimeSnapshot[@"fields"]] ||
+            ![config isEqual:runtimeSnapshot[@"configuration"]];
+        result[@"stale"] = @(stale);
         return [result copy];
     }
 }

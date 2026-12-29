@@ -543,11 +543,23 @@ static BOOL RemoveParkedInstallData(int stage, NSArray *steps, NSError **error) 
             FailCode(error, @"container_scope_changed", @"The saved directory layout differs from the installed application.");
             return nil;
         }
+        NSDictionary *previous = nil;
+        if (!resuming && !resetRecovery) {
+            int outgoingFD = RotationOpen(directory.snapshots, outgoing);
+            if (outgoingFD >= 0) {
+                BOOL hasData = !RotationMetadataOnly(outgoingFD);
+                close(outgoingFD);
+                previous = [self previousActiveManifest:bundle idfv:outgoing directory:directory error:error];
+                if (!previous || ![self accessManifest:previous error:error]) return nil;
+                if (!saveCurrent && hasData) {
+                    FailCode(error, @"backup_required", @"Save the current environment before switching."); return nil;
+                }
+            } else if (errno != ENOENT) { POSIXFail(error, @"Cannot inspect outgoing environment."); return nil; }
+        }
         NSDictionary *payloads = [self payloads:source atPath:[incomingPath stringByAppendingPathComponent:@"state.tar.zst"] error:error];
         if (!payloads) return nil;
         [self event:@"restore" stage:@"stop"];
-        if (![self stopAndSettleTarget:target error:error] ||
-            ![self guard:context directory:directory refresh:YES error:error]) return nil;
+        if (![self stopForTransfer:context directory:directory error:error]) return nil;
         NSArray *mainContainerMtime = nil;
         if (!resuming) {
             int fd = OpenRotationMainContainer(context, &st, error);
@@ -571,19 +583,6 @@ static BOOL RemoveParkedInstallData(int stage, NSArray *steps, NSError **error) 
         [liveSources addEntriesFromDictionary:context[@"externalPaths"]];
         NSArray *incomingLinks = nil;
         if (!resuming) {
-            NSDictionary *previous = nil;
-            if (!resetRecovery) {
-                int outgoingFD = RotationOpen(directory.snapshots, outgoing);
-                if (outgoingFD >= 0) {
-                    BOOL hasData = !RotationMetadataOnly(outgoingFD);
-                    close(outgoingFD);
-                    previous = [self previousActiveManifest:bundle idfv:outgoing directory:directory error:error];
-                    if (!previous || ![self accessManifest:previous error:error]) return nil;
-                    if (!saveCurrent && hasData) {
-                        FailCode(error, @"backup_required", @"Save the current environment before switching."); return nil;
-                    }
-                } else if (errno != ENOENT) { POSIXFail(error, @"Cannot inspect outgoing environment."); return nil; }
-            }
             if (legacy) {
                 source = [self expandLegacyForRotation:source directory:directory context:context
                                            fingerprint:payloads[@"fingerprint"] error:error];
@@ -943,14 +942,10 @@ static BOOL RemoveParkedInstallData(int stage, NSArray *steps, NSError **error) 
 }
 
 - (NSDictionary *)parkForReset:(NSString *)idfv context:(NSDictionary *)context
-                         directory:(SHDWStateDirectory *)directory error:(NSError **)error {
+                         directory:(SHDWStateDirectory *)directory previous:(NSDictionary *)previous
+                             error:(NSError **)error {
     NSString *bundle = directory.path.lastPathComponent;
-    NSDictionary *previous = nil;
     struct stat st;
-    if (!fstatat(directory.snapshots, idfv.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW)) {
-        previous = [self previousActiveManifest:bundle idfv:idfv directory:directory error:error];
-        if (!previous || ![self accessManifest:previous error:error]) return nil;
-    } else if (errno != ENOENT) { POSIXFail(error, @"Cannot inspect the current environment backup."); return nil; }
     CollectAbandonedSnapshots(directory.fd);
     NSString *transaction = NSUUID.UUID.UUIDString;
     NSString *stageName = [@".capture-" stringByAppendingString:transaction];

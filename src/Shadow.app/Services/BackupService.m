@@ -1,4 +1,5 @@
 #import "BackupService.h"
+#import "../../../sdk/AppState/SHDWAppStateActions.h"
 #import "OperationCoordinator.h"
 #import "Language.h"
 #import "OwnershipDiagnostics.h"
@@ -107,9 +108,11 @@ static BOOL ValidCurrentIDFV(id value) {
     }];
 }
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(SHDWBackupProgress)progress completion:(SHDWBackupCompletion)completion {
-    BOOL readOnly = [@[@"catalog", @"queryCatalog", @"recheck"] containsObject:action]; NSError *failure = nil;
-    NSSet *allowed = [NSSet setWithArray:@[@"catalog", @"queryCatalog", @"backup", @"backupAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck"]];
-    if (![allowed containsObject:action] || !self.bundleIdentifier.length || ![request isKindOfClass:NSDictionary.class]) failure = BackupError(2, @"Invalid backup request.", NO);
+    SHDWActionFlags flags = SHDWActionOptions(action);
+    BOOL readOnly = !(flags & SHDWActionWrites);
+    NSError *failure = nil;
+    if (!(flags & SHDWActionManager) || !self.bundleIdentifier.length || ![request isKindOfClass:NSDictionary.class])
+        failure = BackupError(2, @"Invalid backup request.", NO);
     @synchronized(self) {
         if (!failure && self.running) failure = BackupError(7, @"An operation is already running.", NO);
         if (!failure && !readOnly && ![SHDWOperationCoordinator beginOperation:&failure]) {}
@@ -120,7 +123,7 @@ static BOOL ValidCurrentIDFV(id value) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil; id result = nil;
         @try { result = [self invokeAction:operation request:copied progress:progress error:&error]; }
-        @catch (NSException *exception) { error = BackupError(8, @"Unable to complete backup operation.", [@[@"restore", @"backupAndReset"] containsObject:operation]); }
+        @catch (NSException *exception) { error = BackupError(8, @"Unable to complete backup operation.", (flags & SHDWActionMayPartiallyApply) != 0); }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.running = NO; if (!readOnly) [SHDWOperationCoordinator endOperation];
             completion(result, error);

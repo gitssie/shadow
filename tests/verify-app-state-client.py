@@ -9,6 +9,24 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = r'''#!/usr/bin/python3
 import base64, datetime, json, os, plistlib, stat, sys, time
+if sys.argv[1] == "inspect":
+    assert len(sys.argv) == 3 and not sys.stdin.buffer.read()
+    os.write(1, b'{"ok":true,"token":"fixture"}')
+    sys.exit(0)
+if sys.argv[1] == "run":
+    assert len(sys.argv) == 5 and sys.argv[3] == "fixture"
+    if sys.argv[4] == "timeout":
+        with open(__file__ + ".runs", "a") as calls:
+            calls.write("run")
+        time.sleep(10)
+    if sys.argv[4] == "progress":
+        print(json.dumps({"event":"progress","progress":{}}))
+        print(json.dumps({"ok":True}))
+        sys.exit(0)
+    print(json.dumps({"ok":False,"step":"files","remainingSteps":["files"],"partial":True,
+                      "error":"fixture failure","errorCode":"data_remaining","sourceDomain":"fixture",
+                      "sourceCode":7,"posixCode":13,"details":{"kind":"fixture"}}))
+    sys.exit(1)
 assert len(sys.argv) == 5 and sys.argv[1] == "state"
 assert sys.argv[2] == "local.fixture.app"
 action = sys.argv[3]
@@ -86,6 +104,8 @@ else:
 HARNESS = r'''
 #import <Foundation/Foundation.h>
 #import "SHDWAppStateClient.h"
+#import "SHDWAppStateActions.h"
+#import "SHDWHelperTransport.h"
 #include <math.h>
 static void Check(BOOL value, NSString *message) { if (!value) { fprintf(stderr,"SDK fixture failed: %s\n",message.UTF8String); exit(1); } }
 @interface FixtureClient : SHDWAppStateClient @end
@@ -104,6 +124,30 @@ static NSDictionary *Import(NSString *mode) {
 }
 int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(argc==2,@"arguments"); NSString *path=@(argv[1]); NSError *error=nil;
+    Check(!SHDWActionOptions(@"unknown") && (SHDWActionOptions(@"backup") & SHDWActionManager) &&
+          !(SHDWActionOptions(@"discardAndReset") & SHDWActionManager), @"manager action scope changed");
+    Check(SHDWStateBoolean(@YES) && !SHDWStateBoolean(@1) && SHDWValidSaveCurrent(@1) &&
+          SHDWValidSaveCurrent(@0) && !SHDWValidSaveCurrent(@2) && !SHDWValidSaveCurrent(@"1"), @"boolean compatibility");
+    SHDWHelperOptions cleanup = {.timeout=5, .frameLimit=1024*1024};
+    NSDictionary *inspection=SHDWRunHelper(path,@[@"inspect",@"local.fixture.app"],nil,cleanup,nil,&error);
+    Check([inspection[@"token"] isEqual:@"fixture"] && !error, @"single JSON cleanup reply");
+    cleanup.mutating=YES;
+    cleanup.partialOnInterruption=YES;
+    Check(!SHDWRunHelper(path,@[@"run",@"local.fixture.app",@"fixture",@"files"],nil,cleanup,nil,&error) &&
+          error.code==SHDWHelperRejected && [error.userInfo[@"step"] isEqual:@"files"] &&
+          [error.userInfo[@"remainingSteps"] isEqual:@[@"files"]] && [error.userInfo[@"stateMayBePartial"] boolValue] &&
+          [error.userInfo[@"errorCode"] isEqual:@"data_remaining"] && [error.userInfo[@"helperDetails"][@"kind"] isEqual:@"fixture"],
+          @"cleanup failure lost step, partial state or details");
+    NSError *source=error.userInfo[NSUnderlyingErrorKey];
+    Check([source.domain isEqual:@"fixture"] && source.code==7 && [source.userInfo[NSUnderlyingErrorKey] code]==13,
+          @"cleanup failure lost underlying cause");
+    Check(!SHDWRunHelper(path,@[@"run",@"local.fixture.app",@"fixture",@"progress"],nil,cleanup,nil,&error) &&
+          error.code==SHDWHelperInterrupted, @"unexpected progress accepted in cleanup reply");
+    cleanup.timeout=1;
+    Check(!SHDWRunHelper(path,@[@"run",@"local.fixture.app",@"fixture",@"timeout"],nil,cleanup,nil,&error) &&
+          [error.userInfo[@"outcomeUnknown"] boolValue] && [error.userInfo[@"stateMayBePartial"] boolValue] &&
+          [[NSString stringWithContentsOfFile:[path stringByAppendingString:@".runs"] encoding:NSUTF8StringEncoding error:NULL]
+              isEqual:@"run"], @"interrupted cleanup replayed or lost uncertainty");
     FixtureClient *client=[[FixtureClient alloc]initWithHelperPath:path];
     client.timeout=10;
     __block NSUInteger progress=0; NSThread *caller=NSThread.currentThread;

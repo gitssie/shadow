@@ -229,6 +229,19 @@ static void ExternalTests(NSString *base){
     Check([[NSData dataWithContentsOfFile:rooted]isEqual:rootedBefore]&&[[NSData dataWithContentsOfFile:stale]isEqual:staleBefore]&&[[NSFileManager.defaultManager attributesOfItemAtPath:rooted error:NULL][NSFileModificationDate]isEqual:rootedAttributes[NSFileModificationDate]],@"identity query wrote preferences");
     externalPaths=@[];
     externalSyncFailure=YES;Check(Reject(^{StateReadExternalIdentity(bundle);}),@"failed preference sync reported absent identity");externalSyncFailure=NO;
+    NSDictionary *restoreRequest = @{@"idfv":uuid, @"saveCurrent":@YES};
+    NSString *encodedRequest = [StateEncode(restoreRequest) base64EncodedStringWithOptions:0];
+    Check(!StateRequest(NULL, YES).count && !StateRequest(NULL, NO).count &&
+          [StateRequest(encodedRequest.UTF8String, NO) isEqual:restoreRequest] &&
+          [StateRequest(encodedRequest.UTF8String, YES) isEqual:restoreRequest], @"request decode mismatch");
+    Check(Reject(^{ StateRequest("!", NO); }) && Reject(^{ StateRequest("!", YES); }),
+          @"malformed action request accepted");
+    ValidateStateRequest(@"restore", restoreRequest);
+    ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@0});
+    Check(Reject(^{ ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@2}); }) &&
+          Reject(^{ ValidateStateRequest(@"setDeleteLocked", @{@"idfv":uuid, @"deleteLocked":@1}); }) &&
+          Reject(^{ ValidateStateRequest(@"catalog", @{@"includeCurrentIDFV":@0}); }),
+          @"action boolean compatibility changed");
     Check([StateActionKeys(@"restore") isEqual:@[@"idfv", @"saveCurrent"]] &&
           [StateActionKeys(@"backupAndReset") isEqual:@[@"idfv"]] &&
           [StateActionKeys(@"discardAndReset") isEqual:@[@"idfv"]], @"unexpected restore or reset parameters");
@@ -238,7 +251,7 @@ static void ExternalTests(NSString *base){
     NSDictionary *capabilities=StateExternalCommand(bundle,@"capabilities",@{});Check([capabilities[@"ok"]boolValue],@"capabilities needs installed app or storage");
     NSData *capData=[[NSData alloc]initWithBase64EncodedString:capabilities[@"result"] options:0];NSDictionary *caps=[NSPropertyListSerialization propertyListWithData:capData options:NSPropertyListImmutable format:NULL error:NULL];for(NSString *operation in @[@"externalBackupOverview",@"backup",@"restore",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership"])Check([caps[@"operations"]containsObject:operation],@"missing public operation capability");
     for(NSString *code in @[@"busy",@"invalid_request",@"restore_pending",@"active_environment",@"ownership_conflict",@"snapshot_unavailable",@"invalid_archive",@"permission_denied",@"operation_failed",@"outcome_unknown"]){NSError *source=[NSError errorWithDomain:@"fixture.source" code:41 userInfo:@{NSLocalizedDescriptionKey:@"arbitrary localized message",@"errorCode":code,NSUnderlyingErrorKey:[NSError errorWithDomain:NSPOSIXErrorDomain code:13 userInfo:nil]}];NSDictionary *terminal=StateErrorTerminal(source);Check([terminal[@"errorCode"]isEqual:code]&&[terminal[@"sourceDomain"]isEqual:@"fixture.source"]&&[terminal[@"sourceCode"]integerValue]==41&&[terminal[@"posixCode"]integerValue]==13,@"typed terminal classification changed");}
-    Check(StateExternalAction(@"externalDelete")&&StateExternalAction(@"externalVerify"),@"store-only external operations unavailable");
+    Check((SHDWActionOptions(@"externalDelete") & SHDWActionExternal)&&(SHDWActionOptions(@"externalVerify") & SHDWActionExternal),@"store-only external operations unavailable");
 Check(Reject(^{StateExternalCommand(bundle,@"capabilities",@{@"unexpected":@1});}),@"unknown external key accepted");
     SavedOnlyFixture *saved=[SavedOnlyFixture new];NSError *savedError=nil;
     Check([StateSavedAction((SHDWAppStateStore *)saved,bundle,@"externalDelete",@{@"idfv":uuid},&savedError)[@"deleted"]boolValue]&&[StateSavedAction((SHDWAppStateStore *)saved,bundle,@"externalVerify",@{@"idfv":uuid},&savedError)[@"verified"]boolValue]&&saved.deletes==1&&saved.verifications==1,@"saved operations require live device backend");
@@ -280,7 +293,7 @@ static void ActiveFingerprintTests(NSString *base){
     externalSyncFailure=YES;Check(Reject(^{StateActiveFingerprint(bundle);}),@"failed sync returned active data");externalSyncFailure=NO;
     Check([@{}writeToFile:path atomically:YES],@"deleted profile fixture");externalRoot=@{};Check(![StateActiveFingerprint(bundle)[@"available"]boolValue],@"missing preference profile was resurrected");externalRoot=@{bundle:app};
     Check(!unlink(path.fileSystemRepresentation),@"remove active fixture");Check([StateActiveFingerprint(bundle)[@"available"]boolValue],@"CF-only selected profile unavailable");
-    Check(StateExternalAction(@"externalActiveFingerprint")&&Reject(^{StateExternalCommand(bundle,@"externalActiveFingerprint",@{@"path":@"/tmp/other"});}),@"active query action or request boundary missing");
+    Check((SHDWActionOptions(@"externalActiveFingerprint") & SHDWActionExternal)&&Reject(^{StateExternalCommand(bundle,@"externalActiveFingerprint",@{@"path":@"/tmp/other"});}),@"active query action or request boundary missing");
     externalRoot=nil;externalPaths=@[];
     Check(settingsInitializations==initializations,@"read-only active query initialized migrating settings singleton");
     puts("active fingerprint: saved-only query, JSON conversion, effective switches, missing/legacy/invalid profiles, no writes and app isolation passed");

@@ -7,11 +7,13 @@ static NSString *SHDWFingerprintASCIIHash(NSString *text) {
                     allowLossyConversion:NO] ?: [NSData data];
   unsigned char digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest);
-  NSMutableString *result = [NSMutableString stringWithCapacity:64];
+  static const char hex[] = "0123456789abcdef";
+  char result[2 * CC_SHA256_DIGEST_LENGTH];
   for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-    [result appendFormat:@"%02x", digest[i]];
+    result[2 * i] = hex[digest[i] >> 4];
+    result[2 * i + 1] = hex[digest[i] & 0x0f];
   }
-  return [result copy];
+  return [[NSString alloc] initWithBytes:result length:sizeof(result) encoding:NSASCIIStringEncoding];
 }
 
 @implementation SHDWFingerprintProfile

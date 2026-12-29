@@ -118,6 +118,6 @@ BOOL SHDWPreparedFingerprintGPSValid(NSDictionary *app, NSDictionary *prepared) 
   id data = app[@"Fingerprint_Data"];
   id anchor = [data isKindOfClass:NSDictionary.class] ? data[@"GPSAnchor"] : nil;
   return prepared.count == 2 && [anchor isEqual:prepared[@"Anchor"]] &&
-      SHDWGPSAltitudeValid(prepared[@"GPS"][@"Altitude"]) &&
-      SHDWGPSSampleMatchesAnchor(prepared[@"GPS"], anchor);
+      SHDWGPSSampleMatchesAnchor(prepared[@"GPS"], anchor) &&
+      SHDWGPSAltitudeValid(prepared[@"GPS"][@"Altitude"]);
 }

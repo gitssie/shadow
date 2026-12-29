@@ -384,3 +384,5 @@
 "Invalid backup sort field." = "无效的备份排序字段。";
 "Invalid order date filter." = "无效的出单时间筛选。";
 "Invalid order date range." = "无效的出单时间范围。";
+
+"Only backups marked as Dead account can be deleted." = "只有业务状态为已死号的备份才可以删除。";

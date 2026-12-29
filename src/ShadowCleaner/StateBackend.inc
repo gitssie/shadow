@@ -1,4 +1,5 @@
 #import "../AppState/State.h"
+#import "../../sdk/AppState/SHDWAppStateActions.h"
 #import "../AppState/Catalog.h"
 #import "../../sdk/AppState/SHDWAppStateCatalogQuery.h"
 #import "../common.h"
@@ -220,7 +221,6 @@ static NSString *StateReadICloudAppleID(void) {
                 if ([relative isEqual:@"Saved Application State"]) [external addObject:[parent stringByAppendingPathComponent:[identifier stringByAppendingString:@".savedState"]]];
             }
         }
-        if (!self.queries[bundleID]) self.queries[bundleID] = PreferenceQueries(authority);
         return @{@"bundleID":bundleID, @"token":Hash(@{ @"authority":scope[@"token"], @"version":version, @"build":build }), @"version":version, @"build":build, @"containers":containers, @"externalPaths":external, @"keychainGroups":authority[@"keychainGroups"], @"authority":authority};
     } @catch (NSException *exception) { StateFailure(error, exception); return nil; }
 }
@@ -251,7 +251,8 @@ static void RequireStateTargetAuthority(NSDictionary *authority) {
             StateParent();
             RequireStateTargetAuthority(authority);
         });
-        return [self assertStopped:target error:error];
+        // The store checks the stopped target and directory together after this call.
+        return YES;
     } @catch (NSException *exception) { return StateFailure(error, exception); }
 }
 - (BOOL)waitForStoppedTarget:(NSDictionary *)target duration:(NSTimeInterval)duration error:(NSError **)error {
@@ -361,7 +362,6 @@ static NSDictionary *StateErrorTerminal(NSError *error) {
     return value;
 }
 #import "StateFingerprintQuery.inc"
-static BOOL StateExternalAction(NSString *action) { return [@[@"capabilities",@"externalActiveFingerprint",@"externalBackupOverview",@"externalCatalog",@"externalQueryCatalog",@"externalBackupDetail",@"externalEdit",@"exportState",@"importState",@"externalDelete",@"externalVerify",@"externalClaim",@"externalRelease",@"externalOwnership",@"cookieGet",@"cookieSet"] containsObject:action]; }
 static NSDictionary *StateSavedAction(SHDWAppStateStore *store,NSString *bundle,NSString *action,NSDictionary *request,NSError **error) {
     if([action isEqual:@"externalClaim"])return [store claimBundle:bundle idfv:request[@"idfv"] error:error];
     if([action isEqual:@"externalRelease"])return [store releaseBundle:bundle idfv:request[@"idfv"] error:error];
@@ -386,7 +386,6 @@ static NSDictionary *StateExternalPage(NSDictionary *page, NSString *bundle) {
 static NSArray<NSString *> *StateExternalKeys(NSString *action) {
     if ([action isEqual:@"externalBackupDetail"]) return @[@"idfv"];
     if ([action isEqual:@"externalQueryCatalog"]) { NSMutableArray *keys=[SHDWAppStateCatalogQueryKeys() mutableCopy]; [keys removeObject:@"refresh"]; return keys; }
-
     if ([action isEqual:@"exportState"]) return @[@"idfv", @"part", @"stateSHA", @"requester"];
     if ([action isEqual:@"importState"]) return @[@"idfv", @"manifest", @"state", @"expectedManifestSHA", @"requester"];
     if ([action isEqual:@"externalEdit"]) return @[@"idfv", @"metadata", @"requester"];
@@ -424,8 +423,7 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
     }
     else {
         stateFailureCode=@"permission_denied";Require(geteuid()==0,@"Cannot enter backup storage context");
-        BOOL reading = [@[@"externalBackupOverview", @"externalCatalog", @"externalQueryCatalog", @"externalBackupDetail", @"exportState",
-                          @"externalVerify", @"externalOwnership"] containsObject:action];
+        BOOL reading = !(SHDWActionOptions(action) & (SHDWActionWrites | SHDWActionExclusive));
         stateFailureCode = @"operation_failed";
         int lock = SessionLockForAccess(identifier, !reading);
         @try {
@@ -472,36 +470,74 @@ static NSDictionary *StateExternalCommand(NSString *identifier, NSString *action
     if(!result)return StateErrorTerminal(error);
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:result format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];Require(data&&data.length<=96*1024*1024,@"External response exceeds size limit");return @{@"ok":@YES,@"result":[data base64EncodedStringWithOptions:0]};
 }
+static NSData *ReadStateInput(void) {
+    NSMutableData *input = [NSMutableData new];
+    char buffer[65536];
+    for (;;) {
+        ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        Require(count >= 0, @"Cannot read external request");
+        if (!count) return input;
+        Require(input.length + (NSUInteger)count <= 96 * 1024 * 1024, @"External request exceeds size limit");
+        [input appendBytes:buffer length:(NSUInteger)count];
+    }
+}
+
+static NSDictionary *StateRequest(const char *argument, BOOL external) {
+    if (!argument) return @{};
+    NSString *encoded = [NSString stringWithUTF8String:argument];
+    NSData *bytes = nil;
+    if (external && [encoded isEqual:@"-"]) {
+        bytes = ReadStateInput();
+    } else {
+        Require(encoded && encoded.length <= 256 * 1024,
+                external ? @"External request exceeds size limit" : @"Application state action request is too large");
+        bytes = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+    }
+    if (!external) {
+        id value = StateDecode(bytes);
+        Require([value isKindOfClass:NSDictionary.class], @"Invalid application state action request");
+        return value;
+    }
+    id value = bytes ? [NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable
+                                                                  format:NULL error:NULL] : nil;
+    Require([value isKindOfClass:NSDictionary.class], @"Invalid external request");
+    return value;
+}
+
+static void ValidateStateRequest(NSString *action, NSDictionary *request) {
+    NSArray *allowed = StateActionKeys(action);
+    for (id key in request) Require([allowed containsObject:key], @"Unknown application state action option");
+    if ([allowed containsObject:@"idfv"]) Require([request[@"idfv"] isKindOfClass:NSString.class], @"A saved fingerprint identifier is required");
+    if ([action isEqual:@"setDeleteLocked"]) Require(SHDWStateBoolean(request[@"deleteLocked"]), @"Invalid deletion lock option");
+    if (request[@"includeCurrentIDFV"]) Require(SHDWStateBoolean(request[@"includeCurrentIDFV"]), @"Invalid catalog identity option");
+    if (request[@"saveCurrent"]) Require(SHDWValidSaveCurrent(request[@"saveCurrent"]), @"Invalid save-current option");
+    NSDictionary *metadata = request[@"metadata"];
+    if (metadata) {
+        Require([metadata isKindOfClass:NSDictionary.class], @"Invalid backup metadata");
+        for (id key in metadata)
+            Require([@[@"title", @"note"] containsObject:key] && [metadata[key] isKindOfClass:NSString.class],
+                    @"Invalid backup metadata field");
+    }
+    if ([action isEqual:@"editBusiness"]) {
+        NSString *reason = SHDWAppStateBusinessError(request[@"business"]);
+        Require(!reason, reason ?: @"Invalid backup business information");
+    }
+}
+
 static NSDictionary *StateCommand(int argc, const char *argv[]) {
     stateFailureCode=@"invalid_request";
     stateInitiatingParent = getppid(); StateParent();
     Require(argc == 4 || argc == 5, @"Expected an application state action and an optional encoded request");
     NSString *identifier = [NSString stringWithUTF8String:argv[2]], *action = [NSString stringWithUTF8String:argv[3]];
-    Require(BundleIdentifier(identifier) && (StateExternalAction(action) || [@[@"catalog", @"queryCatalog", @"backup", @"backupAndReset",@"discardAndReset", @"restore", @"edit", @"editBusiness", @"setDeleteLocked", @"delete", @"recheck"] containsObject:action]), @"Invalid application state action");
-    if(StateExternalAction(action)) {
-        NSDictionary *external=@{};
-        if(argc==5){NSString *encoded=[NSString stringWithUTF8String:argv[4]];NSData *bytes=nil;
-            if([encoded isEqual:@"-"]){NSMutableData *input=[NSMutableData new];char buffer[65536];for(;;){ssize_t n=read(STDIN_FILENO,buffer,sizeof(buffer));if(n<0&&errno==EINTR)continue;Require(n>=0,@"Cannot read external request");if(!n)break;Require(input.length+(NSUInteger)n<=96*1024*1024,@"External request exceeds size limit");[input appendBytes:buffer length:(NSUInteger)n];}bytes=input;}
-            else {Require(encoded.length<=256*1024,@"External request exceeds size limit");bytes=[[NSData alloc]initWithBase64EncodedString:encoded options:0];}
-            id value=bytes?[NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:NULL error:NULL]:nil;Require([value isKindOfClass:NSDictionary.class],@"Invalid external request");external=value;
-        }
-        return StateExternalCommand(identifier,action,external);
-    }
-    NSDictionary *request = @{};
-    if (argc == 5) { NSString *encoded = [NSString stringWithUTF8String:argv[4]]; Require(encoded.length <= 256 * 1024, @"Application state action request is too large"); id value = StateDecode([[NSData alloc] initWithBase64EncodedString:encoded options:0]); Require([value isKindOfClass:NSDictionary.class], @"Invalid application state action request"); request = value; }
-    NSArray *allowed = StateActionKeys(action);
-    for (id key in request) Require([allowed containsObject:key], @"Unknown application state action option");
-    if ([allowed containsObject:@"idfv"]) Require([request[@"idfv"] isKindOfClass:NSString.class], @"A saved fingerprint identifier is required");
-    if ([action isEqual:@"setDeleteLocked"]) Require(request[@"deleteLocked"] && CFGetTypeID((__bridge CFTypeRef)request[@"deleteLocked"]) == CFBooleanGetTypeID(), @"Invalid deletion lock option");
-    if (request[@"includeCurrentIDFV"]) Require(CFGetTypeID((__bridge CFTypeRef)request[@"includeCurrentIDFV"]) == CFBooleanGetTypeID(), @"Invalid catalog identity option");
-    if (request[@"saveCurrent"]) Require([request[@"saveCurrent"] isKindOfClass:NSNumber.class] && [@[@NO, @YES] containsObject:request[@"saveCurrent"]], @"Invalid save-current option");
-    if (request[@"metadata"]) { Require([request[@"metadata"] isKindOfClass:NSDictionary.class], @"Invalid backup metadata"); for (id key in request[@"metadata"]) Require([@[@"title", @"note"] containsObject:key] && [request[@"metadata"][key] isKindOfClass:NSString.class], @"Invalid backup metadata field"); }
-    if ([action isEqual:@"editBusiness"]) {
-        NSString *reason = SHDWAppStateBusinessError(request[@"business"]);
-        Require(!reason, reason ?: @"Invalid backup business information");
-    }
+    SHDWActionFlags flags = SHDWActionOptions(action);
+    Require(BundleIdentifier(identifier) && flags, @"Invalid application state action");
+    BOOL external = (flags & SHDWActionExternal) != 0;
+    NSDictionary *request = StateRequest(argc == 5 ? argv[4] : NULL, external);
+    if (external) return StateExternalCommand(identifier, action, request);
+    ValidateStateRequest(action, request);
     stateFailureCode=@"permission_denied";Require(geteuid() == 0, @"Cannot enter the private backup storage context");
-    BOOL readOnly = [@[@"catalog", @"queryCatalog", @"recheck"] containsObject:action];
+    BOOL readOnly = !(flags & SHDWActionWrites);
     stateFailureCode=@"operation_failed";int lock = SessionLockForAccess(identifier, !readOnly);
     NativeStateBackend *backend = nil;
     @try {

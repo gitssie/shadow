@@ -8,6 +8,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 HARNESS = r'''
 #import "State.h"
+#import "Catalog.h"
 #include <sys/file.h>
 #include <objc/runtime.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -538,6 +539,7 @@ static void DiscardResetTests(NSString *base) {
         backend.fingerprint=FP(B,@"cleaned",YES);return @{@"verified":@YES};
     };
     Check(![store discardAndResetBundle:BID expectedIDFV:B reset:reset error:&error]&&resets==0&&[error.userInfo[@"errorCode"]isEqual:@"idfv_mismatch"],@"discard ignored identity mismatch");
+    Check(![backend.calls containsObject:@"stop"], @"mismatched discard stopped the app");
     NSDictionary *reply=[store discardAndResetBundle:BID expectedIDFV:A reset:reset error:&error];
     Check(reply&&resets==1&&[reply[@"previous_idfv"]isEqual:A]&&[reply[@"current_idfv"]isEqual:B]&&[reply[@"verified"]boolValue]&&[reply[@"reset"]boolValue]&&[reply[@"backup_created"]isEqual:@NO]&&!reply[@"backup_id"],@"discard failed without backup capture");
     Check([store catalogBundle:BID error:&error].count==0,@"discard published a snapshot");
@@ -549,7 +551,9 @@ static void DiscardResetTests(NSString *base) {
     NSString *beforeStateSHA=Digest(SnapshotPath(root,B,@"state.tar.zst")),*beforeManifestSHA=Digest(SnapshotPath(root,B,@"manifest.plist"));
     NSUInteger beforeResets=resets;
     NSDictionary *(^existingReset)(NSDictionary *,NSError **)=^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;resets++;backend.fingerprint=FP(A,@"new",YES);return @{@"verified":@YES};};
+    Reset(backend);
     reply=[store discardAndResetBundle:BID expectedIDFV:B reset:existingReset error:&error];
+    Check(![backend.calls containsObject:@"stop"], @"existing backup rejection stopped the app");
     Check(!reply&&[error.userInfo[@"errorCode"]isEqual:@"backup_required"]&&![error.userInfo[@"stateMayBePartial"]boolValue]&&resets==beforeResets,@"discard accepted backed-up current IDFV");
     Check([backend.fingerprint[@"data"][@"VendorIdentifier"]isEqual:B]&&[beforeSHA isEqual:Digest(SnapshotPath(root,B,@"data.tar.zst"))]&&[beforeStateSHA isEqual:Digest(SnapshotPath(root,B,@"state.tar.zst"))]&&[beforeManifestSHA isEqual:Digest(SnapshotPath(root,B,@"manifest.plist"))],@"rejected discard altered identity or existing backup");
     backend.fingerprint=FP(A,@"unsaved",YES);
@@ -571,6 +575,14 @@ static void BackupResetTests(NSString *base) {
     };
     Check(![store backupAndResetBundle:BID expectedIDFV:B reset:reset error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"idfv_mismatch"]&&resets==0,@"mismatched IDFV reached backup/reset");
     Check(![NSFileManager.defaultManager fileExistsAtPath:SnapshotPath(root,A,@"manifest.plist")],@"mismatched IDFV created a snapshot");
+    Check(![backend.calls containsObject:@"stop"], @"mismatched backup/reset stopped the app");
+    Reset(backend);
+    for (NSDictionary *edits in @[@{@"title":@"  "}, @{@"note":@42}, @{@"unexpected":@"value"},
+                                  @{@"note":[@"" stringByPaddingToLength:1001 withString:@"n" startingAtIndex:0]}]) {
+        Check(![store backupBundle:BID metadata:edits error:&error] &&
+              [error.userInfo[@"errorCode"] isEqual:@"invalid_request"] && !backend.calls.count,
+              @"invalid backup edits reached the application");
+    }
     backend.failCapture=YES;Check(![store backupAndResetBundle:BID expectedIDFV:A reset:reset error:&error]&&resets==0,@"backup failure reached reset");backend.failCapture=NO;
     Check([store backupAndResetBundle:BID expectedIDFV:A reset:reset error:&error]!=nil&&resets==1,@"verified backup/reset failed");
     Check([store recheckBundle:BID idfv:A error:&error],@"reset damaged its backup");
@@ -597,8 +609,10 @@ static void BackupResetTests(NSString *base) {
     Check(![store backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;return @{@"verified":@YES};} error:&error],@"unchanged fingerprint passed reset");
     Check([store restoreBundle:BID idfv:A saveCurrent:NO error:&error]!=nil,@"recover unchanged-fingerprint reset fixture");
     backend.fingerprint=FP(B,@"rv owner",YES);Check([store claimBundle:BID idfv:A error:&error]!=nil,@"claim reset fixture");backend.fingerprint=FP(A,@"owned current",YES);
+    Reset(backend);
     NSUInteger before=resets;Check(![store backupAndResetBundle:BID expectedIDFV:A reset:reset error:&error]&&resets==before&&[error.userInfo[@"errorCode"]isEqual:@"ownership_conflict"],@"RV ownership bypassed mandatory backup");
     Check(![store discardAndResetBundle:BID expectedIDFV:A reset:reset error:&error]&&resets==before&&[error.userInfo[@"errorCode"]isEqual:@"ownership_conflict"],@"discard bypassed RV ownership");
+    Check(![backend.calls containsObject:@"stop"], @"ownership conflict stopped the app");
     puts("backup/reset: IDFV mismatch, mandatory backup, full-operation lock, retained recovery backup, changed fingerprint and ownership passed");
 }
 
@@ -682,6 +696,7 @@ static void SettleTimingTests(NSString *base) {
         NSDictionary *reply=[store restoreBundle:BID idfv:A saveCurrent:save error:&error];TimingCalls=nil;TimingMutateRestoredCache=NO;store.progressHandler=nil;
         if(scenario<2) {
             Check(reply!=nil,[NSString stringWithFormat:@"settled restore %@",error]);
+            Check([[NSCountedSet setWithArray:backend.calls] countForObject:@"stop"] == 1, @"restore stopped twice");
             if(save)OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"archive:captured",@"wait:1",@"stage:clear"]);
             else OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"stage:clear"]);
             OrderedCalls(backend.calls,@[@"stage:clear",@"archive:synced",@"wait:1",@"archive:restore",@"archive:restored",@"archive:synced",@"wait:1",@"restore-preferences"]);
@@ -721,6 +736,7 @@ static void SettleTimingTests(NSString *base) {
     FakeBackend *backend=TimingBackend(data);NSError *error=nil;SHDWAppStateStore *store=[[SHDWAppStateStore alloc]initWithRoot:root backend:backend error:&error];
     TimingCalls=backend.calls;
     NSDictionary *reply=[store backupAndResetBundle:BID expectedIDFV:A reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;[backend.calls addObject:@"reset-callback"];backend.fingerprint=FP(B,@"reset",YES);return @{@"verified":@YES};} error:&error];TimingCalls=nil;
+    Check([[NSCountedSet setWithArray:backend.calls] countForObject:@"stop"] == 1, @"backup/reset stopped twice");
     Check(reply!=nil,@"settled backup/reset");OrderedCalls(backend.calls,@[@"stop",@"wait:2",@"archive:captured",@"wait:1",@"reset-callback"]);
     Reset(backend);backend.failWait=2;__block BOOL resetCalled=NO;TimingCalls=backend.calls;
     reply=[store backupAndResetBundle:BID expectedIDFV:B reset:^NSDictionary *(NSDictionary *target,NSError **failure){(void)target;(void)failure;resetCalled=YES;return @{@"verified":@YES};} error:&error];TimingCalls=nil;
@@ -877,7 +893,9 @@ static void RecoveryAndCatalogTests(NSString *base) {
     catalog=[store catalogBundle:BID error:&error];Check(catalog.count==2,@"corrupt entry hid healthy backups");NSUInteger unavailable=0;for(NSDictionary *item in catalog)if([item[@"unavailable"] boolValue]){unavailable++;Check([item[@"idfv"] isEqual:A]&&[item[@"error"] length],@"corrupt entry lost identity or diagnostic");}Check(unavailable==1,@"corrupt backup not represented individually");
     Check(![store deleteBundle:BID idfv:A error:&error],@"unreadable ownership permitted deletion");
     Put(SnapshotPath(root,A,@""),@"manifest.plist",deletionMetadata);
+    Check([store editBusinessBundle:BID idfv:A business:@{@"businessStatus":@"dead",@"businessNote":@""} error:&error],@"mark repaired backup dead before deletion");
     Check([store deleteBundle:BID idfv:A error:&error],@"repaired ownership prevented safe snapshot deletion");Check([[store catalogBundle:BID error:&error] count]==1&&[healthyHash isEqual:Digest(SnapshotPath(root,B,@"data.tar.zst"))],@"corrupt deletion damaged healthy backup");
+    Check([store editBusinessBundle:BID idfv:B business:@{@"businessStatus":@"dead",@"businessNote":@""} error:&error],@"mark second backup dead before deletion");
     NSString *healthyArchive=SnapshotPath(root,B,@"data.tar.zst");Check(!chflags(healthyArchive.fileSystemRepresentation,UF_IMMUTABLE),@"make interrupted deletion fixture");
     Check([store deleteBundle:BID idfv:B error:&error]&&[[store catalogBundle:BID error:&error] count]==0,@"failed physical cleanup left published broken backup");
     NSString *appRoot=[root stringByAppendingPathComponent:BID];NSArray *children=[NSFileManager.defaultManager contentsOfDirectoryAtPath:appRoot error:NULL];NSUInteger tombstones=0;
@@ -1066,6 +1084,8 @@ static void DirectoryRotationTests(NSString *base) {
     NSDictionary *updated = [store exportBundle:BID idfv:B part:@"manifest" expectedStateSHA:nil error:&error];
     Check([updated[@"data"] isEqual:editedBytes] && [updated[@"dataSHA"] isEqual:exported[@"dataSHA"]] &&
           FileInode(b, @"data/containers/data/Documents/parked") == bDocs, @"state import touched directory payload");
+    NSNumber *recordedBackupSize = [store queryCatalogBundle:BID query:@{} error:&error][@"currentSnapshot"][@"size"];
+    Check(recordedBackupSize.unsignedLongLongValue > 0, @"parked backup size missing");
     ino_t bCookie = FileInode(b, [@"data/containers/external-0000" stringByAppendingPathComponent:leaf]);
     ino_t liveRoot = FileInode(live, @"."), registration = FileInode(live, MCM);
     ino_t splash = FileInode(live, @"Library/SplashBoard/system"), sharedRoot = FileInode(shared, @".");
@@ -1082,6 +1102,11 @@ static void DirectoryRotationTests(NSString *base) {
     Put(extension, @"state", Bytes(@"live extension"));
     Put(shared, leaf, Bytes(@"live cookie"));
     ino_t aDocs = FileInode(live, @"Documents/live"), aCookie = FileInode(shared, leaf);
+    Check([store backupBundle:BID metadata:nil error:&error] != nil, @"current directory backup fixture");
+    Reset(backend);
+    Check(![store restoreBundle:BID idfv:B saveCurrent:NO error:&error] &&
+          [error.userInfo[@"errorCode"] isEqual:@"backup_required"] && ![backend.calls containsObject:@"stop"],
+          @"directory restore stopped before requiring save-current");
     NSString *docs = [live stringByAppendingPathComponent:@"Documents"];
     Check(!chmod(docs.fileSystemRepresentation, 02775), @"create unsupported setgid directory fixture");
     Check(![store restoreBundle:BID idfv:B saveCurrent:YES error:&error] &&
@@ -1135,7 +1160,41 @@ static void DirectoryRotationTests(NSString *base) {
     Check([outgoing[@"appleRelayEmail"] isEqual:@"outgoing@private.icloud.com"], @"directory switch lost the outgoing relay email");
     NSDictionary *active = [store queryCatalogBundle:BID query:@{} error:&error][@"currentSnapshot"];
     Check([active[@"activeWithoutBackup"] boolValue] && ![active[@"unavailable"] boolValue] &&
-          [active[@"idfv"] isEqual:B] && [active[@"size"] isEqual:@0], @"consumed active environment displayed as damaged");
+          [active[@"idfv"] isEqual:B] && [active[@"size"] isEqual:recordedBackupSize], @"active environment lost its recorded backup size or displayed as damaged");
+    SHDWAppStateStore *reader = [[SHDWAppStateStore alloc] initWithRoot:root ownerUID:geteuid() ownerGID:getegid()
+                                                               backend:backend readOnly:YES error:&error];
+    __block NSString *current = B;
+    reader.currentIdentityProvider = ^NSString *(NSString *bundle) { (void)bundle; return current; };
+    NSDictionary *(^catalogItem)(NSString *) = ^NSDictionary *(NSString *identity) {
+        NSError *failure = nil;
+        for (NSDictionary *row in [reader catalogBundle:BID error:&failure])
+            if ([row[@"idfv"] isEqual:identity]) return SHDWAppStateCatalogEntry(row, &failure);
+        return nil;
+    };
+    NSDictionary *external = catalogItem(B);
+    Check([external[@"activeWithoutBackup"] boolValue] && ![external[@"unavailable"] boolValue] &&
+          [external[@"title"] isEqual:active[@"title"]] && [external[@"size"] isEqual:recordedBackupSize] &&
+          [external[@"status"] isEqual:@"restored"],
+          @"external catalog lost the active environment's name, size or status");
+    Check(![reader recheckBundle:BID idfv:B error:&error], @"metadata alone passed full backup verification");
+    NSString *indexPath = [root stringByAppendingPathComponent:@".index"];
+    NSString *heldIndex = [root stringByAppendingPathComponent:@".index-held"];
+    Check(!rename(indexPath.fileSystemRepresentation, heldIndex.fileSystemRepresentation), @"hide index fixture");
+    NSDictionary *fallback = catalogItem(B);
+    Check([fallback[@"activeWithoutBackup"] boolValue] && [fallback[@"title"] isEqual:active[@"title"]] &&
+          ![NSFileManager.defaultManager fileExistsAtPath:indexPath], @"read-only catalog required or recreated the index");
+    Check(!rename(heldIndex.fileSystemRepresentation, indexPath.fileSystemRepresentation), @"restore index fixture");
+    current = A;
+    Check([catalogItem(B)[@"unavailable"] boolValue], @"inactive missing payload reported as active");
+    NSDictionary *complete = catalogItem(A);
+    Check(complete && ![complete[@"activeWithoutBackup"] boolValue] && ![complete[@"unavailable"] boolValue],
+          @"complete current backup misclassified");
+    current = B;
+    NSString *statePath = [b stringByAppendingPathComponent:@"state.tar.zst"];
+    NSString *held = [b stringByAppendingPathComponent:@"state.held"];
+    Check(!rename(statePath.fileSystemRepresentation, held.fileSystemRepresentation), @"hide state fixture");
+    Check([catalogItem(B)[@"unavailable"] boolValue], @"missing state archive hidden by active identity");
+    Check(!rename(held.fileSystemRepresentation, statePath.fileSystemRepresentation), @"restore state fixture");
     Check([store editBundle:BID idfv:B metadata:@{@"title":@"Parked again", @"note":@""} error:&error],
           @"active environment metadata could not be edited");
     HistoricalTimes(live, 1200000100);

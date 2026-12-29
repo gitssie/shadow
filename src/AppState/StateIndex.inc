@@ -210,7 +210,6 @@ static NSMutableDictionary *IndexEntryFromManifest(NSDictionary *manifest) {
     close(fd);
   if (safe && activeWithoutBackup) {
     item[@"activeWithoutBackup"] = @YES;
-    item[@"size"] = @0;
   }
   if (!safe || (importing && Same(pending[@"idfv"], item[@"idfv"]))) {
     item[@"unavailable"] = @YES;

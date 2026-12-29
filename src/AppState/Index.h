@@ -3,6 +3,9 @@
 NS_ASSUME_NONNULL_BEGIN
 @interface SHDWAppStateIndex : NSObject
 @property(nonatomic, readonly) BOOL requiresMigration;
+// Optional display data only. Never creates, repairs or migrates the index.
++ (nullable NSDictionary *)catalogMetadataAtRoot:(NSString *)root ownerUID:(uid_t)uid ownerGID:(gid_t)gid
+                                          bundle:(NSString *)bundle idfv:(NSString *)idfv;
 - (BOOL)markMigrationRequired:(NSError **)error;
 - (BOOL)markConsistent:(NSError **)error;
 - (BOOL)beginMigration:(NSError **)error;

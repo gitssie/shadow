@@ -72,6 +72,43 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
 }
 @end
 @implementation SHDWAppStateIndex
++ (NSDictionary *)catalogMetadataAtRoot:(NSString *)root ownerUID:(uid_t)uid ownerGID:(gid_t)gid
+                                  bundle:(NSString *)bundle idfv:(NSString *)idfv {
+    NSString *path = [root stringByAppendingPathComponent:@".index"];
+    int directory = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int lock = -1, file = -1;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *row = NULL;
+    @try {
+        if (!PrivateFile(directory, uid, gid, YES)) return nil;
+        // Catalog enumeration already holds the bundle lock. Never wait on an index writer.
+        lock = openat(directory, ".lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (!PrivateFile(lock, uid, gid, NO) || flock(lock, LOCK_SH | LOCK_NB)) return nil;
+        file = openat(directory, "backup-index.sqlite", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (!PrivateFile(file, uid, gid, NO)) return nil;
+        int flags = SQLITE_OPEN_READONLY;
+#ifdef SQLITE_OPEN_NOFOLLOW
+        flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+        NSString *database = [path stringByAppendingPathComponent:@"backup-index.sqlite"];
+        if (sqlite3_open_v2(database.fileSystemRepresentation, &db, flags, NULL) != SQLITE_OK) return nil;
+        const char *sql = "SELECT title,note,size,status FROM backup_entries WHERE bundleID=? AND idfv=? "
+                          "AND (SELECT user_version FROM pragma_user_version)=1";
+        if (sqlite3_prepare_v2(db, sql, -1, &row, NULL) != SQLITE_OK ||
+            Bind(row, 1, bundle) != SQLITE_OK || Bind(row, 2, idfv) != SQLITE_OK ||
+            sqlite3_step(row) != SQLITE_ROW) return nil;
+        NSString *title = ColumnText(row, 0), *note = ColumnText(row, 1), *status = ColumnText(row, 3);
+        sqlite3_int64 size = sqlite3_column_int64(row, 2);
+        if (!title.length || !note || !status.length || size < 0) return nil;
+        return @{@"title":title, @"note":note, @"size":@(size), @"status":status};
+    } @finally {
+        sqlite3_finalize(row);
+        if (db) sqlite3_close_v2(db);
+        if (file >= 0) close(file);
+        if (lock >= 0) close(lock);
+        if (directory >= 0) close(directory);
+    }
+}
 - (instancetype)initWithRoot:(NSString *)root
                     ownerUID:(uid_t)uid
                     ownerGID:(gid_t)gid

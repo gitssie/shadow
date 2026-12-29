@@ -32,6 +32,7 @@ static NSString *const PluginRoot = @"/private/var/mobile/Containers/Data/Plugin
 static NSString *const GroupRoot = @"/private/var/mobile/Containers/Shared/AppGroup";
 static NSString *const SessionRoot = @"/private/var/tmp/shadow-cleaner";
 static BOOL mutated;
+static NSString *failureStep;
 static NSArray *remainingSteps;
 static OSStatus keychainStatus;
 static NSString *keychainClass;
@@ -46,6 +47,12 @@ static void Fail(NSString *message) {
     @throw [NSException exceptionWithName:@"CleanupFailure" reason:message userInfo:stateFailureCode?@{@"errorCode":stateFailureCode}:nil];
 }
 static void Require(BOOL condition, NSString *message) { if (!condition) Fail(message); }
+static void DataRemains(NSString *message) {
+    @throw [NSException exceptionWithName:@"CleanupFailure" reason:message userInfo:@{@"errorCode":@"data_remaining"}];
+}
+static void InvalidSession(NSString *message) {
+    @throw [NSException exceptionWithName:@"CleanupFailure" reason:message userInfo:@{@"errorCode":@"invalid_session"}];
+}
 static NSString *Canonical(NSString *path) {
     char value[PATH_MAX];
     Require(path.length && realpath(path.fileSystemRepresentation, value), @"Cannot resolve target path");
@@ -383,7 +390,7 @@ static BOOL RemoveAt(int parent, const char *name) {
     if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
     if (S_ISDIR(st.st_mode)) {
         int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return NO;
+        if (fd < 0) return errno == ENOENT;
         DIR *directory = fdopendir(fd);
         if (!directory) { close(fd); return NO; }
         BOOL success = YES; struct dirent *entry;
@@ -396,16 +403,18 @@ static BOOL RemoveAt(int parent, const char *name) {
         if (errno) success = NO;
         closedir(directory);
         if (!success) return NO;
-        mutated = YES; return unlinkat(parent, name, AT_REMOVEDIR) == 0;
     }
-    mutated = YES; return unlinkat(parent, name, 0) == 0;
+    if (unlinkat(parent, name, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0)) return errno == ENOENT;
+    mutated = YES;
+    return YES;
 }
 // Container data is one location-based scope, including its caches, preferences,
 // WebKit and receipts. Backed cleanup also preserves current installation data;
 // recursive deletion remains fd-relative and never follows directory symlinks.
 static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL preserveInstallData, NSUInteger *count) {
     int fd = dup(parent); Require(fd >= 0, @"Cannot duplicate container descriptor");
-    DIR *directory = fdopendir(fd); Require(directory != NULL, @"Cannot inspect container");
+    DIR *directory = fdopendir(fd);
+    if (!directory) { close(fd); Fail(@"Cannot inspect container"); }
     NSMutableArray *names = [NSMutableArray new]; struct dirent *entry; errno = 0;
     while ((entry = readdir(directory))) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
@@ -416,16 +425,23 @@ static void WalkContainer(int parent, NSString *relative, BOOL perform, BOOL pre
     for (NSString *name in names) {
         NSString *path = relative.length ? [relative stringByAppendingPathComponent:name] : name;
         if (SHDWContainerRegistration(path) || (preserveInstallData && SHDWCurrentInstallData(path))) continue;
-        struct stat st; Require(!fstatat(parent, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW), @"Container changed during cleanup");
         if ([path isEqual:@"Library"] || [path isEqual:@"tmp"] || [path isEqual:@"Documents"]) {
-            Require(S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode), @"Protected storage ancestor is not a directory");
             int child = openat(parent, name.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child < 0 && errno == ENOENT) continue;
             Require(child >= 0, @"Cannot open protected storage ancestor");
             @try { WalkContainer(child, path, perform, preserveInstallData, count); } @finally { close(child); }
             continue;
         }
+        if (perform) {
+            Require(RemoveAt(parent, name.fileSystemRepresentation), @"Unable to remove application data");
+        } else {
+            struct stat st;
+            if (fstatat(parent, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW)) {
+                if (errno == ENOENT) continue;
+                Fail(@"Cannot inspect container entry");
+            }
+        }
         (*count)++;
-        if (perform) Require(RemoveAt(parent, name.fileSystemRepresentation), @"Unable to remove application data");
     }
 }
 static int OpenCleanupContainer(NSDictionary *container) {
@@ -443,11 +459,8 @@ static void ContainerStep(NSDictionary *target, NSString *step, BOOL perform, NS
     // Other UI steps own external directories, never subsets of this container.
     if (![step isEqual:@"files"]) return;
     for (NSDictionary *container in target[@"containers"]) {
-        NSString *path = container[@"path"];
-        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        Require(fd >= 0, @"Cannot open application container");
+        int fd = OpenCleanupContainer(container);
         @try {
-            struct stat st; Require(!fstat(fd, &st) && st.st_ino == [container[@"inode"] unsignedLongLongValue] && (uint64_t)st.st_dev == [container[@"device"] unsignedLongLongValue], @"Container identity changed");
             BOOL main = [container[@"identifier"] isEqual:target[@"bundleID"]];
             WalkContainer(fd, @"", perform, main && [target[@"preserveInstallData"] boolValue], count);
             if (perform && main) {
@@ -529,23 +542,26 @@ static void FinalizeSnapshots(NSDictionary *target, NSArray *steps) {
     if (![steps containsObject:@"files"]) return;
     for (NSDictionary *container in target[@"containers"]) {
         if (![target[@"identifiers"] containsObject:container[@"identifier"]]) continue;
-        NSString *path = container[@"path"];
-        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        Require(fd >= 0, @"Cannot open application snapshot container");
+        int fd = OpenCleanupContainer(container);
         @try {
-            struct stat st;
-            Require(!fstat(fd, &st) && st.st_ino == [container[@"inode"] unsignedLongLongValue] && (uint64_t)st.st_dev == [container[@"device"] unsignedLongLongValue], @"Container identity changed");
             RemoveSnapshotAt(fd, container[@"identifier"]);
         } @finally { close(fd); }
     }
+}
+static void ValidateSession(NSDictionary *session, NSString *token) {
+    NSTimeInterval age = NSDate.date.timeIntervalSince1970 - [session[@"created"] doubleValue];
+    if (![session[@"token"] isEqual:token] || age < 0 || age >= 1800)
+        InvalidSession(@"Cleanup session expired or step is out of order");
 }
 static void ValidateCompletedSession(NSDictionary *session, NSString *token, NSArray *selected, NSArray *order) {
     NSArray *steps = session[@"steps"];
     NSMutableArray *normalized = [NSMutableArray new];
     for (NSString *step in order) if ([selected containsObject:step]) [normalized addObject:step];
     NSUInteger helperCount = steps.count - ([steps containsObject:@"fingerprint"] ? 1 : 0);
-    NSTimeInterval age = NSDate.date.timeIntervalSince1970 - [session[@"created"] doubleValue];
-    Require(steps.count && [session[@"token"] isEqual:token] && age >= 0 && age < 1800 && [normalized isEqual:steps] && selected.count == normalized.count && [session[@"next"] unsignedIntegerValue] == helperCount, @"Cleanup session incomplete or final scope changed");
+    ValidateSession(session, token);
+    if (!steps.count || ![normalized isEqual:steps] || selected.count != normalized.count ||
+        [session[@"next"] unsignedIntegerValue] != helperCount)
+        InvalidSession(@"Cleanup session incomplete or final scope changed");
 }
 static void BundleReceipts(NSDictionary *target, BOOL perform, NSUInteger *count) {
     for (NSString *bundle in Bundles(target[@"bundlePath"])) {
@@ -561,7 +577,10 @@ static void BundleReceipts(NSDictionary *target, BOOL perform, NSUInteger *count
                     if (fstatat(directory, "receipt", &st, AT_SYMLINK_NOFOLLOW)) { Require(errno == ENOENT, @"Cannot inspect receipt file"); continue; }
                     Require(S_ISREG(st.st_mode) && st.st_nlink == 1, @"Invalid bundle receipt file");
                     (*count)++;
-                    if (perform) { mutated = YES; Require(!unlinkat(directory, "receipt", 0), @"Unable to remove receipt file"); }
+                    if (perform) {
+                        if (!unlinkat(directory, "receipt", 0)) mutated = YES;
+                        else if (errno != ENOENT) Fail(@"Unable to remove receipt file");
+                    }
                 } @finally { close(directory); }
             }
         } @finally { close(root); }
@@ -615,6 +634,7 @@ static NSArray *CleanupPreferenceQueries(NSDictionary *target, NSArray *steps) {
     return external;
 }
 static NSArray *PreferenceQueriesForStep(NSArray *queries, NSString *step) {
+    if (![step isEqual:@"files"] && ![step isEqual:@"preferences"]) return @[];
     NSMutableArray *selected = [NSMutableArray new];
     for (NSDictionary *query in queries) {
         BOOL local = [query[@"container"] length] > 0;
@@ -623,6 +643,7 @@ static NSArray *PreferenceQueriesForStep(NSArray *queries, NSString *step) {
     return selected;
 }
 static void PreferenceCache(NSArray *queries, BOOL verify, BOOL refresh) {
+    if (!queries.count) return;
     typedef void (*Flush)(CFStringRef, CFStringRef);
     typedef CFDictionaryRef (*Copy)(CFArrayRef, CFStringRef, CFStringRef, CFStringRef, CFStringRef);
     Flush flush = dlsym(RTLD_DEFAULT, "_CFPreferencesFlushCachesForIdentifier");
@@ -642,7 +663,7 @@ static void PreferenceCache(NSArray *queries, BOOL verify, BOOL refresh) {
             CFDictionaryRef values = copy(NULL, (__bridge CFStringRef)domain, CFSTR("mobile"), byHost.boolValue ? kCFPreferencesCurrentHost : kCFPreferencesAnyHost, container.length ? (__bridge CFStringRef)container : NULL);
             BOOL empty = !values || (CFGetTypeID(values) == CFDictionaryGetTypeID() && CFDictionaryGetCount(values) == 0);
             if (values) CFRelease(values);
-            Require(empty, @"Application preferences remained in the system cache");
+            if (!empty) DataRemains(@"Application preferences remained in the system cache");
         }
     }
 }
@@ -656,6 +677,7 @@ static NSMutableDictionary *KeychainQuery(NSString *group, id itemClass) {
     query[(__bridge id)kSecUseAuthenticationContext] = context;
     return query;
 }
+enum { KeychainItemsRemaining = 4 };
 static int KeychainWork(NSArray *groups, BOOL clear, BOOL verifyEmpty) {
     NSArray *classes = @[(__bridge id)kSecClassIdentity, (__bridge id)kSecClassGenericPassword, (__bridge id)kSecClassInternetPassword, (__bridge id)kSecClassCertificate, (__bridge id)kSecClassKey];
     keychainStatus = errSecSuccess;
@@ -691,7 +713,7 @@ static int KeychainWork(NSArray *groups, BOOL clear, BOOL verifyEmpty) {
             if (keychainStatus != errSecSuccess && keychainStatus != errSecItemNotFound) return 3;
             if (!validType) { keychainStatus = errSecDecode; return 3; }
             keychainClassCounts[itemClass] = @([keychainClassCounts[itemClass] unsignedIntegerValue] + keychainCount);
-            if (verifyEmpty && keychainCount) return 4;
+            if (verifyEmpty && keychainCount) return KeychainItemsRemaining;
         }
     }
     return 0;
@@ -896,6 +918,8 @@ static void RequireContainerOwnership(NSDictionary *target) {
         BOOL stateWorker = [mode hasPrefix:@"state-"];
         NSDictionary *execution = RunBoundedLimit(_worker, @[@"keychain-worker", _identifier, _token, mode], stateWorker ? 120.0 : 45.0, stateWorker ? StateEncodedOutputLimit : 65536);
         NSData *output = execution[@"output"]; NSDictionary *response = output.length ? [NSJSONSerialization JSONObjectWithData:output options:0 error:NULL] : nil;
+        if ([mode isEqual:@"empty"] && [response[@"workerCode"] intValue] == KeychainItemsRemaining)
+            DataRemains(@"Selected application data remained after cleanup");
         Require([execution[@"status"] intValue] == 0 && [response[@"ok"] boolValue], [NSString stringWithFormat:@"Keychain %@ failed (status %@, worker %@, class %@, phase %@, count %@)", mode, response[@"securityStatus"] ?: @"unavailable", response[@"workerCode"] ?: @"unavailable", response[@"itemClass"] ?: @"unavailable", response[@"phase"] ?: @"unavailable", response[@"itemCount"] ?: response[@"error"] ?: @"unavailable"]);
         return response;
     } @finally {
@@ -946,51 +970,77 @@ static void SaveSession(NSString *identifier, NSDictionary *session) {
     Require([data writeToFile:SessionPath(identifier) options:NSDataWritingAtomic error:NULL], @"Cannot save cleanup progress");
     Require(!chmod(SessionPath(identifier).fileSystemRepresentation, 0600), @"Cannot secure cleanup progress");
 }
-// Shared by the Manager's selected-step flow and the atomic backup/reset action.
-static NSUInteger CleanupRunStep(NSDictionary *target, NSString *argument, NSArray *queries, NSDictionary *fileScope) {
+// Use the same location-based scope for preparation, deletion and verification.
+static NSUInteger CleanupLocations(NSDictionary *target, NSString *step, BOOL perform, NSDictionary *fileScope) {
     NSUInteger count = 0;
-#ifdef SHADOW_STATE_SUPPORT
-    if ([argument isEqual:@"files"]) ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@NO});
-#endif
-    if ([argument isEqual:@"keychain"]) { mutated = YES; Keychain(target, YES, YES); }
-    else {
-        // Synchronize known domains around deletion. Cache invalidation is domain-wide;
-        // the captured queries and final value checks retain container scope.
-        NSArray *preferenceQueries = ([argument isEqual:@"files"] || [argument isEqual:@"preferences"]) ?
-        PreferenceQueriesForStep(queries, argument) : nil;
-        if (preferenceQueries) PreferenceCache(preferenceQueries, NO, YES);
-        ContainerStep(fileScope ?: target, argument, YES, &count); ExternalStep(target, argument, YES, &count);
-        if (preferenceQueries) PreferenceCache(preferenceQueries, NO, YES);
-        if ([argument isEqual:@"receipts"]) BundleReceipts(target, YES, &count);
-    }
-#ifdef SHADOW_STATE_SUPPORT
-    if ([argument isEqual:@"files"]) { mutated = YES; ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@YES}); }
-#endif
-    if ([argument isEqual:@"web"]) count += ClearSafariWebsiteData();
+    if ([step isEqual:@"files"]) ContainerStep(fileScope ?: target, step, perform, &count);
+    else if ([step isEqual:@"receipts"]) BundleReceipts(target, perform, &count);
+    else ExternalStep(target, step, perform, &count);
     return count;
 }
-static void CleanupFinalize(NSDictionary *target, NSArray *steps) {
-    Require(TargetStopped(target), @"Target application restarted before final verification");
-    if ([steps containsObject:@"files"]) for (NSUInteger pass=0;pass<5;pass++) {
-        if(pass)usleep(250000);
-        Require(TargetStopped(target), @"Target application restarted during cleanup finalization");
-        FinalizeSnapshots(target,steps);
+
+static NSUInteger CleanupRunStep(NSDictionary *target, NSString *step, NSArray *queries, NSDictionary *fileScope) {
+    if ([step isEqual:@"keychain"]) {
+        mutated = YES;
+        Keychain(target, YES, NO);
+        return 0;
     }
+#ifdef SHADOW_STATE_SUPPORT
+    if ([step isEqual:@"files"]) {
+        // Capturing the baseline persists it before any container contents change.
+        mutated = YES;
+        ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@NO});
+    }
+#endif
+    NSArray *domains = PreferenceQueriesForStep(queries, step);
+    PreferenceCache(domains, NO, YES);
+    NSUInteger count = CleanupLocations(target, step, YES, fileScope);
+    PreferenceCache(domains, NO, YES);
+    if ([step isEqual:@"web"]) count += ClearSafariWebsiteData();
+#ifdef SHADOW_STATE_SUPPORT
+    if ([step isEqual:@"files"])
+        ScopedWorker(target, @"state-fingerprint-reset-baseline", @{@"apply":@YES});
+#endif
+    return count;
 }
+
+static void CleanupFinalize(NSDictionary *target, NSArray *steps) {
+    if (![steps containsObject:@"files"]) return;
+    Require(TargetStopped(target), @"Target application restarted during cleanup finalization");
+    FinalizeSnapshots(target, steps);
+}
+
 static NSDictionary *CleanupVerify(NSDictionary *target, NSArray *steps, NSArray *queries, NSDictionary *fileScope) {
-    Require(TargetStopped(target), @"Target application restarted before final verification");
-    NSMutableArray *failed=[NSMutableArray new]; __block NSDictionary *keychainCounts=@{};
-    VerifyCleanupSteps(target,steps,^(NSString *step){
+    NSMutableArray *residuals = [NSMutableArray new];
+    __block NSException *firstError = nil;
+    __block NSDictionary *firstDetails = nil;
+    __block NSDictionary *keychainCounts = @{};
+    VerifyCleanupSteps(target, steps, ^(NSString *step) {
         @try {
-            if([step isEqual:@"keychain"]){keychainCounts=Keychain(target,NO,YES)[@"classCounts"];return;}
-            NSUInteger count=0;ContainerStep(fileScope ?: target,step,NO,&count);ExternalStep(target,step,NO,&count);
-            if([step isEqual:@"receipts"])BundleReceipts(target,NO,&count);
-            Require(!count,@"Selected application data remained after cleanup");
-            if([step isEqual:@"files"]||[step isEqual:@"preferences"])PreferenceCache(PreferenceQueriesForStep(queries,step),YES,NO);
-        } @catch(NSException *exception){(void)exception;[failed addObject:step];}
+            if ([step isEqual:@"keychain"]) {
+                keychainCounts = Keychain(target, NO, YES)[@"classCounts"];
+                return;
+            }
+            NSUInteger count = CleanupLocations(target, step, NO, fileScope);
+            if (count) DataRemains(@"Selected application data remained after cleanup");
+            PreferenceCache(PreferenceQueriesForStep(queries, step), YES, NO);
+        } @catch (NSException *exception) {
+            if (!firstError) {
+                firstError = exception;
+                failureStep = step;
+                firstDetails = failureDetails;
+            }
+            if ([exception.userInfo[@"errorCode"] isEqual:@"data_remaining"]) [residuals addObject:step];
+        }
     });
-    remainingSteps=[failed copy];Require(!failed.count,@"Final verification found remaining selected application data");
-    return @{@"ok":@YES,@"recheckVerified":@YES,@"scope":@{@"steps":steps,@"preservedSharedGroups":target[@"preservedSharedGroups"],@"systemSharedCachesCovered":@NO,@"keychainClassCounts":keychainCounts}};
+    if (firstError) {
+        remainingSteps = [residuals copy];
+        failureDetails = firstDetails;
+        @throw firstError;
+    }
+    return @{@"ok":@YES, @"recheckVerified":@YES,
+             @"scope":@{@"steps":steps, @"preservedSharedGroups":target[@"preservedSharedGroups"],
+                        @"systemSharedCachesCovered":@NO, @"keychainClassCounts":keychainCounts}};
 }
 #ifdef SHADOW_STATE_SUPPORT
 #import "StateBackend.inc"
@@ -1044,7 +1094,8 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
             @"capabilities":@{@"files":@YES, @"preferences":@YES, @"web":@YES, @"receipts":@YES,
                 @"keychain":@(KeychainOwnershipComplete(target) && ![target[@"sharedKeychainGroups"] count])}};
     }
-    Require(argc == 5 && [scope[@"token"] isEqual:[NSString stringWithUTF8String:argv[3]]], @"Application identity changed; inspect it again");
+    if (argc != 5 || ![scope[@"token"] isEqual:[NSString stringWithUTF8String:argv[3]]])
+        InvalidSession(@"Application identity changed; inspect it again");
     int lock = SessionLock(identifier);
     @try {
 #ifdef SHADOW_STATE_SUPPORT
@@ -1060,23 +1111,29 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
             NSDictionary *keychainCounts = @{};
             for (NSString *step in order) if ([selected containsObject:step]) [steps addObject:step];
             Require(steps.count > 0 && steps.count == selected.count, @"Invalid or duplicate cleanup steps");
+            NSDictionary *termination = Stop(target);
             for (NSString *step in steps) {
                 if ([step isEqual:@"fingerprint"]) continue;
+                failureStep = step;
                 if ([step isEqual:@"keychain"]) { keychainCounts = Keychain(target, NO, NO)[@"classCounts"]; continue; }
-                NSUInteger count = 0; ContainerStep(target, step, NO, &count); ExternalStep(target, step, NO, &count);
-                if ([step isEqual:@"receipts"]) BundleReceipts(target, NO, &count);
+                CleanupLocations(target, step, NO, nil);
             }
-            NSDictionary *termination = Stop(target);
             // Capture custom domains before the container pass removes their files.
-            NSArray *queries = CleanupPreferenceQueries(target, steps);
-            if (queries.count) PreferenceCache(queries, NO, NO);
+            NSArray *queries = @[];
+            if ([steps containsObject:@"files"] || [steps containsObject:@"preferences"]) {
+                failureStep = [steps containsObject:@"files"] ? @"files" : @"preferences";
+                queries = CleanupPreferenceQueries(target, steps);
+                PreferenceCache(queries, NO, NO);
+            }
+            failureStep = nil;
             SaveSession(identifier, @{@"containerScope":@"whole-v1", @"token":scope[@"token"], @"steps":steps, @"next":@0, @"created":@(NSDate.date.timeIntervalSince1970), @"preferenceQueries":queries});
             return @{@"ok":@YES, @"prepared":@YES, @"termination":termination, @"steps":steps, @"preservedSharedGroups":target[@"preservedSharedGroups"], @"keychainClassCounts":keychainCounts};
         }
         NSData *data = [NSData dataWithContentsOfFile:SessionPath(identifier)];
         NSDictionary *session = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         // Do not resume a pre-update session whose files step had partial scope.
-        Require([session[@"containerScope"] isEqual:@"whole-v1"], @"Cleanup scope changed; start a new cleanup operation");
+        if (![session[@"containerScope"] isEqual:@"whole-v1"])
+            InvalidSession(@"Cleanup scope changed; start a new cleanup operation");
         NSArray *steps = session[@"steps"]; NSUInteger next = [session[@"next"] unsignedIntegerValue];
         if ([command isEqual:@"finalize"] || [command isEqual:@"recheck"]) {
             ValidateCompletedSession(session, scope[@"token"], [argument componentsSeparatedByString:@","], order);
@@ -1087,11 +1144,14 @@ static NSDictionary *Execute(int argc, const char *argv[]) {
             return CleanupVerify(target,steps,session[@"preferenceQueries"],nil);
         }
         Require([order containsObject:argument] && ![argument isEqual:@"fingerprint"], @"Invalid helper cleanup step");
-        Require([session[@"token"] isEqual:scope[@"token"]] && NSDate.date.timeIntervalSince1970 - [session[@"created"] doubleValue] < 1800 && next < steps.count && [steps[next] isEqual:argument], @"Cleanup session expired or step is out of order");
+        ValidateSession(session, scope[@"token"]);
+        if (next >= steps.count || ![steps[next] isEqual:argument])
+            InvalidSession(@"Cleanup session expired or step is out of order");
         Require(TargetStopped(target), @"Target application restarted; cleanup stopped");
+        failureStep = argument;
         NSUInteger count = CleanupRunStep(target, argument, session[@"preferenceQueries"], nil);
         NSMutableDictionary *updated = [session mutableCopy]; updated[@"next"] = @(next + 1); SaveSession(identifier, updated);
-        return @{@"ok":@YES, @"step":argument, @"removedEntries":@(count), @"executed":@YES, @"verified":@NO};
+        return @{@"ok":@YES, @"step":argument, @"removedEntries":@(count), @"mutated":@(mutated), @"executed":@YES, @"verified":@NO};
     } @finally { close(lock); }
 }
 int CleanerMain(int argc, const char *argv[]) {
@@ -1099,8 +1159,14 @@ int CleanerMain(int argc, const char *argv[]) {
     @try { result = Execute(argc, argv); }
     @catch (NSException *exception) {
         BOOL recheck = argc >= 2 && !strcmp(argv[1], "recheck");
-        result = @{@"ok":@NO, @"error":exception.reason ?: @"Cleanup failed", @"partial":@(mutated || recheck),
-            @"errorCode":exception.userInfo[@"errorCode"] ?: @"operation_failed", @"sourceDomain":exception.name,@"sourceCode":@1, @"details":failureDetails ?: @{}, @"remainingSteps":remainingSteps ?: @[], @"step":recheck ? @"recheck" : argc == 5 && !strcmp(argv[1], "run") ? [NSString stringWithUTF8String:argv[4]] : @""}; status = 1;
+        NSNumber *partial = @(mutated || recheck);
+        result = @{@"ok":@NO, @"error":exception.reason ?: @"Cleanup failed",
+            @"partial":partial, @"stateMayBePartial":partial, @"outcomeUnknown":@NO,
+            @"errorCode":exception.userInfo[@"errorCode"] ?: @"operation_failed",
+            @"sourceDomain":exception.name, @"sourceCode":@1,
+            @"details":failureDetails ?: @{}, @"remainingSteps":remainingSteps ?: @[],
+            @"step":failureStep ?: (recheck ? @"recheck" : @"")};
+        status = 1;
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:NULL];
     if (data) { fwrite(data.bytes, 1, data.length, stdout); fputc('\n', stdout); }

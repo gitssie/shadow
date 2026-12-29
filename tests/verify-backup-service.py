@@ -287,6 +287,10 @@ static void Next(void) {
 int main(int argc,const char *argv[]){@autoreleasepool{Check(argc==2,@"fixture directory argument");fixtures=[NSString stringWithUTF8String:argv[1]];
 Check(!SHDWBackupCanRestore(@{},YES)&&SHDWBackupCanRestore(@{},NO),@"ordinary same-IDFV restore was enabled");
 Check(SHDWBackupPhoneOwned(@{})&&!SHDWBackupPhoneOwned(@{@"owner":@"rv"})&&!SHDWBackupCanRestore(@{@"owner":@"rv"},NO),@"RV owner allowed phone controls");
+for(NSString *status in @[@"unset",@"listing",@"listed",@"ordered",@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"item_verification",@"dead"])
+ for(NSNumber *legacyLock in @[@NO,@YES])
+  Check(SHDWBackupCanDelete(@{@"businessStatus":status,@"deleteLocked":legacyLock})==[status isEqual:@"dead"],@"delete UI did not use only business status");
+Check(!SHDWBackupCanDelete(@{})&&!SHDWBackupCanDelete(@{@"businessStatus":@"dead",@"owner":@"rv"})&&!SHDWBackupCanDelete(@{@"businessStatus":@"dead",@"restorePending":@YES}),@"delete UI bypassed missing status, ownership or pending operation");
 NSString *active=@"11111111-2222-3333-4444-555555555555";
 NSDictionary *first=@{@"idfv":@"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"},*current=@{@"idfv":active},*last=@{@"idfv":@"99999999-8888-7777-6666-555555555555"};
 NSArray *input=@[first,current,last];

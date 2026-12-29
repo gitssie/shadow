@@ -312,6 +312,10 @@ static void verifyGPS(SHDWFingerprintStore *store, ShadowSettings *settings) {
     NSUInteger preparedLookups = elevationLookups;
     NSDictionary *app = @{@"Fingerprint_Config":@{@"GPS":@{@"Enabled":@YES}},
                           @"Fingerprint_Data":@{@"GPSAnchor":anchor, @"GPS":savedSample}};
+    for (id invalid in @[NSNull.null, @[], @"invalid"]) {
+      NSDictionary *malformed = @{@"Anchor":anchor, @"GPS":invalid};
+      assert(!SHDWPreparedFingerprintGPSValid(app, malformed));
+    }
     CLLocation *center = [[CLLocation alloc] initWithLatitude:[anchor[@"Latitude"] doubleValue]
                                                    longitude:[anchor[@"Longitude"] doubleValue]];
     BOOL positiveLongitude = NO, negativeLongitude = NO;
@@ -613,6 +617,14 @@ int main(int argc, const char **argv) { @autoreleasepool {
   assert(![store deviceFingerprintForApplication:@"invalid.legacy"]);
   assert([[defaults dictionaryForKey:@"invalid.legacy"] isEqual:legacyApp]);
   [defaults removeObjectForKey:@"invalid.legacy"];
+  NSDictionary *partial = @{@"MemoryDelta":@16384};
+  [defaults setObject:@{@"Fingerprint_Data":partial} forKey:@"partial.app"];
+  SHDWFingerprintSnapshot *partialSnapshot = [store snapshotForApplication:@"partial.app"];
+  assert([partialSnapshot.profile isEqual:partial]);
+  assert(![SHDWFingerprintStore deviceFingerprintForData:partial]);
+  assert(![store deviceFingerprintForApplication:@"partial.app"]);
+  assert(!partialSnapshot.displayIdentifier);
+  [defaults removeObjectForKey:@"partial.app"];
   [defaults setObject:@{SHDWAppEnabledID:@YES, @"Unrelated":@"keep"} forKey:@"enabled.only"];
   assert(![[settings getPreferencesForIdentifier:@"enabled.only"][SHDWUniversalFingerprintID] boolValue]);
   [defaults setObject:@{SHDWAppDisabledID:@YES, SHDWDetectorAggressiveID:@YES, @"Other":@42} forKey:@"b.app"];

@@ -36,7 +36,7 @@ static NSDictionary *SHDWSavedProfile(id data) {
   return self;
 }
 - (NSString *)displayIdentifier {
-  return _profile ? [SHDWFingerprintProfile displayIdentifierForData:_profile] : nil;
+  return _profile ? [SHDWFingerprintStore deviceFingerprintForData:_profile] : nil;
 }
 @end
 
@@ -248,16 +248,15 @@ static NSDictionary *SHDWSavedProfile(id data) {
   id previousData = previous[@"Fingerprint_Data"];
   id previousAnchor = [previousData isKindOfClass:NSDictionary.class] ? previousData[@"GPSAnchor"] : nil;
   id previousSample = [previousData isKindOfClass:NSDictionary.class] ? previousData[@"GPS"] : nil;
-  BOOL completeSample = SHDWGPSSampleMatchesAnchor(previousSample, previousAnchor) &&
-      SHDWGPSAltitudeValid(previousSample[@"Altitude"]);
+  BOOL sampleMatches = enabled && SHDWGPSSampleMatchesAnchor(previousSample, previousAnchor);
+  BOOL completeSample = sampleMatches && SHDWGPSAltitudeValid(previousSample[@"Altitude"]);
   if (enabled && !SHDWGPSDataValid(previousAnchor)) {
     fetched = SHDWFetchFingerprintGPS();
     if (!SHDWGPSDataValid(fetched))
       return SHDWFingerprintStoreFailure(error, 8, @"Could not get the location of the current public IP.");
   }
   if (enabled && !completeSample) {
-    NSDictionary *sample = SHDWGPSSampleMatchesAnchor(previousSample, previousAnchor)
-        ? previousSample : (fetched ?: previousAnchor);
+    NSDictionary *sample = sampleMatches ? previousSample : (fetched ?: previousAnchor);
     preparedSample = SHDWFingerprintGPSWithAltitude(sample);
     if (!preparedSample)
       return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
@@ -274,31 +273,25 @@ static NSDictionary *SHDWSavedProfile(id data) {
     BOOL hasData = [data isKindOfClass:NSDictionary.class];
     id anchor = hasData ? data[@"GPSAnchor"] : nil;
     id sample = hasData ? data[@"GPS"] : nil;
-    BOOL validAnchor = SHDWGPSDataValid(anchor);
-    BOOL validSample = SHDWGPSSampleMatchesAnchor(sample, anchor);
-    BOOL complete = validSample && SHDWGPSAltitudeValid(sample[@"Altitude"]);
-    if (enabled == SHDWGPSConfigEnabled(current[@"Fingerprint_Config"]) &&
-        (!enabled || complete))
-      return YES;
-    if (enabled && !validAnchor) {
-      if (!fetched || ![previous isEqual:current])
-        return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
-      anchor = fetched;
-    }
-    if (enabled && !complete && (!preparedSample || ![previous isEqual:current]))
-      return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
+    BOOL complete = enabled && SHDWGPSSampleMatchesAnchor(sample, anchor) &&
+        SHDWGPSAltitudeValid(sample[@"Altitude"]);
+    BOOL needsSample = enabled && !complete;
+    id storedConfig = current[@"Fingerprint_Config"];
+    if (!needsSample && enabled == SHDWGPSConfigEnabled(storedConfig)) return YES;
 
     NSMutableDictionary *app = [current mutableCopy];
-    NSMutableDictionary *configuration = [[self configurationForApplication:bundleID] mutableCopy];
-    configuration[@"GPS"] = @{@"Enabled":@(enabled)};
-    configuration[@"UpdatedAt"] = @(NSDate.date.timeIntervalSince1970);
-    app[@"Fingerprint_Config"] = configuration;
-    if (enabled && !complete) {
+    if (needsSample) {
+      if (!preparedSample || ![previous isEqual:current])
+        return SHDWFingerprintStoreFailure(error, 8, @"Could not prepare the GPS fingerprint.");
       NSMutableDictionary *updated = hasData ? [data mutableCopy] : [NSMutableDictionary new];
-      updated[@"GPSAnchor"] = anchor;
+      updated[@"GPSAnchor"] = fetched ?: anchor;
       updated[@"GPS"] = preparedSample;
       app[@"Fingerprint_Data"] = updated;
     }
+    NSMutableDictionary *configuration = [[SHDWFingerprintConfiguration configurationForStoredValue:storedConfig] mutableCopy];
+    configuration[@"GPS"] = @{@"Enabled":@(enabled)};
+    configuration[@"UpdatedAt"] = @(NSDate.date.timeIntervalSince1970);
+    app[@"Fingerprint_Config"] = configuration;
     return [self saveApplication:app identifier:bundleID error:error];
   }
 }
@@ -393,6 +386,6 @@ static NSDictionary *SHDWSavedProfile(id data) {
 
 - (NSString *)deviceFingerprintForApplication:(NSString *)bundleID {
   NSDictionary *data = [self profileForBundleIdentifier:bundleID];
-  return data ? [SHDWFingerprintProfile displayIdentifierForData:data] : nil;
+  return data ? [SHDWFingerprintStore deviceFingerprintForData:data] : nil;
 }
 @end

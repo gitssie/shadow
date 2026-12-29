@@ -52,6 +52,16 @@ static NSMutableArray *calls, *events;
     NSString *command=arguments[0];
     NSString *call=[command isEqual:@"run"] ? arguments[3] : command;
     [calls addObject:call];
+    if ([call isEqual:@"recheck"] && ([failure isEqual:@"residue"] || [failure isEqual:@"unreadable"])) {
+        NSArray *remaining = [failure isEqual:@"residue"] ? @[@"files"] : @[];
+        *error=[NSError errorWithDomain:@"fixture" code:13 userInfo:@{@"step":@"files",@"remainingSteps":remaining}];return nil;
+    }
+    if ([failure isEqual:@"expired"] && [call isEqual:@"recheck"]) {
+        *error=[NSError errorWithDomain:@"fixture" code:13 userInfo:@{@"errorCode":@"invalid_session"}];return nil;
+    }
+    if ([failure isEqual:@"prepare-keychain"] && [call isEqual:@"prepare"]) {
+        *error=[NSError errorWithDomain:@"fixture" code:13 userInfo:@{@"step":@"keychain"}];return nil;
+    }
     if ([failure isEqual:call]) {
         *error=[NSError errorWithDomain:@"fixture" code:99 userInfo:@{NSLocalizedDescriptionKey:@"fixture failure",@"stateMayBePartial":@NO}];return nil;
     }
@@ -59,12 +69,13 @@ static NSMutableArray *calls, *events;
     return @{@"ok":@YES,@"token":@"stable-token",@"recheckVerified":@YES};
 }
 @end
+static TestCleanup *retryService;
 static NSUInteger test;
 static void Next(void);
 static void Run(NSArray *selected, NSArray *expected, BOOL success, void (^assertions)(NSError *)) {
     calls=[NSMutableArray new];events=[NSMutableArray new];
     NSDictionary *beforeConfig = [configuration copy];
-    TestCleanup *service=[[TestCleanup alloc]initWithBundleIdentifier:@"local.fixture.app"];
+    TestCleanup *service=retryService ?: [[TestCleanup alloc]initWithBundleIdentifier:@"local.fixture.app"];
     [service startWithSteps:selected progress:^(NSString *step,NSString *state,NSString *message) {
         assert(NSThread.isMainThread);[events addObject:[NSString stringWithFormat:@"%@:%@",step,state]];
     } completion:^(BOOL ok,NSError *error) {
@@ -80,10 +91,10 @@ static void Next(void) {
     switch(test++) {
     case 0:
         Run(@[@"fingerprint",@"receipts",@"keychain",@"web",@"preferences",@"files"],
-            @[@"inspect",@"prepare",@"files",@"preferences",@"web",@"keychain",@"receipts",@"refresh",@"finalize",@"recheck"],YES,^(NSError *e){assert(!e&&generation==1&&locked);});break;
+            @[@"inspect",@"prepare",@"files",@"preferences",@"web",@"keychain",@"receipts",@"finalize",@"recheck",@"refresh"],YES,^(NSError *e){assert(!e&&generation==1&&locked);});break;
     case 1:
         locked=YES;
-        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"unlock",@"refresh",@"finalize",@"recheck"],YES,^(NSError *e){assert(!e&&generation==2&&locked);});break;
+        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck",@"unlock",@"refresh"],YES,^(NSError *e){assert(!e&&generation==2&&locked);});break;
     case 2:
         enabled=NO;
         Run(@[@"fingerprint"],@[],NO,^(NSError *e){assert(e.code==4&&generation==2);});break;
@@ -97,7 +108,7 @@ static void Next(void) {
         failure=@"recheck";
         Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],NO,^(NSError *e){assert([events.lastObject isEqual:@"recheck:failed"]&&[e.userInfo[@"stateMayBePartial"]boolValue]);});break;
     case 6:
-        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"refresh",@"finalize",@"recheck"],YES,^(NSError *e){assert(generation==3&&locked);});break;
+        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"recheck",@"refresh"],YES,^(NSError *e){assert(generation==3&&locked);});break;
     case 7:
         Run(@[@"files",@"files"],@[],NO,^(NSError *e){assert(e.code==2);});break;
     case 8:
@@ -105,7 +116,7 @@ static void Next(void) {
         Run(@[@"files",@"keychain"],@[@"inspect",@"prepare"],NO,^(NSError *e){assert(![e.userInfo[@"stateMayBePartial"]boolValue]);});break;
     case 9:
         locked=YES;rejectRefresh=YES;
-        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"unlock",@"refresh",@"lock"],NO,^(NSError *e){assert(locked&&generation==3&&e.code==98);});break;
+        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"recheck",@"unlock",@"refresh",@"lock"],NO,^(NSError *e){assert(locked&&generation==3&&e.code==98);});break;
     case 10:
         failure=@"finalize";
         Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize"],NO,^(NSError *e){assert([events.lastObject isEqual:@"recheck:failed"]&&[e.userInfo[@"stateMayBePartial"]boolValue]);});break;
@@ -115,7 +126,7 @@ static void Next(void) {
         assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:NULL]);
         NSDictionary *archivedData = [[SHDWFingerprintStore.sharedStore profileForBundleIdentifier:@"local.fixture.app"] copy];
         NSDictionary *archivedConfig = [configuration copy];
-        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"refresh",@"finalize",@"recheck"],YES,^(NSError *e){
+        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck",@"refresh"],YES,^(NSError *e){
             assert(!e && generation==4 && locked);
             assert(![CurrentVendor() isEqual:archivedData[@"VendorIdentifier"]]);
             assert([archivedData[@"Generation"] unsignedIntegerValue]==3 && [configuration isEqual:archivedConfig]);
@@ -126,23 +137,67 @@ static void Next(void) {
         locked=YES;
         NSString *snapshot = [[@SHDW_FINGERPRINT_BACKUP_ROOT stringByAppendingPathComponent:@"local.fixture.app/snapshots"] stringByAppendingPathComponent:CurrentVendor()];
         assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:NULL]);
-        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"unlock",@"refresh",@"finalize",@"recheck"],YES,^(NSError *e){assert(!e && generation==5 && locked);});break;
+        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck",@"unlock",@"refresh"],YES,^(NSError *e){assert(!e && generation==5 && locked);});break;
     }
     case 13: {
         noOpRefresh=YES;
         NSString *snapshot = [[@SHDW_FINGERPRINT_BACKUP_ROOT stringByAppendingPathComponent:@"local.fixture.app/snapshots"] stringByAppendingPathComponent:CurrentVendor()];
         assert([NSFileManager.defaultManager createDirectoryAtPath:snapshot withIntermediateDirectories:YES attributes:nil error:NULL]);
-        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"refresh",@"finalize",@"recheck"],NO,^(NSError *e){assert(e.code==9 && generation==5 && locked);});break;
+        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"recheck",@"refresh"],NO,^(NSError *e){assert(e.code==9 && generation==5 && locked);});break;
     }
     case 14:
         noOpRefresh=YES;
         assert([NSFileManager.defaultManager removeItemAtPath:@SHDW_FINGERPRINT_BACKUP_ROOT error:NULL]);
-        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"refresh",@"finalize",@"recheck"],NO,^(NSError *e){assert(e.code==9 && generation==5 && locked);});break;
+        Run(@[@"fingerprint"],@[@"inspect",@"prepare",@"recheck",@"refresh"],NO,^(NSError *e){assert(e.code==9 && generation==5 && locked);});break;
     case 15:
         locked=YES;rejectGPS=YES;
         Run(@[@"files",@"fingerprint"],@[],NO,^(NSError *e){
             assert(e.code==97 && locked && generation==5 && ![e.userInfo[@"stateMayBePartial"]boolValue]);
         });break;
+    case 16:
+        rejectGPS=NO;
+        retryService=[[TestCleanup alloc]initWithBundleIdentifier:@"local.fixture.app"];
+        failure=@"recheck";
+        Run(@[@"files",@"fingerprint"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],NO,^(NSError *e){
+            assert(generation==5 && [events.lastObject isEqual:@"recheck:failed"]);
+        });break;
+    case 17:
+        Run(@[@"fingerprint",@"files"],@[@"recheck",@"refresh"],YES,^(NSError *e){
+            assert(generation==6 && locked && [events containsObject:@"files:completed"]);
+        });break;
+    case 18:
+        failure=@"finalize";
+        Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize"],NO,nil);break;
+    case 19:
+        Run(@[@"files"],@[@"finalize",@"recheck"],YES,nil);break;
+    case 20:
+        failure=@"recheck";
+        Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],NO,nil);break;
+    case 21:
+        Run(@[@"preferences"],@[@"inspect",@"prepare",@"preferences",@"recheck"],YES,nil);break;
+    case 22:
+        failure=@"prepare-keychain";
+        Run(@[@"files",@"keychain"],@[@"inspect",@"prepare"],NO,^(NSError *e){
+            assert([events.lastObject isEqual:@"keychain:failed"] && ![events containsObject:@"files:failed"]);
+        });break;
+    case 23:
+        failure=@"recheck";
+        Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],NO,nil);break;
+    case 24:
+        failure=@"expired";
+        Run(@[@"files"],@[@"recheck"],NO,nil);break;
+    case 25:
+        Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],YES,nil);break;
+    case 26:
+        failure=@"unreadable";
+        Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],NO,^(NSError *e){
+            assert([events.lastObject isEqual:@"files:failed"] && ![e.userInfo[@"remainingSteps"] count]);
+        });break;
+    case 27:
+        failure=@"residue";
+        Run(@[@"files"],@[@"recheck"],NO,^(NSError *e){assert([e.userInfo[@"remainingSteps"] count]==1);});break;
+    case 28:
+        Run(@[@"files"],@[@"inspect",@"prepare",@"files",@"finalize",@"recheck"],YES,nil);break;
     default:
         puts("cleanup service: ordered stages, automatic unlock/lock restoration, disabled preflight, optional refresh, backed replacement, configuration preservation and strict final recheck passed");exit(0);
     }
@@ -158,6 +213,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-cleanup-service-") as temp:
                     "-I" + str(root / "src/Shadow.framework/Headers"),
                     "-I" + str(root / "src/Shadow.app"),
                     str(path / "test.m"), str(root / "src/Shadow.app/Services/CleanupService.m"),
+                    str(root / "sdk/AppState/SHDWAppStateClient.m"),
                     str(root / "src/Shadow.app/Services/OperationCoordinator.m"),
                     str(root / "src/Shadow.app/Services/OwnershipDiagnostics.m"),
                     "-o", str(path / "test")], check=True)

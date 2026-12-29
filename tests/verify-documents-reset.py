@@ -81,7 +81,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     REJECT(StateResetDocuments(target,defaults,withFuture,YES));
     assert(SameBirth(beforeFuture,Info(documents)));
     defaults.failSync=YES;
-    REJECT(StateResetDocuments(target,defaults,[defaults dictionaryForKey:@"fixture.app"],YES));
+    // Reusing an unchanged baseline must not attempt another defaults write.
+    assert([StateResetDocuments(target,defaults,[defaults dictionaryForKey:@"fixture.app"],NO) isEqual:baseline]);
     defaults.failSync=NO;
     assert(SameBirth(beforeFuture,Info(documents)));
     NSDictionary *other=Target([base stringByAppendingPathComponent:@"two"]);

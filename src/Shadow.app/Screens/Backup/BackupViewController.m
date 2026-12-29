@@ -581,13 +581,6 @@ static NSString *ProgressTitle(NSDictionary *event) {
     }
     UILabel *title = [UILabel new]; title.text = item[@"title"]; title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium]; title.textColor = SHDWInk(); [title setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [nameViews addObject:title];
-    if ([item[@"deleteLocked"] boolValue]) {
-        UIImageView *locked = [[UIImageView alloc] initWithImage:SHDWSymbol(@"lock.fill", 11)]; locked.tintColor = SHDWAccent();
-        locked.contentMode = UIViewContentModeScaleAspectFit; locked.isAccessibilityElement = YES; locked.accessibilityLabel = SHDWText(@"Backup locked");
-        locked.accessibilityIdentifier = [@"backup.locked." stringByAppendingString:item[@"idfv"]];
-        [locked.widthAnchor constraintEqualToConstant:12].active = YES; [locked.heightAnchor constraintEqualToConstant:14].active = YES;
-        [nameViews addObject:locked];
-    }
     UIStackView *name = [[UIStackView alloc] initWithArrangedSubviews:nameViews]; name.spacing = 5; name.alignment = UIStackViewAlignmentCenter;
     UIImageView *fingerprint = [[UIImageView alloc] initWithImage:SHDWSymbol(@"touchid", 12)]; fingerprint.tintColor = [SHDWAccent() colorWithAlphaComponent:0.65]; fingerprint.contentMode = UIViewContentModeScaleAspectFit;
     UILabel *digest = [UILabel new]; digest.text = Abbreviate(item[@"digest"]); digest.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular]; digest.textColor = UIColor.secondaryLabelColor;
@@ -638,13 +631,6 @@ static NSString *ProgressTitle(NSDictionary *event) {
     for (UIView *view in @[name, fingerprint, digest, details, ordered, business, more]) { view.translatesAutoresizingMaskIntoConstraints = NO; [cell.contentView addSubview:view]; }
     [NSLayoutConstraint activateConstraints:@[[name.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [name.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10], [name.trailingAnchor constraintEqualToAnchor:ordered.leadingAnchor constant:-6], [business.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [business.widthAnchor constraintEqualToConstant:businessWidth], [business.heightAnchor constraintEqualToConstant:16], [business.trailingAnchor constraintEqualToAnchor:more.leadingAnchor constant:4], [ordered.widthAnchor constraintEqualToConstant:orderedWidth], [ordered.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [ordered.trailingAnchor constraintEqualToAnchor:business.leadingAnchor constant:hasOrderDate ? -4 : 0], [owner.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16], [owner.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.leadingAnchor constraintEqualToAnchor:regionAnchor.trailingAnchor constant:6], [fingerprint.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [fingerprint.widthAnchor constraintEqualToConstant:12], [fingerprint.heightAnchor constraintEqualToConstant:12], [digest.leadingAnchor constraintEqualToAnchor:fingerprint.trailingAnchor constant:6], [digest.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:5], [details.leadingAnchor constraintGreaterThanOrEqualToAnchor:digest.trailingAnchor constant:8], [details.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16], [details.centerYAnchor constraintEqualToAnchor:digest.centerYAnchor], [more.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-6], [more.centerYAnchor constraintEqualToAnchor:name.centerYAnchor], [more.widthAnchor constraintEqualToConstant:44], [more.heightAnchor constraintEqualToConstant:32]]]; cell.accessibilityIdentifier = [@"backup.snapshot." stringByAppendingString:item[@"idfv"]]; return cell;
 }
-- (void)applyUpdatedSnapshot:(NSDictionary *)snapshot {
-    NSMutableArray *items = [self.catalog mutableCopy];
-    for (NSUInteger i = 0; i < items.count; i++) if ([items[i][@"idfv"] isEqual:snapshot[@"idfv"]]) { items[i] = snapshot; break; }
-    self.catalog = items;
-    if ([self.currentBackup[@"idfv"] isEqual:snapshot[@"idfv"]]) self.currentBackup = snapshot;
-    [self.table reloadData]; [self updateControls];
-}
 - (void)backupCurrent {
     if (!self.action.enabled) return;
     [self finishSearchEditing]; [self collapseSelector];
@@ -678,8 +664,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
     if (!snapshot) return;
     [self finishSearchEditing]; [self collapseSelector];
     SHDWBackupActionsViewController *menu = [[SHDWBackupActionsViewController alloc] initWithApplication:self.selected snapshot:snapshot currentIDFV:self.liveIDFV]; __weak typeof(self) weakSelf = self;
-    __block NSDictionary *selectedSnapshot = snapshot;
-    menu.snapshotChanged = ^(NSDictionary *updated) { selectedSnapshot = updated; [weakSelf applyUpdatedSnapshot:updated]; };
+    NSDictionary *selectedSnapshot = snapshot;
     menu.selection = ^(NSString *action) {
         if ([action isEqual:@"restore"]) [weakSelf showRestore:selectedSnapshot];
         else if ([action isEqual:@"edit"]) [weakSelf editMetadata:selectedSnapshot];
@@ -690,7 +675,7 @@ static NSString *ProgressTitle(NSDictionary *event) {
     [self presentViewController:menu animated:YES completion:nil];
 }
 - (void)confirmDelete:(NSDictionary *)snapshot {
-    if ([snapshot[@"deleteLocked"] boolValue]) return;
+    if (!SHDWBackupCanDelete(snapshot)) return;
     SHDWDeleteBackupViewController *controller = [SHDWDeleteBackupViewController new]; controller.application = self.selected; controller.snapshot = snapshot;
     __weak typeof(self) weakSelf = self; controller.confirm = ^{ [weakSelf perform:@"delete" request:@{@"idfv":snapshot[@"idfv"]}]; };
     [self presentViewController:controller animated:YES completion:nil];

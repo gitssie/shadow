@@ -3,6 +3,10 @@
 static inline BOOL SHDWBackupPhoneOwned(NSDictionary *snapshot) {
     return [(snapshot[@"owner"] ?: @"phone") isEqual:@"phone"];
 }
+static inline BOOL SHDWBackupCanDelete(NSDictionary *snapshot) {
+    return SHDWBackupPhoneOwned(snapshot) && ![snapshot[@"restorePending"] boolValue] &&
+        [snapshot[@"businessStatus"] isEqual:@"dead"];
+}
 static inline BOOL SHDWBackupCanDiscard(NSArray<NSDictionary *> *catalog, NSString *currentIDFV) {
     NSString *current = [currentIDFV isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:currentIDFV].UUIDString : nil;
     if (!catalog || !current) return NO;

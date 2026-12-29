@@ -32,7 +32,7 @@ NSString *SHDWBackupStatusTitle(NSString *status) {
     if (!String(status)) return nil;
     NSDictionary *titles = @{
         SHDWBackupStatusBackingUp:@"Backing up data", SHDWBackupStatusBackedUp:@"Backup saved",
-        SHDWBackupStatusResetting:@"Cleaning", SHDWBackupStatusResetCompleted:@"Cleanup completed",
+        SHDWBackupStatusResetting:@"Cleaning",
         SHDWBackupStatusRestoring:@"Restoring data", SHDWBackupStatusIdentityPending:@"Restoring data",
         SHDWBackupStatusIdentityCommitted:@"Verifying backup", SHDWBackupStatusRestored:@"Restore completed"
     };
@@ -58,6 +58,7 @@ NSArray<NSDictionary *> *SHDWBackupDetailFields(NSDictionary *snapshot, NSString
     NSString *version = [system[@"Mode"] isEqual:@"native"] ? SHDWLocalizedText(@"Follow system") : (String(profile[@"Version"]) ?: String(system[@"ProfileID"]));
     NSDictionary *network = Dictionary(config[@"Network"]);
     NSString *tls = config ? SHDWLocalizedText([SHDWFingerprintConfiguration usesCurlTransportForConfiguration:@{@"Network":network ?: @{}}] ? @"Enabled" : @"Disabled") : nil;
+    NSString *privacy = config ? SHDWLocalizedText([SHDWFingerprintConfiguration usesNetworkPrivacyForConfiguration:config] ? @"Enabled" : @"Disabled") : nil;
     NSMutableArray *radios = [NSMutableArray new];
     if ([network[@"RadioTechnologies"] isKindOfClass:NSArray.class])
         for (NSString *radio in [SHDWFingerprintConfiguration supportedRadioTechnologies]) if ([network[@"RadioTechnologies"] containsObject:radio]) [radios addObject:radio.uppercaseString];
@@ -74,7 +75,7 @@ NSArray<NSDictionary *> *SHDWBackupDetailFields(NSDictionary *snapshot, NSString
         name,
         Row(@"iOS", version), Row(@"Region", Choice(localization[@"Region"])), Row(@"Time zone", Choice(localization[@"TimeZone"])),
         Row(@"Language", Choice(localization[@"Language"])), Row(@"Network", radios.count ? [radios componentsJoinedByString:@" / "] : nil),
-        Row(@"Receipt interception", receipt), Row(@"Advertising tracking", advertising), Row(@"TLS fingerprint", tls)
+        Row(@"Network privacy", privacy), Row(@"Receipt interception", receipt), Row(@"Advertising tracking", advertising), Row(@"TLS fingerprint", tls)
     ]];
     if (String(snapshot[@"error"])) [fields addObject:Row(@"Error", SHDWLocalizedText(snapshot[@"error"]))];
     [fields addObject:Row(@"Backup size", size)];

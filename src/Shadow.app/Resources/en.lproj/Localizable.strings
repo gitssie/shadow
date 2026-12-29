@@ -384,3 +384,5 @@
 "Invalid backup sort field." = "Invalid backup sort field.";
 "Invalid order date filter." = "Invalid order date filter.";
 "Invalid order date range." = "Invalid order date range.";
+
+"Only backups marked as Dead account can be deleted." = "Only backups marked as Dead account can be deleted.";

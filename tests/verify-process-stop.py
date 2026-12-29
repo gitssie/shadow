@@ -223,7 +223,14 @@ int main(void) { @autoreleasepool {
     }
 
     target=Fixture(YES);changeRegistryAt=2;Stop(target);Require(processes[@100]&&![signals containsObject:@100],@"registration race signalled another application");
-    target=Fixture(YES);[processes removeObjectForKey:@100];[processes removeObjectForKey:@200];Stop(target);Require(!signals.count,@"absent target signalled unrelated processes");
+    target=Fixture(YES);[processes removeObjectForKey:@100];[processes removeObjectForKey:@200];double beforeStop=now;
+    NSDictionary *absent=Stop(target);
+    Require(!signals.count && now==beforeStop && [absent[@"waitSeconds"] doubleValue]==0,@"absent target triggered signals or delays");
+
+    authorityChecks=0;
+    absent=StopAndSettle(target,2.0,^{ authorityChecks++; });
+    Require(authorityChecks && !signals.count && now==beforeStop && [absent[@"waitSeconds"] doubleValue]==0,
+            @"absent backup target skipped authority validation or waited");
 
     target=Fixture(NO);processes[@200][@"unknownOwner"]=@YES;recycleEnvironment=YES;Stop(target);Require([signals isEqual:@[@100]]&&processes[@200],@"classification paired stale environment with new identity");Unrelated();
     puts("process shutdown: bundle PID scope, unrelated unreadable processes, WebKit ownership, exit identity gaps, delayed flush, SIGTERM, timeout and PID reuse passed");

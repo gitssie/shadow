@@ -3,7 +3,6 @@
 #import "Services/OperationCoordinator.h"
 #import "Services/BackupPolicy.h"
 #import "Services/BackupPresentation.h"
-#import "Services/BackupService.h"
 #import "Appearance/Theme.h"
 
 @interface SHDWBackupActionsViewController ()
@@ -14,10 +13,6 @@
 @property(nonatomic, strong) UIStackView *actionsCard;
 @property(nonatomic, strong) UIStackView *detailsContent;
 @property(nonatomic, strong) UIButton *detailsButton;
-@property(nonatomic, strong) UIButton *lockButton;
-@property(nonatomic, strong) UIButton *deleteButton;
-@property(nonatomic, strong) SHDWBackupService *service;
-@property(nonatomic) BOOL lockSaving;
 @end
 
 @implementation SHDWBackupActionsViewController
@@ -35,15 +30,7 @@
     self.detailsButton.accessibilityLabel = SHDWText(@"Show backup details");
     self.detailsButton.accessibilityIdentifier = @"backup.details.toggle";
     [self.detailsButton addTarget:self action:@selector(toggleDetails) forControlEvents:UIControlEventTouchUpInside];
-    if (SHDWBackupPhoneOwned(self.snapshot)) {
-        self.lockButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        [self.lockButton setImage:SHDWSymbol(@"lock.open", 17) forState:UIControlStateNormal];
-        [self.lockButton setImage:SHDWSymbol(@"lock.fill", 17) forState:UIControlStateSelected];
-        self.lockButton.accessibilityIdentifier = @"backup.delete-lock";
-        [self.lockButton addTarget:self action:@selector(toggleDeleteLock) forControlEvents:UIControlEventTouchUpInside];
-        self.service = [[SHDWBackupService alloc] initWithBundleIdentifier:self.application.bundleIdentifier];
-        self.headerAccessoryButtons = @[self.lockButton, self.detailsButton];
-    } else self.headerAccessoryButtons = @[self.detailsButton];
+    self.headerAccessoryButtons = @[self.detailsButton];
     [super viewDidLoad];
     self.view.accessibilityIdentifier = @"backup.actions-sheet";
     UIStackView *card = [UIStackView new]; card.axis = UILayoutConstraintAxisVertical; card.backgroundColor = UIColor.whiteColor; card.layer.cornerRadius = 16; card.clipsToBounds = YES;
@@ -65,15 +52,15 @@
         button.accessibilityLabel = title.text;
         [NSLayoutConstraint activateConstraints:@[[icon.leadingAnchor constraintEqualToAnchor:button.leadingAnchor constant:16], [icon.centerYAnchor constraintEqualToAnchor:button.centerYAnchor], [icon.widthAnchor constraintEqualToConstant:20], [icon.heightAnchor constraintEqualToConstant:20], [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12], [title.trailingAnchor constraintEqualToAnchor:button.trailingAnchor constant:-16], [title.topAnchor constraintEqualToAnchor:button.topAnchor constant:12], [title.bottomAnchor constraintEqualToAnchor:button.bottomAnchor constant:-12]]];
         button.accessibilityIdentifier = [@"backup.action." stringByAppendingString:actions[index]];
-        button.enabled = index == 0 ? SHDWBackupCanRestore(self.snapshot, sameIDFV) :
-            (!pending && (deleting || (!unavailable && !(rechecking && activeWithoutBackup)))); button.alpha = button.enabled ? 1 : 0.4;
+        button.enabled = deleting ? SHDWBackupCanDelete(self.snapshot) :
+            index == 0 ? SHDWBackupCanRestore(self.snapshot, sameIDFV) :
+            (!pending && !unavailable && !(rechecking && activeWithoutBackup));
+        button.alpha = button.enabled ? 1 : 0.4;
         if (!SHDWBackupPhoneOwned(self.snapshot)) { button.enabled = NO; button.alpha = 0.4; }
-        if (deleting) self.deleteButton = button;
         [button addTarget:self action:@selector(selectAction:) forControlEvents:UIControlEventTouchUpInside]; [button.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES; [card addArrangedSubview:button];
     }
     self.actionsCard = card;
     [self.contentStack addArrangedSubview:card];
-    [self updateDeleteLock];
 }
 - (UIView *)detailField:(NSDictionary *)field {
     UIFont *font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1] scaledFontForFont:[UIFont systemFontOfSize:12]];
@@ -141,34 +128,6 @@
     }
     if (row.arrangedSubviews.count == 1) { UIView *blank = [UIView new]; [blank.heightAnchor constraintEqualToConstant:0].active = YES; [row addArrangedSubview:blank]; }
     return content;
-}
-- (void)updateDeleteLock {
-    BOOL locked = [self.snapshot[@"deleteLocked"] boolValue];
-    BOOL pending = [self.snapshot[@"restorePending"] boolValue];
-    self.lockButton.selected = locked; self.lockButton.enabled = !pending && !self.lockSaving;
-    self.lockButton.tintColor = locked ? SHDWAccent() : UIColor.secondaryLabelColor;
-    self.lockButton.accessibilityLabel = SHDWText(locked ? @"Unlock backup" : @"Lock backup");
-    self.deleteButton.enabled = SHDWBackupPhoneOwned(self.snapshot) && !pending && !locked && !self.lockSaving;
-    self.deleteButton.alpha = self.deleteButton.enabled ? 1 : 0.4;
-    self.actionsCard.userInteractionEnabled = !self.lockSaving;
-    self.closeButton.enabled = !self.lockSaving; self.modalInPresentation = self.lockSaving;
-}
-- (void)toggleDeleteLock {
-    if (self.lockSaving || self.finishing || !self.lockButton || [SHDWOperationCoordinator isRunning]) return;
-    self.lockSaving = YES; [self updateDeleteLock];
-    BOOL locked = ![self.snapshot[@"deleteLocked"] boolValue];
-    __weak typeof(self) weakSelf = self;
-    [self.service setDeleteLocked:locked forIDFV:self.snapshot[@"idfv"] completion:^(id result, NSError *error) {
-        typeof(self) self = weakSelf; if (!self) return;
-        self.lockSaving = NO;
-        if (!error) {
-            NSMutableDictionary *updated = [self.snapshot mutableCopy]; updated[@"deleteLocked"] = result[@"deleteLocked"];
-            self.snapshot = updated;
-            if (self.snapshotChanged) self.snapshotChanged(updated);
-        }
-        [self updateDeleteLock];
-        if (error) SHDWShowError(self, error);
-    }];
 }
 - (void)toggleDetails {
     if (self.finishing) return;
