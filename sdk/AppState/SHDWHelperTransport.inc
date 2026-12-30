@@ -155,7 +155,8 @@ static NSError *HelperFailure(SHDWHelperFailure code, NSDictionary *reply, BOOL 
         info[NSUnderlyingErrorKey] = [NSError errorWithDomain:info[@"sourceDomain"] code:[info[@"sourceCode"] integerValue] userInfo:source];
     }
     NSError *failure = [NSError errorWithDomain:@"me.jjolano.shadow.helper" code:code userInfo:info];
-    return uncertain || [reply[@"outcomeUnknown"] isEqual:@YES] ? UnknownError(failure) : failure;
+    BOOL unknown = uncertain || [reply[@"outcomeUnknown"] isEqual:@YES] || [info[@"errorCode"] isEqual:@"outcome_unknown"];
+    return unknown ? UnknownError(failure) : failure;
 }
 
 NSDictionary *SHDWRunHelper(NSString *path, NSArray<NSString *> *arguments, NSData *inputData,

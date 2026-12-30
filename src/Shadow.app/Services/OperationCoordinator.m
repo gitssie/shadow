@@ -11,7 +11,7 @@ static BOOL active;
 + (BOOL)beginOperation:(NSError **)error {
     @synchronized(self) {
         if (active) {
-            if (error) *error = [NSError errorWithDomain:@"me.jjolano.shadow.operations" code:1 userInfo:@{NSLocalizedDescriptionKey:SHDWLocalizedText(@"An operation is already running.")}];
+            if (error) *error = [NSError errorWithDomain:@"me.jjolano.shadow.operations" code:1 userInfo:@{@"errorCode":@"busy", NSLocalizedDescriptionKey:SHDWLocalizedText(@"An operation is already running.")}];
             return NO;
         }
         active = YES;

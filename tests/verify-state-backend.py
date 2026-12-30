@@ -53,7 +53,10 @@ static int FixtureSetGID(gid_t group){if(group!=501||getuid()!=501||geteuid()!=5
 static int FixtureSetGroups(int count,const gid_t *groups){if(count!=0||groups!=NULL||getuid()!=501||geteuid()!=501)abort();return 0;}
 static NSDictionary *fixtureOwners;
 static NSString *fixtureRoot;
-static int FixtureLstat(const char *path,struct stat *value){int result=lstat(path,value);if(!result){NSString *name=[NSString stringWithUTF8String:path];NSNumber *owner=fixtureOwners[name];if(owner){if(![name hasPrefix:[fixtureRoot stringByAppendingString:@"/"]])abort();value->st_uid=(uid_t)owner.unsignedIntValue;}}return result;}
+static BOOL fixtureNoMetadataRoot;
+static int FixtureLstat(const char *path,struct stat *value){
+    if (fixtureNoMetadataRoot && !strcmp(path,StateStorage.fileSystemRepresentation)) { errno=ENOENT; return -1; }
+    int result=lstat(path,value);if(!result){NSString *name=[NSString stringWithUTF8String:path];NSNumber *owner=fixtureOwners[name];if(owner){if(![name hasPrefix:[fixtureRoot stringByAppendingString:@"/"]])abort();value->st_uid=(uid_t)owner.unsignedIntValue;}}return result;}
 
 static NSMutableArray *database;
 static NSUInteger deletes,adds,updates;
@@ -216,6 +219,63 @@ static CFDictionaryRef FixtureExternalMultiple(CFArrayRef keys,CFStringRef domai
 - (BOOL)deleteBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error{(void)error;Check([bundle isEqual:@"local.fixture.app"]&&idfv.length==36,@"delete mapping changed identity");self.deletes++;return YES;}
 - (BOOL)recheckBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error{(void)error;Check([bundle isEqual:@"local.fixture.app"]&&idfv.length==36,@"verify mapping changed identity");self.verifications++;return YES;}
 @end
+@interface MetadataBackendFixture : NativeStateBackend
+@property NSUInteger applicationChecks, resolutions, workerReads;
+@property BOOL installed;
+@end
+@implementation MetadataBackendFixture
+- (void)requireInstalledApplication:(NSString *)identifier {
+    self.applicationChecks++;
+    Require(self.installed && [identifier isEqual:@"local.fixture.app"],@"Application is not installed");
+}
+- (NSDictionary *)resolveBundle:(NSString *)bundleID error:(NSError **)error {
+    (void)bundleID; (void)error; self.resolutions++; return @{};
+}
+- (NSString *)currentVendorIdentifierForTarget:(NSDictionary *)target error:(NSError **)error {
+    (void)target; (void)error; self.workerReads++; return @"";
+}
+@end
+static void MetadataTests(void) {
+    MetadataBackendFixture *backend=[MetadataBackendFixture new];
+    NSString *bundle=@"local.fixture.app", *first=@"AAAAAAAA-2222-3333-4444-555555555555";
+    NSString *second=@"BBBBBBBB-2222-3333-4444-555555555555";
+    backend.installed=YES; fixtureNoMetadataRoot=YES; externalReads=0;
+    externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":first.lowercaseString}};
+    NSError *error=nil;
+    NSDictionary *page=StateReadMetadata(backend,bundle,@"queryCatalog",@{@"offset":@100},&error);
+    Check(!backend.resolutions && !backend.workerReads,@"Manager page resolved backup resources or launched an identity worker");
+    Check(!error && [page[@"currentIDFV"] isEqual:first] && [page[@"nextOffset"] isEqual:@100] &&
+          backend.applicationChecks==1 && externalReads==1,@"page must check the selected app and read current preferences once");
+    externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":second},@"Fingerprint_Enabled":@NO};
+    NSDictionary *state=StateReadMetadata(backend,bundle,@"environmentState",@{@"idfv":first},&error);
+    Check(!error && [state[@"currentIDFV"] isEqual:second] && [state[@"selectedSnapshot"] isEqual:@{}] &&
+          !state[@"items"] && backend.applicationChecks==2 && externalReads==2,@"state reused a stale identity or loaded a page");
+    externalSettings=@{@"Fingerprint_Managed":@YES};
+    state=StateReadMetadata(backend,bundle,@"environmentState",@{},&error);
+    Check(!error && [state[@"currentIDFV"] isEqual:@""],@"registration without active identity was lost");
+    externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":@""}};
+    state=StateReadMetadata(backend,bundle,@"queryCatalog",@{},&error);
+    Check(!error && [state[@"currentIDFV"] isEqual:@""] && [state[@"currentSnapshot"] count]==0,
+          @"legacy blank Manager identity should not hide saved backups");
+    Check(Reject(^{StateReadExternalIdentity(bundle);}),@"empty external identity changed validation semantics");
+    for (id invalid in @[@{},@{@"Fingerprint_Data":@{@"VendorIdentifier":@"bad"}},@{@"Fingerprint_Data":@{@"VendorIdentifier":@1}},@{@"Fingerprint_Data":@"bad"}]) {
+        externalSettings=invalid; error=nil;
+        Check(!StateReadMetadata(backend,bundle,@"queryCatalog",@{},&error) && error,@"unregistered or malformed Manager identity accepted");
+    }
+    externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":first}};
+    externalSyncFailure=YES; error=nil;
+    Check(!StateReadMetadata(backend,bundle,@"environmentState",@{},&error) && error,@"synchronization failure lost");
+    externalSyncFailure=NO; backend.installed=NO; error=nil;
+    NSUInteger reads=externalReads;
+    Check(!StateReadMetadata(backend,bundle,@"queryCatalog",@{},&error) && error && externalReads==reads,
+          @"missing app passed Manager eligibility or read preferences");
+    error=nil; externalSettings=nil;
+    NSDictionary *external=StateReadMetadata(backend,bundle,@"externalEnvironmentState",@{},&error);
+    Check(!error && [external[@"current_idfv"] isEqual:@""] && externalReads==reads+1,@"external context for absent application changed");
+    Check(!backend.resolutions && !backend.workerReads,@"metadata queries used backup workers");
+    fixtureNoMetadataRoot=NO;
+    puts("metadata: registered app lookup, fresh mobile state, no full resolution or worker passed");
+}
 static void ExternalTests(NSString *base){
     NSString *bundle=@"local.fixture.app",*uuid=@"11111111-2222-3333-4444-555555555555";externalSettings=nil;externalReads=0;Check([StateReadExternalIdentity(bundle)isEqual:@""],@"missing identity is explicit empty wire value");
     externalSettings=@{@"Fingerprint_Data":@{@"VendorIdentifier":uuid}};Check([StateReadExternalIdentity(bundle)isEqual:uuid]&&externalReads==2,@"token-independent identity query");
@@ -237,14 +297,36 @@ static void ExternalTests(NSString *base){
     Check(Reject(^{ StateRequest("!", NO); }) && Reject(^{ StateRequest("!", YES); }),
           @"malformed action request accepted");
     ValidateStateRequest(@"restore", restoreRequest);
-    ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@0});
+    ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@NO});
+    Check(SHDWSaveCurrentOrDefault(@{}) && !SHDWSaveCurrentOrDefault(@{@"saveCurrent":@NO}) &&
+          SHDWSaveCurrentOrDefault(@{@"saveCurrent":@YES}),
+          @"save-current omitted/explicit semantics changed");
+    ValidateStateRequest(@"environmentState", @{});
+    ValidateStateRequest(@"environmentState", @{@"idfv":uuid});
+    Check(Reject(^{ ValidateStateRequest(@"environmentState", @{@"idfv":@""}); }) &&
+          Reject(^{ ValidateStateRequest(@"environmentState", @{@"idfv":@"bad"}); }) &&
+          Reject(^{ ValidateStateRequest(@"environmentState", @{@"limit":@1}); }), @"state accepted invalid query");
+    Check([SHDWAdvertisedActions() containsObject:@"externalEnvironmentState"] &&
+          !SHDWActionOptions(@"catalog") && !SHDWActionOptions(@"externalCatalog") &&
+          ![SHDWAdvertisedActions() containsObject:@"environmentState"] &&
+          ![SHDWAdvertisedActions() containsObject:@"queryCatalog"] &&
+          [SHDWAdvertisedActions() containsObject:@"discardAndReset"], @"manager helpers exposed as external actions");
     Check(Reject(^{ ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@2}); }) &&
           Reject(^{ ValidateStateRequest(@"setDeleteLocked", @{@"idfv":uuid, @"deleteLocked":@1}); }) &&
-          Reject(^{ ValidateStateRequest(@"catalog", @{@"includeCurrentIDFV":@0}); }),
-          @"action boolean compatibility changed");
+          Reject(^{ ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@0}); }) &&
+          Reject(^{ ValidateStateRequest(@"restore", @{@"idfv":uuid, @"saveCurrent":@1}); }),
+          @"action accepted a numeric Boolean");
     Check([StateActionKeys(@"restore") isEqual:@[@"idfv", @"saveCurrent"]] &&
           [StateActionKeys(@"backupAndReset") isEqual:@[@"idfv"]] &&
           [StateActionKeys(@"discardAndReset") isEqual:@[@"idfv"]], @"unexpected restore or reset parameters");
+    Check(Reject(^{ ValidateStateRequest(@"catalog", @{}); }) &&
+          Reject(^{ StateExternalCommand(bundle, @"externalCatalog", @{}); }) &&
+          Reject(^{ StateExternalCommand(bundle, @"externalEnvironmentState", @{@"limit":@1}); }),
+          @"retired or invalid metadata action reached storage");
+    Check(!StateExternalKeys(@"externalEnvironmentState").count &&
+          [StateExternalKeys(@"externalQueryCatalog") containsObject:@"businessStatus"] &&
+          ![StateExternalKeys(@"externalQueryCatalog") containsObject:@"refresh"] &&
+          [StateExternalKeys(@"externalBackupDetail") isEqual:@[@"idfv"]], @"invalid metadata query keys");
     Check([StateExternalKeys(@"externalDelete") containsObject:@"requester"] &&
           ![StateExternalKeys(@"externalOwnership") containsObject:@"requester"] &&
           !StateExternalKeys(@"externalBackupOverview").count, @"external request keys changed");
@@ -440,11 +522,11 @@ static void AnchorTests(NSString *root){
 static void CatalogProjectionTests(void) {
     NSDictionary *bad=@{@"idfv":@"11111111-1111-4111-8111-111111111111",@"unavailable":@YES,@"error":@"corrupt",@"date":NSDate.date,@"recoverySource":@NO};
     NSDictionary *good=@{@"idfv":@"22222222-2222-4222-8222-222222222222",@"finalizationPending":@YES,@"recoverySource":@YES,@"archiveInfo":@{@"archiveSize":@42},@"stateArchiveInfo":@{@"archiveSize":@8}};
-    NSArray *catalog=StateConciseCatalog(@[bad,good]);
+    NSArray *catalog = @[SHDWAppStateCatalogEntry(bad, NULL), SHDWAppStateCatalogEntry(good, NULL)];
     Check(catalog.count==2&&[catalog[0][@"unavailable"]boolValue]&&[catalog[0][@"error"]isEqual:@"corrupt"]&&[catalog[0][@"size"]isEqual:@0],@"corrupt snapshot status lost in catalog transport");
     Check([catalog[1][@"finalizationPending"]boolValue]&&[catalog[1][@"size"]isEqual:@50],@"pending finalization status lost in catalog transport");
 }
-int main(int argc,const char **argv){@autoreleasepool{CatalogProjectionTests();Check(argc==2,@"fixture directory argument");ExternalTests([NSString stringWithUTF8String:argv[1]]);ActiveFingerprintTests([NSString stringWithUTF8String:argv[1]]);KeychainTests();NativePreferenceTests([NSString stringWithUTF8String:argv[1]]);FingerprintTests();ResetBaselineFingerprintTests([NSString stringWithUTF8String:argv[1]]);WorkerReplacementTests([NSString stringWithUTF8String:argv[1]]);AnchorTests([NSString stringWithUTF8String:argv[1]]);return 0;}}
+int main(int argc,const char **argv){@autoreleasepool{CatalogProjectionTests();MetadataTests();Check(argc==2,@"fixture directory argument");ExternalTests([NSString stringWithUTF8String:argv[1]]);ActiveFingerprintTests([NSString stringWithUTF8String:argv[1]]);KeychainTests();NativePreferenceTests([NSString stringWithUTF8String:argv[1]]);FingerprintTests();ResetBaselineFingerprintTests([NSString stringWithUTF8String:argv[1]]);WorkerReplacementTests([NSString stringWithUTF8String:argv[1]]);AnchorTests([NSString stringWithUTF8String:argv[1]]);return 0;}}
 '''
 
 

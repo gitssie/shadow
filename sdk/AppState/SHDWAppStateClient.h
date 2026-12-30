@@ -4,7 +4,9 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^SHDWAppStateClientProgress)(NSDictionary *event);
 // Synchronous transport; invoke on a worker queue. Progress uses the calling queue.
 // The installed Shadow helper owns all storage and device operations.
-// queryCatalog serves Manager; externalQueryCatalog exposes indexed pages without refresh.
+// Manager uses queryCatalog for pages and environmentState for current, recovery
+// and optional selected (idfv) summaries. externalQueryCatalog forbids refresh.
+// externalEnvironmentState takes an empty request and returns current and recovery summaries.
 // externalBackupDetail returns saved metadata and the optional Fingerprint_Data binary plist.
 // Errors preserve errorCode (stable machine string), sourceDomain/sourceCode,
 // optional posixCode, helperDetails, stateMayBePartial and outcomeUnknown.

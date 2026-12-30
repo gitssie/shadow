@@ -11,7 +11,17 @@ harness = fixtures["HARNESS"].replace("int main(", "int OriginalFixtureMain(")
 harness += r'''
 #import "Index.h"
 #import "BackupStatus.h"
-static NSUInteger payloadReads;
+static NSUInteger payloadReads, pageReads;
+static IMP originalQuery, originalSummary;
+static NSUInteger summaryReads;
+static NSDictionary *ObservedSummary(id index, SEL selector, NSString *bundle, NSString *identifier, NSError **error) {
+    summaryReads++;
+    return ((NSDictionary *(*)(id,SEL,NSString *,NSString *,NSError **))originalSummary)(index,selector,bundle,identifier,error);
+}
+static NSDictionary *ObservedPage(id index, SEL selector, NSString *bundle, NSDictionary *query, NSString *current, NSError **error) {
+    pageReads++;
+    return ((NSDictionary *(*)(id,SEL,NSString *,NSDictionary *,NSString *,NSError **))originalQuery)(index,selector,bundle,query,current,error);
+}
 static IMP originalPayloadRead;
 static NSDictionary *ObservedPayloadRead(id cls, SEL selector, NSString *path, NSDictionary *info, NSArray *names, NSError **error) {
     payloadReads++;
@@ -69,10 +79,54 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSDictionary *overview = [store backupOverviewBundle:BID error:&error];
     Check([overview[@"backup_count"] isEqual:@3] && payloadReads == 6, @"overview missed legacy snapshots before first page");
     Check([[store backupOverviewBundle:BID error:&error][@"backup_count"] isEqual:@3] && payloadReads == 6, @"warm overview rescanned archives");
+    Method queryMethod = class_getInstanceMethod(SHDWAppStateIndex.class, @selector(queryBundle:query:currentIDFV:error:));
+    originalQuery = method_setImplementation(queryMethod, (IMP)ObservedPage);
+    Method summaryMethod = class_getInstanceMethod(SHDWAppStateIndex.class,@selector(summaryForBundle:idfv:error:));
+    originalSummary = method_setImplementation(summaryMethod,(IMP)ObservedSummary);
     NSDictionary *page=Page(store,@{@"limit":@1});Check([page[@"total"]isEqual:@3]&&[page[@"items"]count]==1&&[page[@"hasMore"]boolValue],@"initial pagination");Check([page[@"items"][0][@"idfv"]isEqual:A],@"active backup not first");Check(page[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanTrue&&page[@"currentSnapshot"][@"deleteLocked"]==(__bridge id)kCFBooleanTrue,@"migration lost manifest deletion lock or boolean type");Check(payloadReads==6,@"initial migration did not read all applications identity payloads");
     Check([page[@"items"][0][@"appleRelayEmail"]isEqual:relay]&&[page[@"currentSnapshot"][@"appleRelayEmail"]isEqual:relay],@"index rebuild lost relay email");
     Check([page[@"currentSnapshot"][@"icloudAppleID"]isEqual:firstAppleID],@"index rebuild lost first iCloud Apple ID");
     for(NSString *path in before)Check([before[path]isEqual:[NSData dataWithContentsOfFile:path]],@"index changed original backup bytes");
+    Check(summaryReads==0,@"page re-read its own active row from the index");
+    method_setImplementation(summaryMethod, originalSummary);
+    NSDictionary *contextResult=[store environmentStateForBundle:BID selectedIDFV:B.lowercaseString error:&error];
+    Check([contextResult[@"currentSnapshot"] isEqual:page[@"currentSnapshot"]] &&
+          [contextResult[@"selectedSnapshot"][@"idfv"] isEqual:B] && !contextResult[@"selectedSnapshot"][@"Fingerprint_Data"] &&
+          !contextResult[@"items"] && !contextResult[@"total"] && !contextResult[@"hasMore"] && !contextResult[@"nextOffset"],
+          @"exact lookup lost off-page selection or loaded page data");
+    contextResult=[store environmentStateForBundle:BID selectedIDFV:A error:&error];
+    Check([contextResult[@"selectedSnapshot"] isEqual:contextResult[@"currentSnapshot"]], @"current selection mismatch");
+    contextResult=[store environmentStateForBundle:BID selectedIDFV:nil error:&error];
+    Check(!contextResult[@"selectedSnapshot"] && !contextResult[@"items"] && payloadReads==6, @"context query read archives or a page");
+    NSString *absent=NSUUID.UUID.UUIDString;
+    contextResult=[store environmentStateForBundle:BID selectedIDFV:absent error:&error];
+    Check([contextResult[@"selectedSnapshot"] isEqual:@{}] && !error, @"missing selection inherited another row");
+    contextResult=[store environmentStateForBundle:@"other.missing" selectedIDFV:A error:&error];
+    Check([contextResult[@"selectedSnapshot"] isEqual:@{}] && ![contextResult[@"currentSnapshot"] count] && !contextResult[@"items"],
+          @"missing bundle returned stale records");
+    Check(![store environmentStateForBundle:BID selectedIDFV:@"bad" error:&error] &&
+          [error.userInfo[@"errorCode"] isEqual:@"invalid_request"], @"malformed ID accepted");
+    error=nil;
+    Check(pageReads == 1, @"a point lookup executed a page/count query");
+    method_setImplementation(queryMethod, originalQuery);
+    current=@"";
+    NSDictionary *withoutCurrent=Page(store,@{});
+    Check([withoutCurrent[@"items"] count]==3 && [withoutCurrent[@"total"] isEqual:@3] &&
+          [withoutCurrent[@"currentIDFV"] isEqual:@""] && [withoutCurrent[@"currentSnapshot"] isEqual:@{}],
+          @"a blank current identity should leave all backups visible and none selected");
+    NSDictionary *savedWithoutActive=[store environmentStateForBundle:BID selectedIDFV:B error:&error];
+    Check(!error && [savedWithoutActive[@"currentSnapshot"] isEqual:@{}] &&
+          [savedWithoutActive[@"selectedSnapshot"][@"idfv"] isEqual:B], @"point lookup required an active environment");
+    Check(![store environmentStateForBundle:BID selectedIDFV:@"" error:&error] &&
+          [error.userInfo[@"errorCode"] isEqual:@"invalid_request"], @"blank requested ID accepted");
+    error=nil;
+    current=A;
+    NSDictionary *emptyPage = [store queryCatalogBundle:@"other.missing" query:@{@"offset":@100} error:&error];
+    Check(!error && [emptyPage[@"items"] isEqual:@[]] && [emptyPage[@"total"] isEqual:@0] &&
+          [emptyPage[@"nextOffset"] isEqual:@100] && [emptyPage[@"hasMore"] isEqual:@NO],
+          @"missing bundle did not preserve offset for an empty continuation");
+    for (NSString *path in before)
+        Check([before[path] isEqual:[NSData dataWithContentsOfFile:path]], @"point lookup changed a backup");
     NSDictionary *detail=[store backupDetailBundle:BID idfv:A error:&error];
     Check(detail && [detail[@"Fingerprint_Data"]isKindOfClass:NSData.class] && [detail[@"idfv"]isEqual:A],@"indexed detail must return the saved fingerprint BLOB");
     NSDictionary *decoded=[NSPropertyListSerialization propertyListWithData:detail[@"Fingerprint_Data"] options:0 format:NULL error:&error];
@@ -90,10 +144,12 @@ int main(int argc,const char **argv) {@autoreleasepool {
     page=Page(store,@{@"search":@"  summer  "});Check([page[@"total"]isEqual:@1]&&[page[@"items"][0][@"idfv"]isEqual:B],@"title/note case-insensitive search");
     Check([page[@"items"][0][@"appleRelayEmail"]isEqual:@"alternate@private.icloud.com"],@"index lost plain relay email");
     Check([Page(store,@{@"search":relay})[@"total"]isEqual:@0],@"backup search included relay email");
-    page=Page(store,@{@"region":@"FR",@"limit":@1,@"offset":@1});Check([page[@"total"]isEqual:@2]&&[page[@"items"]count]==1&&! [page[@"hasMore"]boolValue],@"JSON region filtering and second page");Check(payloadReads==warm,@"warm search/list decoded state archives");
+    page=Page(store,@{@"expression":@"region = ?",@"args":@[@"FR"],@"limit":@1,@"offset":@1});Check([page[@"total"]isEqual:@2]&&[page[@"items"]count]==1&&! [page[@"hasMore"]boolValue],@"JSON region filtering and second page");Check(payloadReads==warm,@"warm search/list decoded state archives");
     for(NSDictionary *query in @[@{@"limit":@0},@{@"limit":@YES},@{@"offset":@(-1)},@{@"limit":@201},@{@"search":@42},@{@"refresh":@1},@{@"unknown":@YES}]){error=nil;Check(![store queryCatalogBundle:BID query:query error:&error]&&[error.userInfo[@"errorCode"]isEqual:@"invalid_request"],@"malformed query accepted");}
     Check([store editBundle:BID idfv:A metadata:@{@"title":@"Renamed",@"note":@"updated note"} error:&error],error.localizedDescription);page=Page(store,@{@"search":@"renamed"});Check([page[@"total"]isEqual:@1],@"edit did not update index");Check(page[@"items"][0][@"deleteLocked"]==(__bridge id)kCFBooleanTrue,@"edit lost deletion lock");
     int heldLock=open([[root stringByAppendingPathComponent:@".index"]stringByAppendingPathComponent:@".lock"].fileSystemRepresentation,O_RDWR);Check(heldLock>=0&&!flock(heldLock,LOCK_EX|LOCK_NB),@"hold advisory index writer lock");
+    Check(![store environmentStateForBundle:BID selectedIDFV:A error:&error] && error,
+          @"contended index was reported as an empty or available environment");
     NSData *beforeBusy=[NSData dataWithContentsOfFile:SnapshotPath(root,A,@"manifest.plist")];error=nil;
     Check(![store editBundle:BID idfv:A metadata:@{@"title":@"Renamed after busy index",@"note":@"metadata committed\0tail"} error:&error]&&error!=nil,@"contended index gate did not reject before source write");
     Check([beforeBusy isEqual:[NSData dataWithContentsOfFile:SnapshotPath(root,A,@"manifest.plist")]],@"index contention changed source manifest before gate");
@@ -105,7 +161,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
     current=B;backend.fingerprint=IndexedFP(B,@"GB");Reset(backend);Check([store restoreBundle:BID idfv:A saveCurrent:YES error:&error]!=nil,error.localizedDescription);current=A;page=Page(store,@{});Check([page[@"currentSnapshot"][@"status"]isEqual:SHDWBackupStatusRestored],@"restore completion status not persisted");
     Check([store editBusinessBundle:BID idfv:B business:@{@"businessStatus":@"dead",@"businessNote":@""} error:&error],error.localizedDescription);
     Check([store deleteBundle:BID idfv:B error:&error],error.localizedDescription);page=Page(store,@{});Check([page[@"total"]isEqual:@2],@"delete not removed from index");
-    NSString *state=SnapshotPath(root,C,@"state.tar.zst"),*held=[state stringByAppendingString:@".held"];Check(!rename(state.fileSystemRepresentation,held.fileSystemRepresentation),@"temporarily remove source archive");page=Page(store,@{@"refresh":@YES,@"search":@"Paris second"});Check([page[@"items"][0][@"unavailable"]boolValue],@"refresh concealed missing source archive");Check(!rename(held.fileSystemRepresentation,state.fileSystemRepresentation),@"restore source archive");
+    NSString *state=SnapshotPath(root,C,@"state.tar.zst"),*held=[state stringByAppendingString:@".held"];Check(!rename(state.fileSystemRepresentation,held.fileSystemRepresentation),@"temporarily remove source archive");page=Page(store,@{@"refresh":@YES,@"search":@"Paris second"});Check([page[@"items"][0][@"unavailable"]boolValue],@"refresh concealed missing source archive");
+    Check([[[store environmentStateForBundle:BID selectedIDFV:C error:&error] objectForKey:@"selectedSnapshot"][@"unavailable"] boolValue],
+          @"point lookup concealed missing source archive");
+    Check(!rename(held.fileSystemRepresentation,state.fileSystemRepresentation),@"restore source archive");
     page=Page(store,@{@"refresh":@YES});Check([page[@"total"]isEqual:@2],@"refresh lost valid backup");current=@"44444444-4444-4444-8444-444444444444";page=Page(store,@{});Check([page[@"currentIDFV"]isEqual:current]&&![page[@"currentSnapshot"]count],@"unbacked current IDFV missing or presented as a saved backup");
     SHDWAppStateIndex *dirty=[[SHDWAppStateIndex alloc]initWithRoot:root ownerUID:geteuid() ownerGID:getegid() error:&error];Check(dirty!=nil,error.localizedDescription);Check([dirty markMigrationRequired:&error],@"mark interrupted index mutation");[dirty close];
     NSString *changedManifest=SnapshotPath(root,C,@"manifest.plist");NSMutableDictionary *changed=[[NSDictionary dictionaryWithContentsOfFile:changedManifest]mutableCopy];changed[@"title"]=@"Recovered Paris second";Check([changed writeToFile:changedManifest atomically:YES]&&!chmod(changedManifest.fileSystemRepresentation,0600),@"simulate source commit before index update");
@@ -142,7 +201,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSDictionary *business=@{@"businessStatus":@"ordered",@"orderedAt":@1796364000.5,@"businessNote":@"Business note: waiting for shipment"};
     Check([businessStore editBusinessBundle:BID idfv:A business:business error:&error],error.localizedDescription);
     for(NSString *name in businessFiles)Check([businessFiles[name]isEqual:[NSData dataWithContentsOfFile:SnapshotPath(businessRoot,A,name)]],@"business edit changed snapshot bytes");
-    page=Page(businessStore,@{@"businessStatus":@"ordered",@"search":@"waiting for shipment",@"orderedFrom":@1796364000,@"orderedTo":@1796364001,@"sortBy":@"orderedAt"});
+    page=Page(businessStore,@{@"expression":@"businessStatus = ? AND orderedAt >= ? AND orderedAt < ?",@"args":@[@"ordered",@1796364000,@1796364001],@"search":@"waiting for shipment",@"sortBy":@"orderedAt"});
     Check([page[@"total"]isEqual:@1],@"business query did not match state/note/order date");
     NSDictionary *businessRow=page[@"items"][0];
     Check([businessRow[@"businessNote"]isEqual:business[@"businessNote"]]&&[businessRow[@"note"]isEqual:@"Snapshot note"],@"business note mixed with snapshot note");

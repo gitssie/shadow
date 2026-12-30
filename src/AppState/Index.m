@@ -1,4 +1,5 @@
 #import "Index.h"
+#import "BackupStatus.h"
 #import "../../sdk/AppState/SHDWAppStateCatalogQuery.h"
 #import "../../sdk/AppState/SHDWAppStateBusiness.h"
 #include <fcntl.h>
@@ -12,12 +13,35 @@ static NSString *const IndexColumns =
     @"bundleID,idfv,title,note,date,version,build,digest,owner,size,Fingerprint_Data,"
      "Fingerprint_Config,status,deleteLocked,businessStatus,orderedAt,businessNote,businessUpdatedAt,appleRelayEmail,icloudAppleID";
 
+typedef NS_ENUM(NSUInteger, IndexProjection) {
+    IndexSummary,
+    IndexDecoded,
+    IndexRaw
+};
+
+static NSString *ColumnsForProjection(IndexProjection projection) {
+    if (projection != IndexSummary) return IndexColumns;
+    return [IndexColumns stringByReplacingOccurrencesOfString:@"Fingerprint_Data,"
+                                                 withString:@"NULL AS Fingerprint_Data,"];
+}
+
 static BOOL IndexError(NSError **error, NSString *message) {
     if (error)
         *error = [NSError errorWithDomain:@"me.jjolano.shadow.app-state.index"
                                      code:1
                                  userInfo:@{NSLocalizedDescriptionKey : message}];
     return NO;
+}
+static BOOL ReportIndexCorruption(int result, NSError **error) {
+    if (result != SQLITE_CORRUPT && result != SQLITE_NOTADB) return NO;
+    if (error)
+        *error = [NSError errorWithDomain:@"me.jjolano.shadow.app-state.index" code:1
+                                 userInfo:@{NSLocalizedDescriptionKey : @"Backup index is corrupt.",
+                                            @"errorCode" : @"index_corrupt"}];
+    return YES;
+}
+static void IndexReadError(NSError **error, int result, NSString *message) {
+    if (!ReportIndexCorruption(result, error)) IndexError(error, message);
 }
 static BOOL PrivateFile(int fd, uid_t uid, gid_t gid, BOOL directory) {
     struct stat st;
@@ -72,43 +96,6 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
 }
 @end
 @implementation SHDWAppStateIndex
-+ (NSDictionary *)catalogMetadataAtRoot:(NSString *)root ownerUID:(uid_t)uid ownerGID:(gid_t)gid
-                                  bundle:(NSString *)bundle idfv:(NSString *)idfv {
-    NSString *path = [root stringByAppendingPathComponent:@".index"];
-    int directory = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    int lock = -1, file = -1;
-    sqlite3 *db = NULL;
-    sqlite3_stmt *row = NULL;
-    @try {
-        if (!PrivateFile(directory, uid, gid, YES)) return nil;
-        // Catalog enumeration already holds the bundle lock. Never wait on an index writer.
-        lock = openat(directory, ".lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (!PrivateFile(lock, uid, gid, NO) || flock(lock, LOCK_SH | LOCK_NB)) return nil;
-        file = openat(directory, "backup-index.sqlite", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (!PrivateFile(file, uid, gid, NO)) return nil;
-        int flags = SQLITE_OPEN_READONLY;
-#ifdef SQLITE_OPEN_NOFOLLOW
-        flags |= SQLITE_OPEN_NOFOLLOW;
-#endif
-        NSString *database = [path stringByAppendingPathComponent:@"backup-index.sqlite"];
-        if (sqlite3_open_v2(database.fileSystemRepresentation, &db, flags, NULL) != SQLITE_OK) return nil;
-        const char *sql = "SELECT title,note,size,status FROM backup_entries WHERE bundleID=? AND idfv=? "
-                          "AND (SELECT user_version FROM pragma_user_version)=1";
-        if (sqlite3_prepare_v2(db, sql, -1, &row, NULL) != SQLITE_OK ||
-            Bind(row, 1, bundle) != SQLITE_OK || Bind(row, 2, idfv) != SQLITE_OK ||
-            sqlite3_step(row) != SQLITE_ROW) return nil;
-        NSString *title = ColumnText(row, 0), *note = ColumnText(row, 1), *status = ColumnText(row, 3);
-        sqlite3_int64 size = sqlite3_column_int64(row, 2);
-        if (!title.length || !note || !status.length || size < 0) return nil;
-        return @{@"title":title, @"note":note, @"size":@(size), @"status":status};
-    } @finally {
-        sqlite3_finalize(row);
-        if (db) sqlite3_close_v2(db);
-        if (file >= 0) close(file);
-        if (lock >= 0) close(lock);
-        if (directory >= 0) close(directory);
-    }
-}
 - (instancetype)initWithRoot:(NSString *)root
                     ownerUID:(uid_t)uid
                     ownerGID:(gid_t)gid
@@ -218,7 +205,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     free(canonical);
     int result = SQLITE_OK;
     if (![self openDatabaseAtPath:path verify:recover result:&result error:error]) {
-        if (!recover || (result != SQLITE_CORRUPT && result != SQLITE_NOTADB))
+        if (!ReportIndexCorruption(result, error) || !recover)
             return nil;
         if (_database) {
             sqlite3_close_v2(_database);
@@ -298,7 +285,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         sqlite3_finalize(check);
         if (!valid) {
             *result = code == SQLITE_ROW ? SQLITE_CORRUPT : code;
-            return IndexError(error, @"Backup index is corrupt.");
+            return IndexError(error, @"Cannot verify backup index.");
         }
     }
     // Older iOS JSON1 requires trusted schema for CHECKs and expression indexes.
@@ -448,8 +435,9 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         IndexError(error, @"Backup index is closed.");
         return NULL;
     }
-    if (sqlite3_prepare_v2(_database, sql.UTF8String, -1, &statement, NULL) != SQLITE_OK) {
-        IndexError(error, @"Cannot query backup index.");
+    int result = sqlite3_prepare_v2(_database, sql.UTF8String, -1, &statement, NULL);
+    if (result != SQLITE_OK) {
+        IndexReadError(error, result, @"Cannot query backup index.");
         return NULL;
     }
     for (NSUInteger i = 0; i < values.count; i++) {
@@ -661,28 +649,36 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         if (value)
             entry[keys[i]] = value;
     }
+    // Existing databases can still contain the former completed-reset label.
+    if ([entry[@"status"] isEqual:@"reset_completed"]) entry[@"status"] = SHDWBackupStatusBackedUp;
     return entry;
 }
-- (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error {
-    return [self entryForBundle:bundle idfv:idfv rawData:NO error:error];
-}
-- (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv rawData:(BOOL)rawData error:(NSError **)error {
+- (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv projection:(IndexProjection)projection error:(NSError **)error {
     sqlite3_stmt *s = [self prepare:[NSString stringWithFormat:
-                                     @"SELECT %@ FROM backup_entries WHERE bundleID=? AND idfv=?", IndexColumns]
+                                     @"SELECT %@ FROM backup_entries WHERE bundleID=? AND idfv=?", ColumnsForProjection(projection)]
                              values:@[ bundle, idfv ]
                               error:error];
     if (!s)
         return nil;
     int result = sqlite3_step(s);
-    NSMutableDictionary *entry = result == SQLITE_ROW ? [[self readEntry:s includeData:!rawData] mutableCopy] : [NSMutableDictionary new];
-    if (result == SQLITE_ROW && rawData && sqlite3_column_type(s, 10) != SQLITE_NULL)
+    NSMutableDictionary *entry = result == SQLITE_ROW ? [[self readEntry:s includeData:projection == IndexDecoded] mutableCopy] : [NSMutableDictionary new];
+    if (result == SQLITE_ROW && projection == IndexRaw && sqlite3_column_type(s, 10) != SQLITE_NULL)
         entry[@"Fingerprint_Data"] = [NSData dataWithBytes:sqlite3_column_blob(s, 10) length:sqlite3_column_bytes(s, 10)];
     sqlite3_finalize(s);
     if (result != SQLITE_ROW && result != SQLITE_DONE) {
-        IndexError(error, @"Cannot read indexed backup.");
+        IndexReadError(error, result, @"Cannot read indexed backup.");
         return nil;
     }
     return entry;
+}
+- (NSDictionary *)summaryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error {
+    return [self entryForBundle:bundle idfv:idfv projection:IndexSummary error:error];
+}
+- (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error {
+    return [self entryForBundle:bundle idfv:idfv projection:IndexDecoded error:error];
+}
+- (NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv rawData:(BOOL)rawData error:(NSError **)error {
+    return [self entryForBundle:bundle idfv:idfv projection:rawData ? IndexRaw : IndexDecoded error:error];
 }
 - (NSDictionary *)backupOverviewForBundle:(NSString *)bundle error:(NSError **)error {
     sqlite3_stmt *statement = [self prepare:
@@ -690,9 +686,10 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
          "COALESCE(SUM(size),0),MAX(date) FROM backup_entries WHERE bundleID=?"
         values:@[bundle] error:error];
     if (!statement) return nil;
-    if (sqlite3_step(statement) != SQLITE_ROW) {
+    int step = sqlite3_step(statement);
+    if (step != SQLITE_ROW) {
         sqlite3_finalize(statement);
-        IndexError(error, @"Cannot read backup overview.");
+        IndexReadError(error, step, @"Cannot read backup overview.");
         return nil;
     }
     NSString *latest = @"";
@@ -716,11 +713,13 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
                         query:(NSDictionary *)query
                   currentIDFV:(NSString *)idfv
                         error:(NSError **)error {
-    NSString *reason=SHDWAppStateCatalogQueryError(query);
-    if(reason){IndexError(error,reason);return nil;}
-    NSString *search = [query[@"search"] isKindOfClass:NSString.class] ? query[@"search"] : @"";
-    NSString *region = [query[@"region"] isKindOfClass:NSString.class] ? query[@"region"] : nil;
-    search = [search stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    NSString *reason = SHDWAppStateValidateCatalogQuery(query, tokens);
+    if (reason) {
+        IndexError(error, reason);
+        return nil;
+    }
+    NSString *search = [query[@"search"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSInteger offset = [query[@"offset"] integerValue],
               limit = query[@"limit"] ? [query[@"limit"] integerValue] : SHDWAppStateCatalogPageSize;
     NSMutableString *where = [@" WHERE bundleID=?" mutableCopy];
@@ -730,23 +729,16 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
                              "shadow_contains(businessNote,?))"];
         [values addObjectsFromArray:@[ search, search, search ]];
     }
-    if (region) {
-        [where appendString:@" AND json_extract(Fingerprint_Config,'$.Localization.Region')=?"];
-        [values addObject:region];
-    }
-    if ([query[@"businessStatus"] isEqual:SHDWAppStateCatalogBusinessStatusSet]) {
-        [where appendString:@" AND businessStatus<>'unset'"];
-    } else if (query[@"businessStatus"]) {
-        [where appendString:@" AND businessStatus=?"];
-        [values addObject:query[@"businessStatus"]];
-    }
-    if (query[@"orderedFrom"]) {
-        [where appendString:@" AND orderedAt>=?"];
-        [values addObject:query[@"orderedFrom"]];
-    }
-    if (query[@"orderedTo"]) {
-        [where appendString:@" AND orderedAt<?"];
-        [values addObject:query[@"orderedTo"]];
+    if (tokens.count) {
+        // Keep the entire expression inside the bundle and search constraints.
+        for (NSUInteger i = 0; i < tokens.count; i++) {
+            if ([tokens[i] isEqual:@"region"])
+                tokens[i] = @"json_extract(Fingerprint_Config,'$.Localization.Region')";
+            else if ([tokens[i] isEqual:@"status"])
+                tokens[i] = @"CASE WHEN status='reset_completed' THEN 'backed_up' ELSE status END";
+        }
+        [where appendFormat:@" AND (%@)", [tokens componentsJoinedByString:@" "]];
+        [values addObjectsFromArray:query[@"args"]];
     }
     sqlite3_stmt *count = [self prepare:[@"SELECT count(*) FROM backup_entries" stringByAppendingString:where]
                                  values:values
@@ -757,13 +749,13 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
     sqlite3_int64 total = result == SQLITE_ROW ? sqlite3_column_int64(count, 0) : 0;
     sqlite3_finalize(count);
     if (result != SQLITE_ROW) {
-        IndexError(error, @"Cannot count indexed backups.");
+        IndexReadError(error, result, @"Cannot count indexed backups.");
         return nil;
     }
     BOOL orderBySale = [query[@"sortBy"] isEqual:@"orderedAt"];
     NSString *sql = [NSString stringWithFormat:
         @"SELECT %@ FROM backup_entries%@ ORDER BY (idfv=?) DESC,%@%@ %@,idfv ASC LIMIT ? OFFSET ?",
-        [IndexColumns stringByReplacingOccurrencesOfString:@"Fingerprint_Data," withString:@"NULL AS Fingerprint_Data,"], where, orderBySale ? @"(orderedAt IS NULL) ASC," : @"",
+        ColumnsForProjection(IndexSummary), where, orderBySale ? @"(orderedAt IS NULL) ASC," : @"",
         orderBySale ? @"orderedAt" : @"date", [query[@"dateOrder"] isEqual:@"asc"] ? @"ASC" : @"DESC"];
     [values addObjectsFromArray:@[ idfv ?: @"", @(limit), @(offset) ]];
     sqlite3_stmt *s = [self prepare:sql values:values error:error];
@@ -774,7 +766,7 @@ static int Bind(sqlite3_stmt *statement, int column, id value) {
         [items addObject:[self readEntry:s includeData:NO]];
     sqlite3_finalize(s);
     if (result != SQLITE_DONE) {
-        IndexError(error, @"Cannot read backup page.");
+        IndexReadError(error, result, @"Cannot read backup page.");
         return nil;
     }
     NSUInteger next = (NSUInteger)offset + items.count;

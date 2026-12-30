@@ -1022,61 +1022,6 @@ static BOOL CookiePath(NSString *path);
         [self finishIndexDirectory:directory failure:(error ? *error : nil)];
     }
 }
-- (NSArray<NSDictionary *> *)catalogBundle:(NSString *)bundleID error:(NSError **)error {
-    SHDWStateDirectory *operationDirectory = nil;
-    @try {
-        if (error) *error = nil; BOOL missing = NO;
-        SHDWStateDirectory *directory = operationDirectory = [self directory:bundleID create:NO exclusive:NO missing:&missing error:error]; if (!directory) return missing ? @[] : nil;
-        NSDictionary *pending = [self pending:directory error:error]; if (!pending) return nil;
-        NSString *current = self.currentIdentityProvider ? UUIDValue(self.currentIdentityProvider(bundleID)) : nil;
-        DIR *stream = fdopendir(dup(directory.snapshots)); if (!stream) { POSIXFail(error, @"Cannot enumerate snapshots."); return nil; }
-        NSMutableArray *entries = [NSMutableArray new]; BOOL valid = YES;
-        @try {
-            for (;;) {
-                errno = 0; struct dirent *entry = readdir(stream); if (!entry) { if (errno) valid = POSIXFail(error, @"Cannot enumerate snapshots."); break; }
-                if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-                NSString *idfv = @(entry->d_name); if (!Same(idfv, UUIDValue(idfv))) continue;
-                NSError *itemError = nil;
-                BOOL importing = StateImportPending(pending);
-                BOOL source = !importing && Same(pending[@"idfv"], idfv);
-                if (source && ResetParking(pending)) { [entries addObject:ResetRecoveryEntry(pending)]; continue; }
-                BOOL active = !source && Same(current, idfv);
-                NSDictionary *manifest = (active || (RotationPending(pending) && source))
-                    ? [self previousActiveManifest:bundleID idfv:idfv directory:directory error:&itemError]
-                    : [self manifest:bundleID idfv:idfv directory:directory verify:NO error:&itemError];
-                if (active && manifest && (![manifest[@"date"] isKindOfClass:NSDate.class] ||
-                                           !PlainString(manifest[@"version"]) ||
-                                           ![manifest[@"stateArchiveInfo"] isKindOfClass:NSDictionary.class])) {
-                    FailCode(&itemError, @"invalid_archive", @"Snapshot manifest is invalid.");
-                    manifest = nil;
-                }
-                NSMutableDictionary *item;
-                if (manifest) { item = [manifest mutableCopy]; item[@"owner"] = manifest[@"owner"] ?: @"phone"; }
-                else {
-                    struct stat info; NSDate *date = [NSDate dateWithTimeIntervalSince1970:0];
-                    if (!fstatat(directory.snapshots, entry->d_name, &info, AT_SYMLINK_NOFOLLOW)) date = [NSDate dateWithTimeIntervalSince1970:info.st_mtimespec.tv_sec];
-                    item = [@{@"bundleID":bundleID, @"idfv":idfv, @"title":idfv, @"note":@"", @"date":date, @"unavailable":@YES, @"error":itemError.localizedDescription ?: @"Snapshot is unavailable."} mutableCopy];
-                }
-                if (active && manifest) {
-                    NSDictionary *cached = [SHDWAppStateIndex catalogMetadataAtRoot:self.root ownerUID:self.ownerUID
-                                                                          ownerGID:self.ownerGID bundle:bundleID idfv:idfv];
-                    if (cached) [item addEntriesFromDictionary:cached];
-                    [entries addObject:[self decorateIndexEntry:item pending:pending current:current directory:directory]];
-                    continue;
-                }
-                if (importing && Same(pending[@"idfv"], idfv)) item[@"unavailable"] = @YES;
-                item[@"restorePending"] = @(pending.count > 0 && !importing); item[@"recoverySource"] = @(source);
-                item[@"resetPending"] = @(source && [pending[@"resetRecovery"] boolValue] && !Same(pending[@"phase"],@"identity-committed"));
-                item[@"finalizationPending"] = @(source && [@[@"identity-pending", @"identity-committed"] containsObject:pending[@"phase"]] && (![pending[@"resetRecovery"]boolValue] || Same(pending[@"phase"],@"identity-committed")));
-                [entries addObject:item];
-            }
-        } @finally { closedir(stream); }
-        if (!valid || ![self checkDirectory:directory error:error]) return nil;
-        if (ResetParking(pending) && ![[entries valueForKey:@"idfv"] containsObject:pending[@"idfv"]])
-            [entries addObject:ResetRecoveryEntry(pending)];
-        [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [b[@"date"] compare:a[@"date"]]; }]; return entries;
-    } @finally { [self finishIndexDirectory:operationDirectory failure:(error ? *error : nil)]; }
-}
 // External transfer uses the same directory authority and pending protection as
 // local operations. No live target or device backend is involved.
 static NSString *TransferHash(NSData *data) {

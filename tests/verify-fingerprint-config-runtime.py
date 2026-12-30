@@ -125,7 +125,7 @@ int main(void) { @autoreleasepool {
   for (NSDictionary *profile in SHDWFingerprintConfiguration.allSystemProfiles) {
     NSString *version=profile[@"Version"];
     BOOL is187=[version isEqual:@"18.7"] || [version hasPrefix:@"18.7."];
-    NSString *expectedNetwork = is187 ? @"3826.600.41" : @{@"26.5":@"3860.600.12", @"18.4":@"3826.500.111.2.2", @"17.7.2":@"1498.700.2", @"17.6.1":@"1498.700.2", @"17.5.1":@"1496.0.7", @"17.4.1":@"1494.0.7", @"17.3.1":@"1492.0.1", @"17.2.1":@"1490.0.4", @"17.1.2":@"1485", @"17.0.3":@"1474", @"16.7.2":@"1410.0.3", @"16.6.1":@"1410.0.3", @"16.5.1":@"1408.0.4", @"16.4.1":@"1406.0.4", @"16.4":@"1406.0.4", @"16.3.1":@"1404.0.5", @"16.3":@"1404.0.5", @"16.2":@"1402.0.8", @"16.1.2":@"1399", @"16.1.1":@"1399", @"16.1":@"1399", @"16.0.3":@"1390"}[version];
+    NSString *expectedNetwork = is187 ? @"3826.600.41" : @{@"26.5":@"3860.600.12", @"18.4":@"3826.500.111.2.2", @"18.1.1":@"1568.200.51", @"17.7.2":@"1498.700.2", @"17.6.1":@"1498.700.2", @"17.5.1":@"1496.0.7", @"17.4.1":@"1494.0.7", @"17.3.1":@"1492.0.1", @"17.2.1":@"1490.0.4", @"17.1.2":@"1485", @"17.0.3":@"1474", @"16.7.2":@"1410.0.3", @"16.6.1":@"1410.0.3", @"16.5.1":@"1408.0.4", @"16.4.1":@"1406.0.4", @"16.4":@"1406.0.4", @"16.3.1":@"1404.0.5", @"16.3":@"1404.0.5", @"16.2":@"1402.0.8", @"16.1.2":@"1399", @"16.1.1":@"1399", @"16.1":@"1399", @"16.0.3":@"1390"}[version];
     assert(expectedNetwork ? [profile[@"CFNetwork"] isEqual:expectedNetwork] : !profile[@"CFNetwork"]);
   }
   fixture = SHDWFingerprintConfiguration.defaultConfiguration;
@@ -218,6 +218,15 @@ int main(void) { @autoreleasepool {
   assert([SHDWFingerprintUserAgent(ua) containsString:@"OS 18_7_8 like Mac OS X"]);
   assert(SHDWFingerprintUnameValue(&value));
   assert(strstr(value.version, "xnu-11417.140.69.706.9~1/RELEASE_ARM64_T8110"));
+  chosen[@"System"] = @{@"Mode":@"profile", @"ProfileID":@"iphone12-1_ios18.1.1_22B91"};
+  fixture = [chosen copy];
+  assert([SHDWFingerprintOSVersionString() isEqual:@"18.1.1"]);
+  assert([SHDWFingerprintCFNetworkVersion() isEqual:@"1568.200.51"]);
+  assert(!strcmp(SHDWFingerprintVersionValue("kern.osversion"), "22B91"));
+  assert([SHDWFingerprintUserAgent(ua) containsString:@"OS 18_1_1 like Mac OS X"]);
+  assert(SHDWFingerprintUnameValue(&value));
+  assert(!strcmp(value.release, "24.1.0"));
+  assert(strstr(value.version, "xnu-11215.42.1~1/RELEASE_ARM64_T8030"));
   NSArray *latestSystemCases = @[
       @[@"26.5", @"23F77", @"3860.600.12", @"25.5.0"],
       @[@"17.7.2", @"21H221", @"1498.700.2", @"23.6.0"],

@@ -39,7 +39,7 @@ static NSDictionary *StateActiveFingerprint(NSString *identifier) {
     Require(!data || [data isKindOfClass:NSDictionary.class],@"Invalid stored fingerprint data");
     if (config) Require([SHDWFingerprintConfiguration configurationByValidating:config error:NULL] != nil,@"Invalid stored fingerprint configuration");
     BOOL available = [data count] > 0;
-    NSString *current = available ? StateExternalIdentity(app) : @"";
+    NSString *current = available ? StateIdentityFromSettings(app, NO) : @"";
     if (available) Require(current.length && [ShadowSettings isValidFingerprintData:data],@"Invalid stored fingerprint data");
     BOOL enabled = available && SHDWFingerprintApplicationIsRegistered(app) && SHDWFingerprintApplicationEnabled(app) &&
         SHDWApplicationEnabled(app,[root[SHDWGlobalEnabledID] boolValue],[root[SHDWSingleToggleMigrationID] boolValue],NO);

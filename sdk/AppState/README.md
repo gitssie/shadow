@@ -13,18 +13,20 @@ missing or incompatible Shadow is an error, without a legacy implementation fall
 
 External adapters first request `capabilities` and require API version 1, format
 `ShadowAppState2`, and the requested operation in `operations`.
+A missing operation is an incompatibility error. Environment checks require
+`externalEnvironmentState` and never fall back to a list request.
 
 | Action | Request | Result |
 | --- | --- | --- |
 | capabilities | empty dictionary | apiVersion, format, operations |
 | externalActiveFingerprint | empty dictionary | bundle_id, source, available, enabled, locked, current_idfv, fingerprint_config, fingerprint_data |
 | externalBackupOverview | empty dictionary | format=ShadowBackupOverview1, bundle_id, backup_count, phone_count, rv_count, total_size_bytes, latest_backup_at |
-| externalCatalog | empty dictionary | bundle_id, current_idfv, backups |
-| externalQueryCatalog | search/region/offset/limit/dateOrder/businessStatus/orderedFrom/orderedTo/sortBy | bundle_id, current_idfv, backups, total, next_offset, has_more, restore_pending, current_snapshot, recovery_snapshot |
+| externalEnvironmentState | empty dictionary | bundle_id, current_idfv, restore_pending, current_snapshot, recovery_snapshot |
+| externalQueryCatalog | search/expression/args/offset/limit/dateOrder/sortBy | bundle_id, current_idfv, backups, total, next_offset, has_more, restore_pending, current_snapshot, recovery_snapshot |
 | externalBackupDetail | idfv | bundle_id, backup (including Fingerprint_Data as NSData) |
 | externalEdit | idfv, metadata containing title/note | edited |
 | backup | optional metadata containing title and/or note | concise snapshot metadata |
-| restore | idfv, saveCurrent | restoration result |
+| restore | idfv, optional Boolean saveCurrent (default true) | restoration result |
 | externalDelete | idfv | deleted |
 | externalVerify | idfv | verified |
 | externalOwnership | idfv | idfv, owner |
@@ -33,6 +35,20 @@ External adapters first request `capabilities` and require API version 1, format
 | exportState | idfv, part (manifest/state), stateSHA for state | data (NSData), manifestSHA, stateSHA, dataSHA |
 | importState | idfv, manifest/state (NSData), expectedManifestSHA | imported |
 
+
+### Indexed reads
+
+Manager uses `queryCatalog` to browse a page and `environmentState` to check the
+current environment before showing an action. The latter accepts an optional
+`idfv` UUID. It returns `currentIDFV`, `currentSnapshot`, `restorePending`, a
+`recoverySnapshot` when pending, and `selectedSnapshot` only when requested.
+An empty dictionary represents a missing requested snapshot. The selected
+snapshot is independent of the search filter and page offset.
+
+`externalEnvironmentState` exposes only the current and recovery context.
+Both external snapshot fields use empty dictionaries for absent rows. These
+context reads skip page and count queries. Indexed pages and summaries omit
+`Fingerprint_Data`. A detail request is required for that binary field.
 
 ### Saved CookieJar
 
@@ -120,8 +136,8 @@ or note updates preserve the other value for the same IDFV. Restoration retains
 Shadow's same-IDFV and pending recovery behavior and never launches the app.
 If the current IDFV already has a snapshot, a new restore requires `saveCurrent=true`;
 otherwise the helper returns `backup_required` before stopping or mutating the App.
-The HTTP adapter defaults saveCurrent to true; an explicit pending retry uses
-false. External deletion and full verification operate on saved storage without
+An omitted `saveCurrent` defaults to true. The SDK rejects numeric 0 and 1.
+An explicit pending retry uses the Boolean false. External deletion and full verification operate on saved storage without
 resolving live application containers or launching device workers.
 
 The `backupAndReset` action accepts only the expected current `idfv`. Shadow
@@ -145,12 +161,9 @@ older installed helpers do not support it. Interrupted mutations are unknown,
 and failures after cleanup begins report possible partial live state. Do not
 replay the mutation after a lost response.
 
-Catalog queries accept optional `dateOrder: "asc" | "desc"` (default `"desc"`),
-`sortBy: "date" | "orderedAt"` (default `"date"`), `businessStatus`, and
-`orderedFrom`/`orderedTo` Unix seconds (inclusive start, exclusive end).
-Use `businessStatus: "set"` to include all backups with an assigned status.
-The current IDFV remains first; missing order dates sort last after that pin,
-and equal dates use IDFV ascending. Search also matches `businessNote`.
+Catalog queries accept optional `dateOrder` (`asc` or `desc`, default `desc`)
+and `sortBy` (`date` or `orderedAt`, default `date`). Missing order dates sort
+last after pinning a matching current row.
 
 Manager's `editBusiness` action takes `idfv` and a `business` dictionary containing
 `businessStatus`, `businessNote` (at most 1000 characters), and optional positive,
@@ -163,17 +176,40 @@ the snapshot note, or the snapshot transfer format.
 
 ### Indexed list and detail
 
-`externalCatalog` retains its existing full-list response and accepts no query options.
 `externalQueryCatalog` uses the same validated query parameters as Manager, except
 that external callers cannot request `refresh` or an index rebuild. The default
-page size is 100 and the maximum is 200. Search matches title, note and businessNote;
-region matches `Fingerprint_Config.Localization.Region`. Business status `set`
-means any status other than `unset`. Order dates use Unix seconds and a half-open
-range `[orderedFrom, orderedTo)`. `sortBy` accepts `date` or `orderedAt`;
-`dateOrder` accepts `asc` or `desc` (default). Current identity is ordered first
-among matching rows, followed by the requested order and IDFV as a stable tie-breaker.
-`total` counts matching rows, not all backups. Offset pages are live queries;
-changes between calls may shift rows, so clients should restart paging after a mutation.
+page starts at offset 0 with up to 100 rows. The maximum page size is 200.
+An empty query also returns a single page. Continue from `next_offset` only
+when `has_more` is true. Search matches title, note and businessNote.
+Pass both `expression` and `args` to filter, or omit both. For example,
+the following query finds RV-owned French backups with a business status and
+an order date in the half-open interval given in Unix seconds.
+
+```json
+{"expression":"owner = ? AND region = ? AND businessStatus != ? AND orderedAt >= ? AND orderedAt < ?","args":["rv","FR","unset",1796083200,1798761600],"sortBy":"orderedAt","dateOrder":"desc","offset":0,"limit":50}
+```
+
+Use exact field names and one positional `?` per comparison. The allowed operators
+are `=`, `!=`, `<>`, `<`, `<=`, `>` and `>=`. Combine predicates with `AND`, `OR`
+and parentheses. `AND` binds more tightly than `OR`. The nullable fields
+`orderedAt`, `businessUpdatedAt` and `region` also allow `IS NULL` and
+`IS NOT NULL` without a placeholder. Use `args: []` for null tests alone.
+
+- Text fields are `idfv`, `title`, `note`, `version`, `build`, `region`, `status`,
+  `businessNote`, `businessStatus` and `owner`. `region` reads
+  `Fingerprint_Config.Localization.Region`. `status` treats legacy
+  `reset_completed` as `backed_up`. Use an assigned status code or `unset` for
+  `businessStatus` and `phone` or `rv` for `owner`.
+- `date`, `orderedAt` and `businessUpdatedAt` take finite Unix seconds.
+  `size` takes a nonnegative integer byte count. Booleans are invalid.
+- The expression allows up to 2048 UTF-16 units, 32 predicates and 8 levels
+  of parentheses. Each text argument allows up to 1000 UTF-16 units.
+  Literals, functions, arbitrary SQL and unknown fields are rejected.
+
+The helper scopes the complete expression to the requested bundle and search,
+binds the arguments in order and uses the same conditions for `total` and the
+page. Matching current identity sorts first, followed by the requested order
+and IDFV as a stable tie-breaker. Restart paging after a mutation.
 
 The paged result includes all non-BLOB SQLite fields and normal availability flags.
 `Fingerprint_Config` is a dictionary; `Fingerprint_Data` is omitted from backups,

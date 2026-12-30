@@ -276,13 +276,20 @@ static NSString *Hash(id object) {
     NSMutableString *result = [NSMutableString new]; for (NSUInteger i = 0; i < sizeof(digest); i++) [result appendFormat:@"%02x", digest[i]];
     return result;
 }
-static NSDictionary *Resolve(NSString *identifier) {
+static NSString *InstalledApplicationPath(NSString *identifier, id *proxy) {
     Require(BundleIdentifier(identifier) && ![identifier hasPrefix:@"com.apple."] && ![identifier hasPrefix:@"me.jjolano.shadow"], @"Protected or invalid application");
     id application = RegisteredProxy(identifier, NO);
     NSURL *bundleURL = [application valueForKey:@"bundleURL"];
     Require([bundleURL isKindOfClass:NSURL.class] && bundleURL.isFileURL, @"Application is not installed");
     NSString *app = Canonical(bundleURL.path);
     Require(Inside(app, AppRoot) && [app.pathExtension isEqual:@"app"], @"Unexpected installed application path");
+    if (proxy) *proxy = application;
+    return app;
+}
+
+static NSDictionary *Resolve(NSString *identifier) {
+    id application = nil;
+    NSString *app = InstalledApplicationPath(identifier, &application);
     NSArray *apps = InstalledApps();
     NSMutableSet *groups = [NSMutableSet new], *keychain = [NSMutableSet new];
     NSMutableArray *identifiers = [NSMutableArray new], *containers = [NSMutableArray new], *shared = [NSMutableArray new], *executables = [NSMutableArray new];

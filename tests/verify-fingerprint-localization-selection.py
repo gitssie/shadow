@@ -103,7 +103,11 @@ enum { UITableViewStyleInsetGrouped = 2 };
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path;
 @end
 @implementation SHDWFingerprintDetailViewController
-''' + method("- (BOOL)saveConfiguration:") + "\n" + method("- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:") + r'''
+''' + "\n".join(method(signature) for signature in (
+    "- (NSString *)nativeSystemDetail",
+    "- (BOOL)saveConfiguration:",
+    "- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:",
+)) + r'''
 @end
 static SHDWConfigurationSelectionController *Open(SHDWFingerprintDetailViewController *detail, NSUInteger row) {
     NSUInteger indexes[] = {0, row};

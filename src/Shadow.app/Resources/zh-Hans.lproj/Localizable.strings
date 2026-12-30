@@ -176,6 +176,11 @@
 
 "Finish verification" = "完成验证";
 "Verify the restored data and finish the interrupted operation." = "验证已恢复的数据并完成中断操作，不会再次覆盖数据。";
+"Finish the interrupted operation in Backups before cleaning." = "请先到备份列表完成上次中断的操作，再进行清理。";
+"The current environment changed. Close this window and check Backups." = "当前环境已变化，请关闭此窗口并检查备份列表。";
+"Check the backup before cleaning again." = "请先到备份列表确认上次操作的结果，再决定是否清理。";
+"Check status" = "重新检查状态";
+"Close this window and check the backup before trying again." = "请关闭此窗口并检查备份状态，再决定是否重试。";
 "Backup unavailable" = "备份不可用";
 
 "Container data" = "容器数据";
@@ -386,3 +391,10 @@
 "Invalid order date range." = "无效的出单时间范围。";
 
 "Only backups marked as Dead account can be deleted." = "只有业务状态为已死号的备份才可以删除。";
+"Backup index is corrupt." = "备份索引已损坏。";
+"Rebuild backup index?" = "重建备份索引？";
+"Rebuilding uses existing backups for all apps. Business status, order dates and business notes stored only in the index may be lost." = "将从所有应用的现有备份重建索引。仅保存在索引中的业务状态、出单时间和业务备注可能会丢失。";
+"Rebuild index" = "重建索引";
+"Invalid current IDFV" = "当前 IDFV 格式无效。";
+"Cannot synchronize current Shadow identity" = "无法读取 Shadow 当前环境信息。";
+"Cannot verify backup index." = "无法校验备份索引。";

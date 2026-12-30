@@ -17,10 +17,11 @@
 @property(nonatomic, strong) UIButton *direct;
 @property(nonatomic) BOOL working;
 @property(nonatomic) BOOL finishing;
-@property(nonatomic) BOOL checkingCatalog;
+@property(nonatomic) BOOL checkingEnvironment;
 @property(nonatomic) BOOL canDiscard;
 @property(nonatomic, copy) NSString *currentIDFV;
-@property(nonatomic) BOOL restorePending;
+@property(nonatomic) BOOL retryCheck;
+@property(nonatomic) BOOL blocked;
 @property(nonatomic) BOOL cleanupCompleted;
 @property(nonatomic, strong) NSError *operationError;
 @property(nonatomic, strong) UIStackView *progressCard;
@@ -64,39 +65,66 @@
     [self.contentStack setCustomSpacing:16 afterView:self.message]; [self.contentStack setCustomSpacing:6 afterView:self.action];
     actionContent.translatesAutoresizingMaskIntoConstraints = NO; [self.action addSubview:actionContent];
     [NSLayoutConstraint activateConstraints:@[[self.action.heightAnchor constraintGreaterThanOrEqualToConstant:48], [actionContent.centerXAnchor constraintEqualToAnchor:self.action.centerXAnchor], [actionContent.centerYAnchor constraintEqualToAnchor:self.action.centerYAnchor], [actionContent.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.action.leadingAnchor constant:16], [actionContent.trailingAnchor constraintLessThanOrEqualToAnchor:self.action.trailingAnchor constant:-16], [actionContent.topAnchor constraintGreaterThanOrEqualToAnchor:self.action.topAnchor constant:12], [actionContent.bottomAnchor constraintLessThanOrEqualToAnchor:self.action.bottomAnchor constant:-12], [self.direct.heightAnchor constraintGreaterThanOrEqualToConstant:44]]];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshCatalog) name:UIApplicationWillEnterForegroundNotification object:nil];
-    [self refreshCatalog];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshEnvironment) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [self refreshEnvironment];
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)updateControls {
-    self.action.enabled = !self.working && !self.finishing && (self.cleanupCompleted || (!self.checkingCatalog && !self.restorePending && self.currentIDFV.length));
-    self.direct.enabled = !self.cleanupCompleted && !self.working && !self.finishing && !self.checkingCatalog && !self.restorePending && self.canDiscard;
+    BOOL idle = !self.working && !self.finishing && !self.checkingEnvironment;
+    BOOL closeOnly = self.cleanupCompleted || self.blocked;
+    self.action.enabled = idle && (closeOnly || self.retryCheck || self.currentIDFV.length);
+    self.direct.enabled = idle && !closeOnly && !self.retryCheck && self.canDiscard && !self.operationError;
     self.action.alpha = self.action.enabled ? 1 : 0.7;
     self.direct.alpha = self.direct.enabled ? 1 : 0.35;
+    NSString *title = @"Backup and clean";
+    if (self.cleanupCompleted) title = @"Done";
+    else if (self.checkingEnvironment || self.retryCheck) title = @"Check status";
+    else if (self.blocked) title = @"Close";
+    else if (self.operationError) title = @"Try again";
+    [self setActionLabel:title];
+    self.actionIcon.hidden = self.working || self.checkingEnvironment || self.operationError || self.retryCheck || self.blocked;
 }
-- (void)refreshCatalog {
-    if (self.cleanupCompleted || self.working || self.finishing || self.checkingCatalog) return;
-    self.checkingCatalog = YES; self.canDiscard = NO; [self updateControls];
+- (void)refreshEnvironment {
+    if (self.cleanupCompleted || self.working || self.finishing || self.checkingEnvironment || self.blocked) return;
+    self.checkingEnvironment = YES;
+    self.canDiscard = NO;
+    [self updateControls];
     __weak typeof(self) weakSelf = self;
-    [self.service loadCatalogForSearch:@"" region:nil offset:0 refresh:NO ascending:NO completion:^(NSDictionary *result, NSError *error) {
-        typeof(self) self = weakSelf; if (!self) return;
-        self.checkingCatalog = NO;
-        NSDictionary *profile = [[SHDWFingerprintStore sharedStore] profileForBundleIdentifier:self.application.bundleIdentifier];
-        self.currentIDFV = result[@"currentIDFV"];
-        self.restorePending = [result[@"restorePending"] boolValue];
-        self.canDiscard = result && !error && (self.currentIDFV.length ? ![result[@"currentSnapshot"] count] : !profile.count);
-        if (!self.operationError) {
-            if (error) { self.message.textColor = UIColor.systemRedColor; self.message.text = error.localizedDescription; }
-            else { self.message.textColor = UIColor.secondaryLabelColor; self.message.text = SHDWText(self.restorePending ? @"Retry the interrupted restore without backing up partial data." : @"Cleaning removes current app data. Back up first to keep it."); }
+    [self.service loadEnvironmentForIDFV:nil completion:^(NSDictionary *state, NSError *error) {
+        typeof(self) self = weakSelf;
+        if (!self || self.finishing) return;
+        self.checkingEnvironment = NO;
+        self.retryCheck = error != nil || !state;
+        NSString *message;
+        if (self.retryCheck) {
+            message = error.localizedDescription ?: SHDWText(@"Backup unavailable");
+        } else {
+            // Keep the identity the user saw, including the empty initial environment.
+            if (!self.currentIDFV) self.currentIDFV = state[@"currentIDFV"];
+            NSString *reason = SHDWBackupPromptBlockReason(state, self.currentIDFV, self.operationError);
+            if (!reason && !self.operationError) {
+                BOOL hasProfile = !self.currentIDFV.length &&
+                    [[SHDWFingerprintStore sharedStore] profileForBundleIdentifier:self.application.bundleIdentifier].count > 0;
+                self.canDiscard = SHDWBackupCanCleanDirectly(state, hasProfile);
+                if (hasProfile) reason = @"The application has no valid fingerprint.";
+            }
+            self.blocked = reason != nil;
+            message = reason ? SHDWText(reason) : SHDWText(@"Cleaning removes current app data. Back up first to keep it.");
         }
-        [self updateControls]; [self.presentationController.containerView setNeedsLayout];
+        if (self.operationError) {
+            NSString *failure = self.operationError.localizedDescription;
+            message = (self.retryCheck || self.blocked) ? [NSString stringWithFormat:@"%@\n%@", failure, message] : failure;
+        }
+        self.message.hidden = !self.retryCheck && !self.blocked && self.operationError && !self.progressCard.hidden;
+        self.message.textColor = (self.retryCheck || self.blocked || self.operationError) ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+        self.message.text = message;
+        [self updateControls];
+        [self requestSheetLayout];
     }];
 }
 - (void)setWorking:(BOOL)working {
     _working = working; self.modalInPresentation = working || self.cleanupCompleted; self.closeButton.enabled = !working; [self updateControls];
     self.closeButton.alpha = working ? 0.45 : 1;
-    self.actionIcon.hidden = working || self.operationError != nil;
-    [self setActionLabel:self.cleanupCompleted ? @"Done" : (self.operationError ? @"Try again" : @"Backup and clean")];
 }
 - (void)setActionLabel:(NSString *)title {
     self.actionTitle.text = SHDWText(title);
@@ -121,8 +149,13 @@
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, row.titleLabel.text);
 }
 - (void)backup {
-    if (!self.action.enabled || self.working || self.finishing || [SHDWOperationCoordinator isRunning]) return;
-    if (self.cleanupCompleted) { [self close]; return; }
+    if (!self.action.enabled || self.working || self.finishing || self.checkingEnvironment) return;
+    if (self.cleanupCompleted || self.blocked) { [self close]; return; }
+    if (self.retryCheck) { [self refreshEnvironment]; return; }
+    if (!self.currentIDFV.length || [SHDWOperationCoordinator isRunning]) return;
+    [self startBackupAndClean];
+}
+- (void)startBackupAndClean {
     self.operationError = nil;
     self.working = YES; self.message.textColor = UIColor.secondaryLabelColor; self.message.hidden = YES;
     self.direct.hidden = YES; self.progressCard.hidden = NO;
@@ -156,7 +189,7 @@
                 self.message.textColor = UIColor.systemRedColor;
                 self.message.text = error.localizedDescription;
             }
-            [self refreshCatalog];
+            [self refreshEnvironment];
             [self requestSheetLayout];
             [self.presentationController.containerView layoutIfNeeded];
             [self scrollToView:failedRow ?: self.message animated:!UIAccessibilityIsReduceMotionEnabled()];

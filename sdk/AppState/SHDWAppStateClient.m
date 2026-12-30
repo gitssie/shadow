@@ -21,16 +21,69 @@ static NSUUID *ResultID(id value) {
     return [value isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:value] : nil;
 }
 
-static BOOL ValidCatalogItems(id items) {
-    if (![items isKindOfClass:NSArray.class]) return NO;
-    for (id item in items)
-        if (![item isKindOfClass:NSDictionary.class] || !ResultID(item[@"idfv"])) return NO;
+static BOOL ValidSummary(id row) {
+    if (![row isKindOfClass:NSDictionary.class] || row[@"Fingerprint_Data"]) return NO;
+    if (![row count]) return YES;
+    if (!ResultID(row[@"idfv"])) return NO;
+    if (row[@"owner"] && ![@[@"phone", @"rv"] containsObject:row[@"owner"]]) return NO;
+    if (row[@"title"] && ![row[@"title"] isKindOfClass:NSString.class]) return NO;
+    if (row[@"date"] && ![row[@"date"] isKindOfClass:NSDate.class]) return NO;
+    for (NSString *key in @[@"restorePending", @"recoverySource", @"resetPending", @"finalizationPending",
+                            @"unavailable", @"activeWithoutBackup"])
+        if (row[key] && !CatalogFlag(row[key])) return NO;
+    BOOL source = [row[@"recoverySource"] boolValue];
+    BOOL reset = [row[@"resetPending"] boolValue];
+    BOOL finalizing = [row[@"finalizationPending"] boolValue];
+    if (reset && finalizing) return NO;
+    if ((reset || finalizing) && !source) return NO;
+    return !source || [row[@"restorePending"] boolValue];
+}
+
+static BOOL SummaryMatchesContext(NSDictionary *row, NSNumber *pending, NSDictionary *recovery) {
+    if (!ValidSummary(row) || !row.count) return NO;
+    if ([row[@"restorePending"] boolValue] != pending.boolValue) return NO;
+    BOOL source = [ResultID(row[@"idfv"]) isEqual:ResultID(recovery[@"idfv"])];
+    if ([row[@"recoverySource"] boolValue] != source) return NO;
+    if (!source) return YES;
+    return [row[@"resetPending"] boolValue] == [recovery[@"resetPending"] boolValue] &&
+           [row[@"finalizationPending"] boolValue] == [recovery[@"finalizationPending"] boolValue];
+}
+
+static BOOL ValidPage(NSDictionary *request, id rows, id total, id next, id more,
+                      NSNumber *pending, NSDictionary *recovery) {
+    if (![rows isKindOfClass:NSArray.class] || !ResultCount(total) || !ResultCount(next) || !CatalogFlag(more)) return NO;
+    NSUInteger limit = request[@"limit"] ? [request[@"limit"] unsignedIntegerValue] : SHDWAppStateCatalogPageSize;
+    NSUInteger offset = [request[@"offset"] unsignedIntegerValue], count = [rows count];
+    if (count > limit || [next unsignedLongLongValue] != offset + count ||
+        (count && [next compare:total] == NSOrderedDescending) ||
+        ([more boolValue] && !count) || [more boolValue] != ([next compare:total] == NSOrderedAscending)) return NO;
+    for (id row in rows) if (!SummaryMatchesContext(row, pending, recovery)) return NO;
     return YES;
 }
 
+static BOOL ValidContext(id identity, NSDictionary *active, id pending, NSDictionary *recovery) {
+    if (!([identity isEqual:@""] || ResultID(identity)) || !CatalogFlag(pending)) return NO;
+    if (recovery && !ValidSummary(recovery)) return NO;
+    if ([pending boolValue] != (recovery.count > 0) || (recovery.count && ![recovery[@"recoverySource"] boolValue])) return NO;
+    if (![active isKindOfClass:NSDictionary.class]) return NO;
+    if (!active.count) return YES;
+    return SummaryMatchesContext(active, pending, recovery) && [ResultID(active[@"idfv"]) isEqual:ResultID(identity)];
+}
+
+static BOOL ValidEnvironment(NSDictionary *result, NSString *selectedID) {
+    NSDictionary *active = result[@"currentSnapshot"], *recovery = result[@"recoverySnapshot"];
+    if (!ValidContext(result[@"currentIDFV"], active, result[@"restorePending"], recovery)) return NO;
+    if (result[@"items"] || result[@"total"] || result[@"nextOffset"] || result[@"hasMore"]) return NO;
+    NSDictionary *selected = result[@"selectedSnapshot"];
+    if (!selectedID) return !selected;
+    if (![selected isKindOfClass:NSDictionary.class]) return NO;
+    if ([ResultID(selectedID) isEqual:ResultID(recovery[@"idfv"])]) return [selected isEqual:recovery];
+    if ([ResultID(selectedID) isEqual:ResultID(result[@"currentIDFV"])]) return [selected isEqual:active];
+    return !selected.count || (SummaryMatchesContext(selected, result[@"restorePending"], recovery) &&
+                               [ResultID(selectedID) isEqual:ResultID(selected[@"idfv"])]);
+}
+
 static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *request, id result) {
-    if ([action isEqual:@"catalog"] && ![request[@"includeCurrentIDFV"] isEqual:@YES])
-        return ValidCatalogItems(result);
     if (![result isKindOfClass:NSDictionary.class]) return NO;
     NSDictionary *r = result;
     if ([action isEqual:@"backup"])
@@ -78,32 +131,23 @@ static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *reques
             [ResultID(entry[@"idfv"]) isEqual:ResultID(request[@"idfv"])] &&
             (!entry[@"Fingerprint_Data"] || [entry[@"Fingerprint_Data"] isKindOfClass:NSData.class]);
     }
-    if ([action isEqual:@"externalQueryCatalog"]) {
-        if (![r[@"bundle_id"] isEqual:bundle] || !ValidCatalogItems(r[@"backups"]) ||
-            !([r[@"current_idfv"] isEqual:@""] || ResultID(r[@"current_idfv"])) ||
-            !ResultCount(r[@"total"]) || !ResultCount(r[@"next_offset"]) || !CatalogFlag(r[@"has_more"]) || !CatalogFlag(r[@"restore_pending"])) return NO;
-        for (NSDictionary *entry in r[@"backups"]) if (entry[@"Fingerprint_Data"]) return NO;
-        for (NSString *key in @[@"current_snapshot", @"recovery_snapshot"]) {
-            NSDictionary *entry=r[key]; if (![entry isKindOfClass:NSDictionary.class] || entry[@"Fingerprint_Data"] ||
-                (entry.count && !ResultID(entry[@"idfv"]))) return NO;
-        }
-        NSDictionary *current=r[@"current_snapshot"];
-        if (current.count && ![ResultID(current[@"idfv"]) isEqual:ResultID(r[@"current_idfv"])]) return NO;
-        return YES;
+    if ([action isEqual:@"externalQueryCatalog"] || [action isEqual:@"externalEnvironmentState"]) {
+        if (![r[@"bundle_id"] isEqual:bundle] || !r[@"recovery_snapshot"] ||
+            !ValidContext(r[@"current_idfv"], r[@"current_snapshot"], r[@"restore_pending"], r[@"recovery_snapshot"])) return NO;
+        if ([action isEqual:@"externalEnvironmentState"])
+            return !r[@"backups"] && !r[@"total"] && !r[@"next_offset"] && !r[@"has_more"];
+        return ValidPage(request, r[@"backups"], r[@"total"], r[@"next_offset"], r[@"has_more"],
+                         r[@"restore_pending"], r[@"recovery_snapshot"]);
     }
-    if ([action isEqual:@"externalCatalog"] || [action isEqual:@"externalActiveFingerprint"]) {
+    if ([action isEqual:@"environmentState"]) return ValidEnvironment(r, request[@"idfv"]);
+    if ([action isEqual:@"externalActiveFingerprint"]) {
         if (![r[@"bundle_id"] isEqual:bundle] || !([r[@"current_idfv"] isEqual:@""] || ResultID(r[@"current_idfv"]))) return NO;
-        if ([action isEqual:@"externalCatalog"]) return ValidCatalogItems(r[@"backups"]);
         return SHDWStateBoolean(r[@"available"]) && SHDWStateBoolean(r[@"enabled"]) && SHDWStateBoolean(r[@"locked"]);
     }
-    if ([action isEqual:@"catalog"] || [action isEqual:@"queryCatalog"]) {
-        if (!ValidCatalogItems(r[@"items"]) || !([r[@"currentIDFV"] isEqual:@""] || ResultID(r[@"currentIDFV"]))) return NO;
-        if ([action isEqual:@"catalog"]) return YES;
-        NSDictionary *snapshot = r[@"currentSnapshot"];
-        if (![snapshot isKindOfClass:NSDictionary.class] ||
-            (snapshot.count && ![ResultID(snapshot[@"idfv"]) isEqual:ResultID(r[@"currentIDFV"])])) return NO;
-        return ResultCount(r[@"total"]) &&
-               ResultCount(r[@"nextOffset"]) && CatalogFlag(r[@"hasMore"]) && CatalogFlag(r[@"restorePending"]);
+    if ([action isEqual:@"queryCatalog"]) {
+        return ValidContext(r[@"currentIDFV"], r[@"currentSnapshot"], r[@"restorePending"], r[@"recoverySnapshot"]) &&
+               ValidPage(request, r[@"items"], r[@"total"], r[@"nextOffset"], r[@"hasMore"],
+                         r[@"restorePending"], r[@"recoverySnapshot"]);
     }
     if ([action isEqual:@"cookieGet"] || [action isEqual:@"cookieSet"])
         return [r[@"cookies"] isKindOfClass:NSArray.class] && [r[@"cookieString"] isKindOfClass:NSString.class];
@@ -146,6 +190,12 @@ static BOOL ValidResult(NSString *action, NSString *bundle, NSDictionary *reques
         [bundleIdentifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"] invertedSet]].location != NSNotFound ||
         ![request isKindOfClass:NSDictionary.class] || !isfinite(self.timeout) || self.timeout <= 0) {
         if (error) *error = BackupError(2, @"Invalid backup request.", NO); return nil;
+    }
+    if (([action isEqual:@"restore"] && request[@"saveCurrent"] && !SHDWStateBoolean(request[@"saveCurrent"])) ||
+        ([action isEqual:@"environmentState"] && !SHDWValidEnvironmentRequest(request)) ||
+        ([action isEqual:@"externalEnvironmentState"] && request.count)) {
+        if (error) *error = BackupError(2, @"Invalid backup request.", NO);
+        return nil;
     }
     if([action isEqual:@"queryCatalog"] || [action isEqual:@"externalQueryCatalog"]) {
         NSString *reason=SHDWAppStateCatalogQueryError(request);

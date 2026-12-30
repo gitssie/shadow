@@ -347,13 +347,11 @@ static NSMutableDictionary *IndexEntryFromManifest(NSDictionary *manifest) {
     [index close];
   }
 }
-- (NSDictionary *)queryCatalogBundle:(NSString *)bundleID
-                               query:(NSDictionary *)query
-                               error:(NSError **)error {
-  if (error)
-    *error = nil;
-  if (![self.class validateCatalogQuery:query error:error])
-    return nil;
+// All context and an optional page come from the same directory lock and journal.
+- (NSDictionary *)readCatalogForBundle:(NSString *)bundleID
+                             pageQuery:(NSDictionary *)query
+                          selectedIDFV:(NSString *)selected
+                                 error:(NSError **)error {
   SHDWStateDirectory *directory = nil;
   SHDWAppStateIndex *index = nil;
   @try {
@@ -381,62 +379,78 @@ static NSMutableDictionary *IndexEntryFromManifest(NSDictionary *manifest) {
     NSString *current = self.currentIdentityProvider
                             ? UUIDValue(self.currentIdentityProvider(bundleID))
                             : nil;
-    if (missing)
-      return @{
-        @"items" : @[],
-        @"total" : @0,
-        @"nextOffset" : @0,
-        @"hasMore" : @NO,
-        @"currentIDFV" : current ?: @"",
-        @"currentSnapshot" : @{},
-        @"restorePending" : @NO
-      };
+    NSMutableDictionary *result = SHDWEmptyCatalogState(current, query, selected != nil);
+    if (missing) return result;
     NSDictionary *pending = [self pending:directory error:error];
-    if (!pending)
-      return nil;
-    NSDictionary *page = [index queryBundle:bundleID
-                                      query:query
-                                currentIDFV:current
-                                      error:error];
-    if (!page)
-      return nil;
-    NSMutableArray *items = [NSMutableArray new];
-    for (NSDictionary *entry in page[@"items"])
-      [items addObject:[self decorateIndexEntry:entry
-                                        pending:pending
-                                        current:current
-                                      directory:directory]];
-    NSMutableDictionary *result = [page mutableCopy];
-    result[@"items"] = items;
-    result[@"currentIDFV"] = current ?: @"";
-    NSDictionary *active =
-        current ? [index entryForBundle:bundleID idfv:current error:error]
-                : nil;
-    if (error && *error)
-      return nil;
-    result[@"currentSnapshot"] = active.count
-                                     ? [self decorateIndexEntry:active
-                                                        pending:pending
-                                                        current:current
-                                                      directory:directory]
-                                     : @{};
+    if (!pending) return nil;
+    if (query) {
+      NSDictionary *page = [index queryBundle:bundleID query:query currentIDFV:current error:error];
+      if (!page) return nil;
+      NSMutableArray *items = [NSMutableArray arrayWithCapacity:[page[@"items"] count]];
+      for (NSDictionary *entry in page[@"items"]) {
+        NSDictionary *item = [self decorateIndexEntry:entry pending:pending current:current directory:directory];
+        [items addObject:item];
+        if (Same(current, item[@"idfv"])) result[@"currentSnapshot"] = item;
+        if ([item[@"recoverySource"] boolValue]) result[@"recoverySnapshot"] = item;
+      }
+      [result addEntriesFromDictionary:page];
+      result[@"items"] = items;
+    }
+
+    // A filter or a later page can exclude either context row.
+    if (current && ![result[@"currentSnapshot"] count]) {
+      NSDictionary *active = [index summaryForBundle:bundleID idfv:current error:error];
+      if (!active) return nil;
+      if (active.count)
+        result[@"currentSnapshot"] = [self decorateIndexEntry:active pending:pending current:current directory:directory];
+    }
     if (pending.count && !StateImportPending(pending)) {
+      NSString *sourceID = pending[@"idfv"];
+      result[@"restorePending"] = @YES;
       if (ResetParking(pending)) {
         result[@"recoverySnapshot"] = ResetRecoveryEntry(pending);
-      } else {
-        NSString *idfv = pending[@"idfv"];
-        NSDictionary *source = [index entryForBundle:bundleID idfv:idfv error:error];
-        if (error && *error) return nil;
-        if (!source.count) source = [self indexEntry:bundleID idfv:idfv directory:directory previous:nil];
+      } else if (Same(sourceID, result[@"currentSnapshot"][@"idfv"])) {
+        result[@"recoverySnapshot"] = result[@"currentSnapshot"];
+      } else if (!result[@"recoverySnapshot"]) {
+        NSDictionary *source = [index summaryForBundle:bundleID idfv:sourceID error:error];
+        if (!source) return nil;
+        if (!source.count) source = [self indexEntry:bundleID idfv:sourceID directory:directory previous:nil];
         result[@"recoverySnapshot"] = [self decorateIndexEntry:source pending:pending current:current directory:directory];
       }
     }
-    result[@"restorePending"] = @(pending.count > 0 && !StateImportPending(pending));
+    if (selected) {
+      if (Same(selected, result[@"recoverySnapshot"][@"idfv"])) {
+        result[@"selectedSnapshot"] = result[@"recoverySnapshot"];
+      } else if (Same(selected, current)) {
+        result[@"selectedSnapshot"] = result[@"currentSnapshot"];
+      } else {
+        NSDictionary *entry = [index summaryForBundle:bundleID idfv:selected error:error];
+        if (!entry) return nil;
+        if (entry.count)
+          result[@"selectedSnapshot"] = [self decorateIndexEntry:entry pending:pending current:current directory:directory];
+      }
+    }
     return [self checkDirectory:directory error:error] ? result : nil;
   } @finally {
     [index close];
     [directory releaseLock];
   }
+}
+
+- (NSDictionary *)queryCatalogBundle:(NSString *)bundleID query:(NSDictionary *)query error:(NSError **)error {
+  if (error) *error = nil;
+  if (![self.class validateCatalogQuery:query error:error]) return nil;
+  return [self readCatalogForBundle:bundleID pageQuery:query selectedIDFV:nil error:error];
+}
+
+- (NSDictionary *)environmentStateForBundle:(NSString *)bundleID selectedIDFV:(NSString *)idfv error:(NSError **)error {
+  if (error) *error = nil;
+  NSString *selected = UUIDValue(idfv);
+  if (idfv && !selected) {
+    FailCode(error, @"invalid_request", @"Invalid backup identity.");
+    return nil;
+  }
+  return [self readCatalogForBundle:bundleID pageQuery:nil selectedIDFV:selected error:error];
 }
 
 - (NSDictionary *)backupDetailBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error {

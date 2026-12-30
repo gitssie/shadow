@@ -2,7 +2,17 @@
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 
-// One projection shared by legacy helper catalogs and the SQLite index.
+// The same result shape applies when either the storage root or the bundle is absent.
+static inline NSMutableDictionary *SHDWEmptyCatalogState(NSString *current, NSDictionary *pageQuery, BOOL selected) {
+  NSMutableDictionary *state = [@{@"currentIDFV":current ?: @"", @"currentSnapshot":@{}, @"restorePending":@NO} mutableCopy];
+  if (selected) state[@"selectedSnapshot"] = @{};
+  if (pageQuery)
+    [state addEntriesFromDictionary:@{@"items":@[], @"total":@0,
+                                       @"nextOffset":pageQuery[@"offset"] ?: @0, @"hasMore":@NO}];
+  return state;
+}
+
+// One projection shared by concise helper listings and the SQLite index.
 static inline NSMutableDictionary *
 SHDWAppStateCatalogEntry(NSDictionary *manifest, NSError **error) {
   NSMutableDictionary *entry = [NSMutableDictionary new];

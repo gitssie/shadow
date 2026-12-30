@@ -241,13 +241,19 @@ simulates older iOS JSON1 function flags. Shared query tests exercise Manager's
 boolean encoding across property-list IPC and reject malformed query options.
 Controller checks execute automatic scroll pagination, concurrent-request guards,
 footer loading, failed-page retries and query-error recovery with view doubles.
+Exact-ID tests cover off-page, missing and pending snapshots without a count or
+page query on a warm index. Restore and cleanup prompt tests check stale replies,
+identity changes and read-only status retries after an uncertain operation.
 Region filtering checks cover the flag cycle, query gates and search/order/paging
 preservation; service checks verify the region reaches the catalog request.
 Selection checks execute shared home/backup selection reloads and stale home
 operation notifications, including deferred reloads and removed applications.
 
-This target
-does not verify UIKit rendering or device entitlements and is not in `test` or CI.
+This target does not verify UIKit rendering or device entitlements and is not
+in `test` or CI. With an iOS simulator runtime installed, run
+`python3 tests/verify-backup-cell.py` from the repository root for a separate
+UIKit check of row reuse, button targets, layout and date changes. The test
+creates and removes a disposable simulator in a private device set.
 
 Mainline supports rootless only; historical lane fixtures exercise checker behavior.
 The `.github/workflows/build.yml` workflow verifies the maintained HookKit source

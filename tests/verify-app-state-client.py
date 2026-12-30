@@ -82,15 +82,25 @@ else:
     if action == "editBusiness":
         assert request == {"idfv":"11111111-2222-3333-4444-555555555555", "business":{"businessStatus":"ordered", "businessNote":"Separate business note", "orderedAt":1796364000.5}}
         result = {"edited": True}
+    if action == "externalEnvironmentState":
+        assert request == {}
+        result = dict(bundle_id=sys.argv[2], current_idfv="", current_snapshot={}, recovery_snapshot={}, restore_pending=False)
     if action == "externalQueryCatalog":
+        if request.get("limit") == 1:
+            assert request == {"offset":0,"limit":1,"expression":"owner = ? AND orderedAt < ?","args":["rv",200]}
         item = {"idfv":"11111111-2222-3333-4444-555555555555", "title":"saved", "note":"", "size":42}
         if request.get("search") == "badblob": item["Fingerprint_Data"] = b"unexpected"
         result = dict(bundle_id=sys.argv[2], current_idfv=item["idfv"], backups=[item], total=1, next_offset=1, has_more=False,
                       restore_pending=False, current_snapshot={}, recovery_snapshot={})
+        if request.get("offset") == 100: result.update(backups=[], total=0, next_offset=100, has_more=False)
+        if request.get("search") == "stalled": result.update(backups=[], next_offset=0, has_more=True)
+        if request.get("search") == "offset": result["next_offset"] = 7
+        if request.get("search") == "too-many": result.update(backups=[item]*101, total=101, next_offset=101)
+        if request.get("search") == "bad-more": result["has_more"] = True
     if action == "externalBackupDetail":
         result = {"bundle_id":sys.argv[2], "backup":{"idfv":request["idfv"], "Fingerprint_Data":b"binary-plist"}}
     if action == "queryCatalog":
-        assert request == {"search":"Été", "region":"FR", "offset":2, "limit":2, "refresh":True}
+        assert request == {"search":"Été", "expression":"region = ?", "args":["FR"], "offset":2, "limit":2, "refresh":True}
         item = {"idfv":"11111111-2222-3333-4444-555555555555", "title":"Été", "note":"voyage", "date":datetime.datetime(2026,1,2), "size":4096, "owner":"phone", "status":"backed_up", "Fingerprint_Config":{"Localization":{"Region":"FR"}}}
         result = {"items":[item], "total":3, "nextOffset":3, "hasMore":0, "currentIDFV":item["idfv"], "currentSnapshot":item, "restorePending":0}
     if mode == "wrong-result":
@@ -126,8 +136,8 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(argc==2,@"arguments"); NSString *path=@(argv[1]); NSError *error=nil;
     Check(!SHDWActionOptions(@"unknown") && (SHDWActionOptions(@"backup") & SHDWActionManager) &&
           !(SHDWActionOptions(@"discardAndReset") & SHDWActionManager), @"manager action scope changed");
-    Check(SHDWStateBoolean(@YES) && !SHDWStateBoolean(@1) && SHDWValidSaveCurrent(@1) &&
-          SHDWValidSaveCurrent(@0) && !SHDWValidSaveCurrent(@2) && !SHDWValidSaveCurrent(@"1"), @"boolean compatibility");
+    Check(SHDWStateBoolean(@YES) && SHDWStateBoolean(@NO) && !SHDWStateBoolean(@1) && !SHDWActionOptions(@"catalog"),
+          @"obsolete catalog or numeric boolean accepted");
     SHDWHelperOptions cleanup = {.timeout=5, .frameLimit=1024*1024};
     NSDictionary *inspection=SHDWRunHelper(path,@[@"inspect",@"local.fixture.app"],nil,cleanup,nil,&error);
     Check([inspection[@"token"] isEqual:@"fixture"] && !error, @"single JSON cleanup reply");
@@ -157,9 +167,15 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     Check(value && !error && [value[@"stdin"]boolValue] && progress==1,@"large binary stdin request");
     value=[client invokeAction:@"exportState" bundleIdentifier:@"local.fixture.app" request:@{@"mode":@"large"} progress:nil error:&error];
     Check(value && !error && [value[@"data"]length]==7*1024*1024,@"external response exceeds old frame limit");
-    value=[client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"offset":@0,@"limit":@1} progress:nil error:&error];
+    value=[client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"offset":@0,@"limit":@1,@"expression":@"owner = ? AND orderedAt < ?",@"args":@[@"rv",@200]} progress:nil error:&error];
     Check(value && [value[@"total"]isEqual:@1] && !value[@"backups"][0][@"Fingerprint_Data"],@"external page must validate pagination and omit BLOBs");
-    Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"search":@"badblob"} progress:nil error:&error],@"external page accepted a BLOB");
+    value=[client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"offset":@100} progress:nil error:&error];
+    Check(value && !error && [value[@"next_offset"] isEqual:@100] && ![value[@"backups"] count] &&
+          ![value[@"has_more"] boolValue], @"empty continuation was rejected");
+    for (NSString *scenario in @[@"badblob", @"stalled", @"offset", @"too-many", @"bad-more"])
+        Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app"
+                             request:@{@"search":scenario} progress:nil error:&error] && error.code == 6,
+              @"external page accepted an invalid row, limit or continuation");
     Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{@"refresh":@YES} progress:nil error:&error],@"external page accepted index rebuild option");
     value=[client invokeAction:@"externalBackupDetail" bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555"} progress:nil error:&error];
     Check([value[@"backup"][@"Fingerprint_Data"]isKindOfClass:NSData.class],@"external detail must preserve binary fields over plist transport");
@@ -178,24 +194,35 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     }
     Check(![client invokeAction:@"externalBackupOverview" bundleIdentifier:@"local.fixture.app" request:@{@"mode":@"wrong-result"} progress:nil error:&error] &&
           error.code==6 && ![error.userInfo[@"outcomeUnknown"] boolValue], @"invalid overview treated as successful or mutating");
+    NSUInteger stateCalls=Calls(path);
+    value=[client invokeAction:@"externalEnvironmentState" bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error];
+    Check(value && value[@"current_snapshot"] && !value[@"backups"] && !error, @"empty environment response rejected");
+    Check(![client invokeAction:@"externalEnvironmentState" bundleIdentifier:@"local.fixture.app" request:@{@"limit":@1} progress:nil error:&error] &&
+          error.code==2 && Calls(path)==stateCalls+1, @"metadata context query accepted paging parameters");
     NSUInteger overviewCalls=Calls(path);
     value=[client invokeAction:@"externalBackupOverview" bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error];
     Check(value && !error && Calls(path)==overviewCalls+1,@"backup overview rejected before helper dispatch");
-    value=[client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:SHDWAppStateCatalogQuery(@"Été", @"FR", 2, 2, YES) progress:nil error:&error];
+    value=[client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:SHDWAppStateCatalogQuery(@"Été", @"region = ?", @[@"FR"], 2, 2, YES) progress:nil error:&error];
     Check(value && !error && [value[@"items"]count]==1 && [value[@"total"]isEqual:@3] && ![value[@"hasMore"]boolValue],@"paged query response lost");
     Check([value[@"items"][0][@"date"]isKindOfClass:NSDate.class] && [value[@"currentSnapshot"][@"Fingerprint_Config"][@"Localization"][@"Region"]isEqual:@"FR"],@"query metadata types/configuration lost");
     NSDictionary *businessRequest=@{@"idfv":@"11111111-2222-3333-4444-555555555555",@"business":@{@"businessStatus":@"ordered",@"businessNote":@"Separate business note",@"orderedAt":@1796364000.5}};
     Check([client invokeAction:@"editBusiness" bundleIdentifier:@"local.fixture.app" request:businessRequest progress:nil error:&error]!=nil,@"business edit rejected by SDK");
     NSUInteger calls=Calls(path);
-    for (NSString *action in @[@"unknown",@"state;touch"]) {
+    for (NSNumber *flag in @[@0,@1,@2]) {
+        Check(![client invokeAction:@"restore" bundleIdentifier:@"local.fixture.app"
+                            request:@{@"idfv":@"11111111-2222-3333-4444-555555555555", @"saveCurrent":flag}
+                           progress:nil error:&error] && error.code==2 && Calls(path)==calls,
+              @"numeric saveCurrent reached the helper");
+    }
+    for (NSString *action in @[@"unknown",@"catalog",@"externalCatalog",@"state;touch"]) {
         Check(![client invokeAction:action bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error] && error.code==2,@"unsupported action rejected");
     }
     for (NSString *bundle in @[@"",@"../local/app",@"local app",@"local\napp"]) {
-        Check(![client invokeAction:@"externalCatalog" bundleIdentifier:bundle request:@{} progress:nil error:&error] && error.code==2,@"bad bundle rejected");
+        Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:bundle request:@{} progress:nil error:&error] && error.code==2,@"bad bundle rejected");
     }
     for (NSNumber *timeout in @[@0,@(-1),@(NAN),@(INFINITY)]) {
         client.timeout=timeout.doubleValue;
-        Check(![client invokeAction:@"externalCatalog" bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error] && error.code==2,@"invalid timeout rejected");
+        Check(![client invokeAction:@"externalQueryCatalog" bundleIdentifier:@"local.fixture.app" request:@{} progress:nil error:&error] && error.code==2,@"invalid timeout rejected");
     }
     client.timeout=10;
     Check(![client invokeAction:@"importState" bundleIdentifier:@"local.fixture.app" request:@{@"unsupported":[NSObject new]} progress:nil error:&error] && error.code==2,@"non-plist request rejected without exception");
@@ -205,7 +232,7 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
     for (NSDictionary *business in @[@{}, @{@"businessStatus":@"invalid",@"businessNote":@""}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@YES}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@(NAN)}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"orderedAt":@0}, @{@"businessStatus":@"ordered",@"businessNote":@"",@"unknown":@1}]) {
         Check(![client invokeAction:@"editBusiness" bundleIdentifier:@"local.fixture.app" request:@{@"idfv":@"11111111-2222-3333-4444-555555555555",@"business":business} progress:nil error:&error] && error.code==2,@"malformed business edit reached helper");
     }
-    for (NSDictionary *query in @[@{@"businessStatus":@"invalid"},@{@"orderedFrom":@YES},@{@"orderedTo":@(INFINITY)},@{@"orderedFrom":@20,@"orderedTo":@10},@{@"sortBy":@"businessNote"}]) {
+    for (NSDictionary *query in @[@{@"businessStatus":@"ordered"},@{@"expression":@"businessStatus = ?",@"args":@[@"invalid"]},@{@"expression":@"orderedAt >= ?",@"args":@[@YES]},@{@"expression":@"orderedAt < ?",@"args":@[@(INFINITY)]},@{@"expression":@"owner = ?"},@{@"args":@[]},@{@"sortBy":@"businessNote"}]) {
         Check(![client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:query progress:nil error:&error] && error.code==2,@"malformed business query reached helper");
     }
     Check(Calls(path)==calls,@"validation spawned no processes");
@@ -219,12 +246,13 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
 
     for(NSString *code in @[@"busy",@"shadow_unavailable",@"invalid_request",@"restore_pending",@"active_environment",@"ownership_conflict",@"snapshot_unavailable",@"invalid_archive",@"permission_denied",@"operation_failed",@"outcome_unknown"]){
         Check(![client invokeAction:@"externalVerify" bundleIdentifier:@"local.fixture.app" request:@{@"mode":[@"error:" stringByAppendingString:code]} progress:nil error:&error],@"structured error returned success");
+        Check([error.userInfo[@"outcomeUnknown"] boolValue] == [code isEqual:@"outcome_unknown"], @"machine code and unknown outcome diverged");
         NSError *source=error.userInfo[NSUnderlyingErrorKey],*posix=source.userInfo[NSUnderlyingErrorKey];
         Check([error.userInfo[@"errorCode"]isEqual:code]&&[source.domain isEqual:@"fixture.source"]&&source.code==41&&[posix.domain isEqual:NSPOSIXErrorDomain]&&posix.code==13&&[error.userInfo[@"helperDetails"][@"phase"]isEqual:@"fixture"]&&[error.userInfo[@"stateMayBePartial"]boolValue],@"stable structured helper error lost in SDK");
     }
     for (NSString *mode in @[@"malformed",@"partial",@"timeout"]) {
         Check([mode writeToFile:[path stringByAppendingString:@".mode"] atomically:YES encoding:NSUTF8StringEncoding error:NULL], @"fixture mode write");
-        Check(![client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:SHDWAppStateCatalogQuery(@"Été", @"FR", 2, 2, YES) progress:nil error:&error] && error.code==4 && ![error.userInfo[@"outcomeUnknown"]boolValue] && ![error.userInfo[@"stateMayBePartial"]boolValue],@"read-only query interruption marked as mutation");
+        Check(![client invokeAction:@"queryCatalog" bundleIdentifier:@"local.fixture.app" request:SHDWAppStateCatalogQuery(@"Été", @"region = ?", @[@"FR"], 2, 2, YES) progress:nil error:&error] && error.code==4 && ![error.userInfo[@"outcomeUnknown"]boolValue] && ![error.userInfo[@"stateMayBePartial"]boolValue],@"read-only query interruption marked as mutation");
         Check([NSFileManager.defaultManager removeItemAtPath:[path stringByAppendingString:@".mode"] error:NULL], @"fixture mode cleanup");
     }
     calls=Calls(path);start=NSProcessInfo.processInfo.systemUptime;

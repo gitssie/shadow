@@ -9,7 +9,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = r'''#!/usr/bin/python3
 import base64
-import datetime
 import json
 import os
 import plistlib
@@ -21,7 +20,7 @@ assert len(sys.argv) == 5 and sys.argv[1] == "state"
 assert sys.argv[2] == "local.fixture.app"
 request = plistlib.loads(base64.b64decode(sys.argv[4], validate=True))
 assert isinstance(request, dict)
-if request and sys.argv[3] not in ("queryCatalog", "catalog"):
+if request and sys.argv[3] not in ("queryCatalog", "environmentState"):
     assert request["nested"]["unicode"] == "中文 🗃"
     assert request["binary"] == b"\x00\xff\x01\x00"
     assert request["expectedAction"] == sys.argv[3]
@@ -32,32 +31,57 @@ def emit(value):
 def payload(value):
     return base64.b64encode(plistlib.dumps(value, fmt=plistlib.FMT_BINARY)).decode()
 
-result = ({"fixture": scenario, "request": request, "verified": True}
-          if sys.argv[3] != "catalog" else
-          [{"idfv": "11111111-1111-4111-8111-111111111111", "title": "Fixture", "note": "中文", "date": datetime.datetime(2020, 1, 2)}])
+result = {"fixture": scenario, "request": request, "verified": True}
 if sys.argv[3] in ("backup", "restore", "delete", "edit"):
     result.update(idfv=request["idfv"], title="Fixture", size=42, restored=True,
                   locked=True, deleted=True, edited=True)
-if sys.argv[3] == "catalog" and scenario == "catalog-identity":
-    assert request == {"includeCurrentIDFV": True}, request
-    result = {"items": result, "currentIDFV": "22222222-2222-4222-8222-222222222222"}
 if sys.argv[3] == "queryCatalog":
     if scenario == "typed-query":
         assert type(request["refresh"]) is bool, request
         assert request["limit"] == 100 and request["offset"] in (0, 100)
         assert request["search"] in ("", "French 中文")
         assert request["dateOrder"] in ("asc", "desc")
-        assert request.get("region") in (None, "FR", "GB", "US")
+        assert not {"region","businessStatus","orderedFrom","orderedTo"}.intersection(request)
+        assert ("expression" in request) == ("args" in request)
     else:
         assert request == {"search": "missing", "offset": 0, "limit": 100}
-    result = {"items": [], "total": 0, "nextOffset": 0, "hasMore": False,
-              "currentIDFV": "11111111-1111-4111-8111-111111111111", "currentSnapshot": {"idfv": "11111111-1111-4111-8111-111111111111", "owner": "rv"}, "restorePending": True}
+    result = {"items": [], "total": 0, "nextOffset": request["offset"], "hasMore": False,
+              "currentIDFV": "11111111-1111-4111-8111-111111111111", "currentSnapshot": {"idfv": "11111111-1111-4111-8111-111111111111", "owner": "rv", "restorePending":True}, "restorePending": True}
+    result["recoverySnapshot"] = {"idfv":"22222222-2222-4222-8222-222222222222", "restorePending":True, "recoverySource":True}
     if scenario == "typed-query":
         result["request"] = request
     if scenario == "wrong-page":
         result["currentSnapshot"] = []
+    if scenario == "bad-page-row":
+        result.update(total=1, nextOffset=1)
+        result["items"] = [{"idfv":result["currentIDFV"], "restorePending":True, "unavailable":[]}]
     if scenario == "wrong-identity":
         result["currentIDFV"] = "22222222-2222-4222-8222-222222222222"
+if sys.argv[3] == "environmentState":
+    assert set(request) <= {"idfv"}
+    result = {"currentIDFV":"11111111-1111-4111-8111-111111111111", "currentSnapshot":{}, "restorePending":False}
+    if "idfv" in request:
+        result["selectedSnapshot"] = {"idfv": request["idfv"], "owner":"phone"}
+        if scenario == "wrong-identity": result["selectedSnapshot"]["idfv"] = result["currentIDFV"]
+        if scenario == "wrong-page": result["items"] = []
+        if scenario == "bad-context": result["restorePending"] = True
+        if scenario == "missing-pending":
+            result["restorePending"] = True
+            result["recoverySnapshot"] = {"idfv":"33333333-3333-4333-8333-333333333333", "restorePending":True, "recoverySource":True}
+        if scenario == "contradiction":
+            result["currentIDFV"] = request["idfv"]
+            result["currentSnapshot"] = result["selectedSnapshot"]
+            result["currentSnapshot"].update(recoverySource=True, resetPending=True)
+        if scenario == "conflicting-stages":
+            result["restorePending"] = True
+            result["recoverySnapshot"] = result["selectedSnapshot"]
+            result["selectedSnapshot"].update(restorePending=True, recoverySource=True, resetPending=True, finalizationPending=True)
+        if scenario == "wrong-flags":
+            result["currentSnapshot"] = {"idfv":result["currentIDFV"], "restorePending":True}
+        if scenario == "bad-row": result["selectedSnapshot"]["unavailable"] = "no"
+        if scenario == "blob": result["selectedSnapshot"]["Fingerprint_Data"] = b"unexpected"
+        if scenario == "missing-selection": result.pop("selectedSnapshot")
+        if scenario == "deleted-selection": result["selectedSnapshot"] = {}
 terminal = {"ok": True, "result": payload(result)}
 if scenario == "malformed":
     os.write(1, b"{bad json}\n")
@@ -71,8 +95,6 @@ elif scenario == "invalid-base64":
     emit({"ok": True, "result": "!not-base64!"})
 elif scenario == "invalid-plist":
     emit({"ok": True, "result": base64.b64encode(b"not a plist").decode()})
-elif scenario == "wrong-catalog":
-    emit({"ok": True, "result": payload({"wrong": "dictionary"})})
 elif scenario == "numeric-ok":
     emit({"ok": 1, "result": payload(result)})
 elif scenario == "bad-progress":
@@ -136,7 +158,6 @@ NSString *JBPath(NSString *value) { return value; }
 - (BOOL)lockedForApplication:(NSString *)identifier { (void)identifier; return YES; }
 @end
 @interface SHDWBackupService (FixtureSeam)
-- (void)queryCatalog:(NSDictionary *)query completion:(void (^)(NSDictionary * _Nullable page, NSError * _Nullable error))completion;
 - (NSString *)helperPath;
 - (SHDWAppStateClient *)appStateClient;
 - (NSTimeInterval)operationTimeout;
@@ -151,11 +172,13 @@ NSString *JBPath(NSString *value) { return value; }
 @property(nonatomic, weak) TestBackup *owner;
 @end
 @implementation FixtureClient
-- (BOOL)validateHelperAtPath:(NSString *)path error:(NSError **)error { (void)path;self.owner.validations++;if(self.owner.rejectHelper){if(error)*error=[NSError errorWithDomain:@"fixture" code:9 userInfo:@{NSLocalizedDescriptionKey:@"untrusted fixture"}];return NO;}return YES; }
+- (BOOL)validateHelperAtPath:(NSString *)path error:(NSError **)error { (void)path;@synchronized(self.owner){self.owner.validations++;}if(self.owner.rejectHelper){if(error)*error=[NSError errorWithDomain:@"fixture" code:9 userInfo:@{NSLocalizedDescriptionKey:@"untrusted fixture"}];return NO;}return YES; }
 @end
 @implementation TestBackup
 - (NSString *)helperPath { return [fixtures stringByAppendingPathComponent:[@"fixture-" stringByAppendingString:self.fixture]]; }
-- (SHDWAppStateClient *)appStateClient { FixtureClient *client=[[FixtureClient alloc]initWithHelperPath:[self helperPath]];client.owner=self;client.timeout=[self operationTimeout];return client; }
+- (SHDWAppStateClient *)appStateClient {
+    if ([self.fixture isEqual:@"exception"]) @throw [NSException exceptionWithName:@"fixture" reason:@"interrupted" userInfo:nil];
+    FixtureClient *client=[[FixtureClient alloc]initWithHelperPath:[self helperPath]];client.owner=self;client.timeout=[self operationTimeout];return client; }
 - (NSTimeInterval)operationTimeout { return self.timeout ?: 5; }
 @end
 @interface SHDWCleanupService (FixtureSeam)
@@ -209,7 +232,9 @@ static void Transport(NSDictionary *item) {
 }
 static void ReadOnlyGate(void (^done)(void)) {
     NSError *error=nil;Check([SHDWOperationCoordinator beginOperation:&error],@"claim manual refresh gate");TestBackup *service=Service(@"valid");
-    [service loadCatalog:^(NSArray *items,NSError *failure){Check(NSThread.isMainThread&&items.count==1&&!failure,@"catalog transport");Check(!items[0][@"archiveInfo"]&&[items[0][@"date"] isKindOfClass:NSDate.class],@"catalog not compact plist metadata");Check([SHDWOperationCoordinator isRunning],@"readonly catalog released another operation");
+    [service loadEnvironmentForIDFV:nil completion:^(NSDictionary *state, NSError *failure) {
+        Check(NSThread.isMainThread && state && !failure && !state[@"items"], @"state transport");
+        Check([SHDWOperationCoordinator isRunning], @"readonly state query released another operation");
         TestBackup *check=Service(@"valid");[check performAction:@"recheck" request:Request(@"recheck") progress:nil completion:^(id result,NSError *checkError){Check(result&&!checkError&&[SHDWOperationCoordinator isRunning],@"readonly recheck claimed/released global gate");TestBackup *blocked=Service(@"valid");[blocked performAction:@"backup" request:Request(@"backup") progress:nil completion:^(id value,NSError *blockedError){Check(!value&&blockedError&&blocked.validations==0&&[SHDWOperationCoordinator isRunning],@"backup bypassed manual-refresh gate or released owner");[SHDWOperationCoordinator endOperation];done();}];}];
     }];
 }
@@ -243,15 +268,56 @@ static void TypedQuery(NSUInteger index, void (^done)(void)) {
     BOOL refresh = !offset && index % 2 == 0;
     BOOL ascending = (index / 2) % 2 != 0;
     TestBackup *service = Service(@"typed-query");
-    [service loadCatalogForSearch:search region:region offset:offset refresh:refresh ascending:ascending completion:^(NSDictionary *page, NSError *error) {
+    NSString *status = index == 14 ? @"set" : index == 15 ? @"ordered" : nil;
+    [service loadCatalogForSearch:search region:region businessStatus:status orderedFrom:status ? @10 : nil orderedTo:status ? @20 : nil sortByOrderDate:status != nil offset:offset refresh:refresh ascending:ascending completion:^(NSDictionary *page, NSError *error) {
         Check(page && !error && NSThread.isMainThread && !service.running, @"typed catalog callback");
         NSDictionary *request = page[@"request"];
-        Check(region ? [request[@"region"] isEqual:region] : !request[@"region"], @"typed catalog request lost region filter");
+        if (status) {
+            NSString *expected = index == 14 ? @"region = ? AND businessStatus != ? AND orderedAt >= ? AND orderedAt < ?" :
+                                               @"region = ? AND businessStatus = ? AND orderedAt >= ? AND orderedAt < ?";
+            Check([request[@"expression"] isEqual:expected] && [request[@"args"] isEqual:@[region, index == 14 ? @"unset" : status, @10, @20]] &&
+                [request[@"sortBy"] isEqual:@"orderedAt"], @"combined catalogue expression lost status, order dates or sort");
+        } else if (region) {
+            Check([request[@"expression"] isEqual:@"region = ?"] && [request[@"args"] isEqual:@[region]], @"lost region filter");
+        } else {
+            Check(!request[@"expression"] && !request[@"args"], @"unfiltered query should omit both filter fields");
+        }
         Check([request[@"search"] isEqual:search] && [request[@"offset"] unsignedIntegerValue] == offset &&
             [request[@"refresh"] boolValue] == refresh &&
             CFGetTypeID((__bridge CFTypeRef)request[@"refresh"]) == CFBooleanGetTypeID(), @"typed catalog request lost its boolean or paging fields");
         Check([request[@"dateOrder"] isEqual:ascending ? @"asc" : @"desc"], @"typed catalog request lost date order");
         TypedQuery(index + 1, done);
+    }];
+}
+static void CheckStateQuery(NSUInteger index) {
+    NSArray *scenarios = @[@"valid", @"deleted-selection", @"wrong-identity", @"wrong-page", @"bad-context",
+                           @"bad-row", @"blob", @"missing-selection", @"contradiction", @"conflicting-stages", @"wrong-flags", @"missing-pending"];
+    if (index == scenarios.count) { Next(); return; }
+    TestBackup *service = Service(scenarios[index]);
+    NSString *target = @"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    [service loadEnvironmentForIDFV:target completion:^(NSDictionary *state, NSError *error) {
+        Check(!service.running && NSThread.isMainThread, @"state query lifecycle");
+        if (index == 0) Check([state[@"selectedSnapshot"][@"idfv"] isEqual:target] && !error, @"selected ID lost");
+        else if (index == 1) Check([state[@"selectedSnapshot"] isEqual:@{}] && !error, @"absent row misclassified");
+        else Check(!state && error && ![error.userInfo[@"outcomeUnknown"] boolValue], @"bad environment response accepted");
+        CheckStateQuery(index + 1);
+    }];
+}
+static void Overlap(void) {
+    TestBackup *service = Service(@"hold");
+    __block NSUInteger finished = 0;
+    __block BOOL refused = NO;
+    for (NSUInteger i = 0; i < 2; i++) {
+        [service loadCurrentSnapshot:^(NSDictionary *snapshot, NSError *error) {
+            Check(snapshot && !error && refused && ![SHDWOperationCoordinator isRunning], @"overlapping reads lost ownership");
+            finished++;
+            Check(service.running == (finished < 2), @"running cleared before final reader finished");
+            if (finished == 2) Next();
+        }];
+    }
+    [service performAction:@"backup" request:Request(@"backup") progress:nil completion:^(id result, NSError *error) {
+        Check(!result && error && service.running, @"writer raced metadata readers");
+        refused = YES;
     }];
 }
 static void Next(void) {
@@ -262,12 +328,20 @@ static void Next(void) {
     case 22:DuplicateGate(^{Next();});break;
     case 23:CleanupGate(^{Next();});break;
     case 24:Preflight(0,^{Next();});break;
-    case 25:{TestBackup *service=Service(@"wrong-catalog");[service loadCatalog:^(NSArray *items,NSError *error){Check(!items&&error&&!service.running,@"catalog accepted dictionary result");Next();}];break;}
-    case 26:case 27:{BOOL malformed=index==28;TestBackup *service=Service(malformed?@"wrong-page":@"valid");NSError *gateError=nil;Check([SHDWOperationCoordinator beginOperation:&gateError],@"query gate fixture");[service queryCatalog:@{@"search":@"missing",@"offset":@0,@"limit":@100} completion:^(NSDictionary *page,NSError *error){Check(NSThread.isMainThread&&!service.running&&[SHDWOperationCoordinator isRunning],@"query main callback or readonly gate");if(malformed)Check(!page&&error,@"malformed page accepted");else Check(page&&!error&&![page[@"items"]count]&&[page[@"currentSnapshot"][@"owner"]isEqual:@"rv"]&&[page[@"restorePending"]boolValue],@"filtered page lost current/pending state");[SHDWOperationCoordinator endOperation];Next();}];break;}
+    case 25:{
+        TestBackup *service=Service(@"valid");
+        [service performAction:@"catalog" request:@{} progress:nil completion:^(id result,NSError *error) {
+            Check(!result && [error.userInfo[@"errorCode"] isEqual:@"invalid_request"] && !service.validations,
+                  @"retired catalog reached the helper");
+            Next();
+        }];
+        break;
+    }
+    case 26:case 27:{BOOL malformed=index==28;TestBackup *service=Service(malformed?@"wrong-page":@"valid");NSError *gateError=nil;Check([SHDWOperationCoordinator beginOperation:&gateError],@"query gate fixture");[service performAction:@"queryCatalog" request:@{@"search":@"missing",@"offset":@0,@"limit":@100} progress:nil completion:^(NSDictionary *page,NSError *error){Check(NSThread.isMainThread&&!service.running&&[SHDWOperationCoordinator isRunning],@"query main callback or readonly gate");if(malformed)Check(!page&&error,@"malformed page accepted");else Check(page&&!error&&![page[@"items"]count]&&[page[@"currentSnapshot"][@"owner"]isEqual:@"rv"]&&[page[@"restorePending"]boolValue],@"filtered page lost current/pending state");[SHDWOperationCoordinator endOperation];Next();}];break;}
     case 28:TypedQuery(0, ^{ Next(); });break;
     case 29:{
         TestBackup *service=Service(@"wrong-identity");
-        [service queryCatalog:@{@"search":@"missing",@"offset":@0,@"limit":@100}
+        [service performAction:@"queryCatalog" request:@{@"search":@"missing",@"offset":@0,@"limit":@100} progress:nil
                    completion:^(NSDictionary *page,NSError *error){
             Check(!page&&error,@"mismatched current IDFV and backup snapshot accepted");
             Next();
@@ -275,9 +349,26 @@ static void Next(void) {
         break;
     }
     case 30:{
-        [Service(@"catalog-identity") loadCatalogWithIdentity:^(NSDictionary *catalog,NSError *error){
-            Check(!error&&[catalog[@"items"]count]==1&&[catalog[@"currentIDFV"]isEqual:@"22222222-2222-4222-8222-222222222222"],@"catalog lost independent identity");
+        [Service(@"bad-page-row") performAction:@"queryCatalog" request:@{@"search":@"missing",@"offset":@0,@"limit":@100}
+                                       progress:nil completion:^(id result,NSError *error) {
+            Check(!result && error, @"malformed page flag accepted");
             Next();
+        }];
+        break;
+    }
+    case 31:CheckStateQuery(0);break;
+    case 32:Overlap();break;
+    case 33:{
+        TestBackup *service = Service(@"exception");
+        [service performAction:@"backup" request:@{} progress:nil completion:^(id result, NSError *error) {
+            Check(!result && [error.userInfo[@"outcomeUnknown"] boolValue] &&
+                  ![error.userInfo[@"stateMayBePartial"] boolValue] && !service.running && !SHDWOperationCoordinator.isRunning,
+                  @"exception on write lost its unknown outcome or retained the gate");
+            [service loadCurrentSnapshot:^(NSDictionary *snapshot, NSError *readError) {
+                Check(!snapshot && readError && ![readError.userInfo[@"outcomeUnknown"] boolValue] && !service.running,
+                      @"read-only exception misclassified");
+                Next();
+            }];
         }];
         break;
     }
@@ -285,29 +376,27 @@ static void Next(void) {
     }
 }
 int main(int argc,const char *argv[]){@autoreleasepool{Check(argc==2,@"fixture directory argument");fixtures=[NSString stringWithUTF8String:argv[1]];
-Check(!SHDWBackupCanRestore(@{},YES)&&SHDWBackupCanRestore(@{},NO),@"ordinary same-IDFV restore was enabled");
+Check(!SHDWBackupCanRestore(@{},NO) && !SHDWBackupCanRestore(nil,NO) &&
+      !SHDWBackupCanRestore(@{@"idfv":@"saved"},YES) && SHDWBackupCanRestore(@{@"idfv":@"saved"},NO),
+      @"missing row or same-IDFV allowed");
 Check(SHDWBackupPhoneOwned(@{})&&!SHDWBackupPhoneOwned(@{@"owner":@"rv"})&&!SHDWBackupCanRestore(@{@"owner":@"rv"},NO),@"RV owner allowed phone controls");
 for(NSString *status in @[@"unset",@"listing",@"listed",@"ordered",@"printed",@"shipped",@"awaiting_inspection",@"withdrawing",@"completed",@"item_verification",@"dead"])
  for(NSNumber *legacyLock in @[@NO,@YES])
   Check(SHDWBackupCanDelete(@{@"businessStatus":status,@"deleteLocked":legacyLock})==[status isEqual:@"dead"],@"delete UI did not use only business status");
 Check(!SHDWBackupCanDelete(@{})&&!SHDWBackupCanDelete(@{@"businessStatus":@"dead",@"owner":@"rv"})&&!SHDWBackupCanDelete(@{@"businessStatus":@"dead",@"restorePending":@YES}),@"delete UI bypassed missing status, ownership or pending operation");
 NSString *active=@"11111111-2222-3333-4444-555555555555";
-NSDictionary *first=@{@"idfv":@"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"},*current=@{@"idfv":active},*last=@{@"idfv":@"99999999-8888-7777-6666-555555555555"};
-NSArray *input=@[first,current,last];
-Check(!SHDWBackupCanDiscard(input,active),@"backed-up current identity allowed direct cleanup");
-Check(!SHDWBackupCanDiscard(@[first],[first[@"idfv"] lowercaseString]),@"current backup comparison ignored canonical UUID case");
-Check(!SHDWBackupCanDiscard(@[@{@"idfv":active.lowercaseString,@"unavailable":@YES}],active),@"unavailable current backup allowed direct cleanup");
-Check(SHDWBackupCanDiscard(@[first,last],active)&&SHDWBackupCanDiscard(@[],active),@"unrelated or absent backups blocked direct cleanup");
-Check(!SHDWBackupCanDiscard(nil,active)&&!SHDWBackupCanDiscard(input,nil)&&!SHDWBackupCanDiscard(input,@"invalid"),@"unknown backup or identity state allowed direct cleanup");
-Check(SHDWBackupCanCleanDirectly(@[],nil)&&SHDWBackupCanCleanDirectly(input,nil),@"first cleanup without a fingerprint was blocked");
-Check(!SHDWBackupCanCleanDirectly(nil,nil),@"catalog failure enabled first cleanup");
-Check(!SHDWBackupCanCleanDirectly(input,@{@"VendorIdentifier":active})&&SHDWBackupCanCleanDirectly(@[],@{@"VendorIdentifier":active}),@"direct cleanup changed existing identity backup protection");
-Check(!SHDWBackupCanCleanDirectly(@[],@{@"VendorIdentifier":@"invalid"}),@"malformed existing profile enabled direct cleanup");
-NSDictionary *pending=@{@"restorePending":@YES,@"recoverySource":@YES};
+NSDictionary *emptyState = @{@"currentIDFV":@"", @"currentSnapshot":@{}};
+NSDictionary *unbacked = @{@"currentIDFV":active, @"currentSnapshot":@{}};
+NSDictionary *backed = @{@"currentIDFV":active, @"currentSnapshot":@{@"idfv":active}};
+Check(SHDWBackupCanCleanDirectly(emptyState,NO) && !SHDWBackupCanCleanDirectly(emptyState,YES),@"first cleanup profile protection");
+Check(SHDWBackupCanCleanDirectly(unbacked,YES) && !SHDWBackupCanCleanDirectly(backed,YES) &&
+      !SHDWBackupCanCleanDirectly(nil,NO) && !SHDWBackupCanCleanDirectly(@{@"currentIDFV":@"bad", @"currentSnapshot":@{}},NO),
+      @"unsafe direct cleanup eligibility");
+NSDictionary *pending=@{@"idfv":active,@"restorePending":@YES,@"recoverySource":@YES};
 Check(!SHDWBackupCanRestore(pending,YES)&&SHDWBackupCanRestore(pending,NO),@"incomplete restore bypassed identity rule");
-NSDictionary *finalizing=@{@"restorePending":@YES,@"recoverySource":@YES,@"finalizationPending":@YES};
+NSDictionary *finalizing=@{@"idfv":active,@"restorePending":@YES,@"recoverySource":@YES,@"finalizationPending":@YES};
 Check(SHDWBackupCanRestore(finalizing,YES)&&SHDWBackupFinalizationOnly(finalizing,YES)&&!SHDWBackupFinalizationOnly(finalizing,NO),@"pending finalization action unavailable");
-Check(SHDWBackupCanRestore(@{@"restorePending":@YES,@"recoverySource":@YES,@"resetPending":@YES},YES),@"same-IDFV interrupted reset recovery unavailable");
+Check(SHDWBackupCanRestore(@{@"idfv":active,@"restorePending":@YES,@"recoverySource":@YES,@"resetPending":@YES},YES),@"same-IDFV interrupted reset recovery unavailable");
 Check(!SHDWBackupCanRestore(@{@"restorePending":@YES},NO),@"unrelated snapshot allowed during pending restore");
 Check(!SHDWBackupCanRestore(@{@"unavailable":@YES,@"recoverySource":@YES,@"finalizationPending":@YES},YES),@"corrupt snapshot became restorable");
 [NSNotificationCenter.defaultCenter addObserverForName:SHDWOperationDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note){(void)note;Check(NSThread.isMainThread,@"coordinator notification off main");notifications++;}];dispatch_async(dispatch_get_main_queue(),^{Next();});while(YES)[NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];}return 0;}
@@ -317,7 +406,7 @@ Check(!SHDWBackupCanRestore(@{@"unavailable":@YES,@"recoverySource":@YES,@"final
 def main():
     if sys.platform != "darwin":
         raise SystemExit("This optional check requires macOS Foundation")
-    names = ["valid", "split", "stream", "malformed", "truncated", "missing", "failure", "invalid-base64", "invalid-plist", "numeric-ok", "bad-progress", "too-many-progress-keys", "duplicate", "after-result", "oversized", "timeout", "bad-exit", "hold", "wrong-catalog", "wrong-page", "typed-query", "wrong-identity", "catalog-identity"]
+    names = ["bad-context", "bad-row", "blob", "missing-selection", "deleted-selection", "valid", "split", "stream", "malformed", "truncated", "missing", "failure", "invalid-base64", "invalid-plist", "numeric-ok", "bad-progress", "too-many-progress-keys", "duplicate", "after-result", "oversized", "timeout", "bad-exit", "hold", "wrong-page", "typed-query", "wrong-identity", "bad-page-row", "contradiction", "conflicting-stages", "wrong-flags", "missing-pending"]
     with tempfile.TemporaryDirectory(prefix="shadow-backup-service-") as directory:
         temp = Path(directory).resolve()
         for name in names:

@@ -36,6 +36,7 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
 @property(nonatomic, strong) SHDWInstalledApplication *selected;
 @property(nonatomic, strong) dispatch_queue_t operationQueue;
 @property(nonatomic) BOOL busy;
+@property(nonatomic) BOOL pageVisible;
 @property(nonatomic) BOOL refreshingGPS;
 @property(nonatomic, copy) NSString *highlightedGPSIdentifier;
 @property(nonatomic) NSUInteger gpsHighlightGeneration;
@@ -95,13 +96,23 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
         [self.refreshControl.centerXAnchor constraintEqualToAnchor:operationRegion.centerXAnchor], self.refreshCenter, [self.refreshControl.widthAnchor constraintEqualToConstant:160], [self.refreshControl.heightAnchor constraintEqualToAnchor:self.refreshControl.widthAnchor], [self.refreshControl.topAnchor constraintGreaterThanOrEqualToAnchor:operationRegion.topAnchor], [self.refreshControl.bottomAnchor constraintLessThanOrEqualToAnchor:operationRegion.bottomAnchor],
         [self.addButton.heightAnchor constraintGreaterThanOrEqualToConstant:56], [self.addButton.widthAnchor constraintGreaterThanOrEqualToConstant:200], [self.addButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor], [self.addButton.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor], [self.addButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:24], [self.addButton.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-24]
     ]];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadApplications) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(activityChanged) name:UIApplicationWillEnterForegroundNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(activityChanged) name:SHDWOperationDidChangeNotification object:nil];
     UITapGestureRecognizer *outsideTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissApplicationSelector)]; outsideTap.delegate = self; outsideTap.cancelsTouchesInView = NO; [self.view addGestureRecognizer:outsideTap];
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.navigationController setNavigationBarHidden:YES animated:animated]; if (self.isViewLoaded && !self.busy) [self reloadApplications]; }
-- (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [self.navigationController setNavigationBarHidden:NO animated:animated]; }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.pageVisible = YES;
+    [self.navigationController setNavigationBarHidden:YES animated:animated];
+    if (self.isViewLoaded && !self.busy) [self reloadApplications];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    self.pageVisible = NO;
+    self.captionQuery = nil;
+    [self.navigationController setNavigationBarHidden:NO animated:animated];
+}
 - (void)reloadApplications {
     if (self.busy) return;
     self.applications = [SHDWInstalledApplications applications]; NSSet *identifiers = [NSSet setWithArray:[[SHDWFingerprintStore sharedStore] registeredBundleIdentifiers]];
@@ -278,7 +289,7 @@ static NSString *const SHDWSelectedApplicationKey = @"SelectedApplicationBundleI
     });
 }
 - (void)activityChanged {
-    if (self.isViewLoaded && !self.busy) [self reloadApplications];
+    if (self.pageVisible && !self.busy) [self reloadApplications];
 }
 - (void)presentCleanupForApplication:(SHDWInstalledApplication *)application {
     if ([SHDWOperationCoordinator isRunning] || !self.view.window || self.tabBarController.selectedViewController != self.navigationController) return;

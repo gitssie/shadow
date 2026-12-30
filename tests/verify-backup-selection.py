@@ -47,7 +47,7 @@ static BOOL running;
 @end
 @implementation Service (Selection)
 - (instancetype)initWithBundleIdentifier:(NSString *)identifier {
-    if ((self=[self init])) self.search=identifier;
+    if ((self=[self init])) self.search=self.bundleIdentifier=identifier;
     return self;
 }
 @end
@@ -56,8 +56,8 @@ static BOOL running;
 - (void)showSelection;
 ''')
 prelude = prelude.replace('+ (BOOL)isRunning { return NO; }', '+ (BOOL)isRunning { extern BOOL SelectionRunning(void); return SelectionRunning(); }')
-prelude = prelude.replace('- (void)reloadApplications { NSCAssert(NO,@"unexpected application reload"); }', '- (void)loadCatalog {}')
-prelude = re.sub(r'^- \(void\)(toggleDateOrder|toggleBusinessStatusFilter|updateBusinessFilterMenu|toggleRegion|loadMore|loadMoreIfNeeded|scrollViewDidScroll:|scrollViewWillBeginDragging:|loadPage:|updateControls|updateRelativeOrderDateFilter|perform:).*?;\n|^- \(NSDictionary \*\)currentSnapshot;\n', '', prelude, flags=re.M)
+prelude = prelude.replace('- (void)reloadApplications { self.applicationReloads++; self.reloadPending=NO; [self loadCatalog]; }', '- (void)loadCatalog { self.service.requests++; }')
+prelude = re.sub(r'^- \(void\)(toggleDateOrder|toggleBusinessStatusFilter|updateBusinessFilterMenu|toggleRegion|loadMore|loadMoreIfNeeded|scrollViewDidScroll:|scrollViewWillBeginDragging:|requestPage:|updateControls|updateRelativeOrderDateFilter|perform:).*?;\n|^- \(NSDictionary \*\)snapshotForButton:.*?;\n', '', prelude, flags=re.M)
 prelude = re.sub(r'^static .*?(UIAccessibilityPostNotification|SHDWText|SHDWAccent|SHDWBackupBusinessStatusTitle|CanonicalIDFV|ProgressTitle)\(.*?\n', '', prelude, flags=re.M)
 code = '#import <Foundation/Foundation.h>\n' + constants + '\n' + prelude
 code = code.replace('@implementation Controller', r'''static NSUserDefaults *testDefaults;
@@ -69,7 +69,8 @@ code = code.replace('@implementation Controller', r'''static NSUserDefaults *tes
 @end
 #define NSUserDefaults SelectionDefaults
 @implementation Controller''')
-code += pagination["method"](source, '- (void)reloadApplications {')
+code += pagination["method"](source, '- (void)refreshVisibleApplications {')
+code += '\n' + pagination["method"](source, '- (void)reloadApplications {')
 code += '\n' + pagination["method"](source, '- (void)showSelection {')
 code += r'''
 @end
@@ -93,7 +94,7 @@ BOOL SelectionRunning(void) { return running; }
 static void Check(BOOL condition, NSString *message) { if (!condition) { fprintf(stderr,"FAIL: %s\n",message.UTF8String); exit(1); } }
 static UIView *App(NSString *identifier) { UIView *app=[UIView new]; app.bundleIdentifier=identifier; return app; }
 static Controller *NewController(void) {
-    Controller *c=[Controller new]; c.selector=[UIView new]; c.table=[UIView new]; return c;
+    Controller *c=[Controller new]; c.pageVisible=YES; c.selector=[UIView new]; c.table=[UIView new]; return c;
 }
 int main(void) { @autoreleasepool {
     NSString *suite=[@"shadow-backup-selection-" stringByAppendingString:NSUUID.UUID.UUIDString];
@@ -103,12 +104,25 @@ int main(void) { @autoreleasepool {
     UIView *first=App(@"home.app"), *second=App(@"backup.app"), *other=App(@"other.app");
     installed=@[other,first,second]; registered=@[@"home.app",@"backup.app",@"other.app"];
     [defaults setObject:first.bundleIdentifier forKey:homeKey];
-    HomeController *h=[HomeController new]; h.isViewLoaded=YES; [h reloadApplications];
+    HomeController *h=[HomeController new]; h.isViewLoaded=YES; h.pageVisible=YES; [h reloadApplications];
     Controller *c=NewController(); [c reloadApplications];
     Check(c.selected==first && h.selected==first,@"pages start with the shared choice");
+    Service *original=c.service;
+    c.pageVisible=NO; [c refreshVisibleApplications];
+    Check(c.service==original && original.requests==1 && !c.reloadPending,@"hidden backup page responded to foreground");
+    c.pageVisible=YES;
+    c.catalog=@[@{@"idfv":@"one"}]; c.liveIDFV=@"one";
+    NSUInteger reloads=c.table.tableReloads;
+    [c reloadApplications];
+    Check(c.service==original && c.catalog.count==1 && c.table.tableReloads==reloads &&
+          original.requests==2 && [c.liveIDFV isEqual:@"one"],@"same app discarded the displayed page before loading");
     c.selected=second; [c showSelection];
+    Check(c.service!=original && !c.catalog.count && !c.liveIDFV && c.table.tableReloads==reloads+1,
+          @"changing applications left another application's backups on screen");
     Check([[defaults stringForKey:homeKey] isEqual:second.bundleIdentifier],@"backup selection becomes the shared choice");
-    running=YES; [h activityChanged];
+    h.pageVisible=NO; [h activityChanged];
+    Check(h.selected==first,@"hidden home page reloaded on operation notification");
+    h.pageVisible=YES; running=YES; [h activityChanged];
     Check(h.selected==second && [[defaults stringForKey:homeKey] isEqual:second.bundleIdentifier],@"operation notification must synchronize stale home selection instead of overwriting the latest choice");
     running=NO; [c reloadApplications];
     Check(c.selected==second && [c.service.search isEqual:second.bundleIdentifier],@"post-operation backup refresh retains the latest shared target");
@@ -128,8 +142,11 @@ int main(void) { @autoreleasepool {
     Check(!c.reloadPending && c.selected==second,@"deferred reload uses latest shared choice");
     installed=@[other,first]; [c reloadApplications]; [h activityChanged];
     Check(c.selected==other && h.selected==other,@"removed app fallback is shared by both pages");
+    c.catalogFailed=c.catalogErrorVisible=YES; c.status=[UIView new]; c.status.text=@"previous error";
     installed=@[]; [c reloadApplications];
     Check(!c.selected && !c.service,@"empty application list clears target and service");
+    Check(!c.catalogFailed && !c.catalogErrorVisible && c.status.hidden && !c.status.text,
+          @"old app error survived clearing the selection");
     [defaults removePersistentDomainForName:suite];
     puts("backup selection: latest shared choice, stale home operation notification, bidirectional reload, recreation and deferred restore checks passed");
 } return 0; }

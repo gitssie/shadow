@@ -43,7 +43,7 @@ int main(int argc,const char **argv){@autoreleasepool{
         Check([old isEqual:Get(path,@"manifest.plist")],@"stale CAS changed manifest");error=nil;
         Check([store importBundle:BID idfv:A manifest:manifest state:state expectedManifestSHA:DigestData(old) error:&error],[NSString stringWithFormat:@"import repaired state: %@",error]);
         Check([store recheckBundle:BID idfv:A error:&error],@"production archive verification");
-        NSDictionary *query=[store queryCatalogBundle:BID query:@{@"region":@"FR"} error:&error];
+        NSDictionary *query=[store queryCatalogBundle:BID query:@{@"expression":@"region = ?",@"args":@[@"FR"]} error:&error];
         Check([query[@"total"] unsignedIntegerValue]==1,@"region query missed imported FR configuration");
         NSDictionary *entry=[query[@"items"] firstObject];
         Check([entry[@"Fingerprint_Config"][@"Localization"] isEqual:@{@"Region":@"FR",@"Language":@"fr-FR",@"TimeZone":@"Europe/Paris"}],@"index configuration stale");

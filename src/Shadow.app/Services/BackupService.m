@@ -7,15 +7,14 @@
 #import "../../../sdk/AppState/SHDWAppStateClient.h"
 
 static NSError *BackupError(NSInteger code, NSString *message, BOOL partial) {
-    return [NSError errorWithDomain:@"me.jjolano.shadow.backup" code:code userInfo:@{NSLocalizedDescriptionKey:SHDWLocalizedText(message), @"stateMayBePartial":@(partial)}];
-}
-static BOOL ValidCurrentIDFV(id value) {
-    return [value isKindOfClass:NSString.class] && (![value length] || [[NSUUID alloc] initWithUUIDString:value] != nil);
+    NSString *key = code == 2 ? @"invalid_request" : code == 7 ? @"busy" : @"operation_failed";
+    return [NSError errorWithDomain:@"me.jjolano.shadow.backup" code:code
+                          userInfo:@{NSLocalizedDescriptionKey:SHDWLocalizedText(message),
+                                     @"errorCode":key, @"stateMayBePartial":@(partial)}];
 }
 @interface SHDWBackupService ()
-- (void)queryCatalog:(NSDictionary *)query completion:(void (^)(NSDictionary * _Nullable page, NSError * _Nullable error))completion;
-@property(atomic, readwrite) BOOL running;
-@property(nonatomic, copy) NSString *bundleIdentifier;
+@property(nonatomic) NSUInteger metadataReaders;
+@property(nonatomic) BOOL exclusiveRunning;
 - (NSString *)helperPath;
 - (SHDWAppStateClient *)appStateClient;
 - (NSTimeInterval)operationTimeout;
@@ -43,89 +42,97 @@ static BOOL ValidCurrentIDFV(id value) {
     }
     return result;
 }
+- (void)loadEnvironmentForIDFV:(NSString *)idfv completion:(void (^)(NSDictionary *, NSError *))completion {
+    NSDictionary *request = idfv ? @{@"idfv":idfv} : @{};
+    [self performAction:@"environmentState" request:request progress:nil completion:completion];
+}
 - (void)loadCurrentSnapshot:(void (^)(NSDictionary *, NSError *))completion {
-    // The current snapshot is independent of the paged results.
-    [self queryCatalog:SHDWAppStateCatalogQuery(@"", nil, 0, 1, NO) completion:^(NSDictionary *page, NSError *error) {
-        completion(page[@"currentSnapshot"], error);
+    [self loadEnvironmentForIDFV:nil completion:^(NSDictionary *state, NSError *error) {
+        completion(state[@"currentSnapshot"], error);
     }];
-}
-- (void)loadCatalog:(void (^)(NSArray *, NSError *))completion {
-    [self performAction:@"catalog" request:@{} progress:nil completion:^(id result, NSError *error) {
-        if (result && ![result isKindOfClass:NSArray.class]) { error = BackupError(6, @"The backup helper returned an invalid result.", NO); result = nil; }
-        completion(result, error);
-    }];
-}
-- (void)loadCatalogWithIdentity:(void (^)(NSDictionary *, NSError *))completion {
-    [self performAction:@"catalog" request:@{@"includeCurrentIDFV":@YES} progress:nil completion:^(id result, NSError *error) {
-        if (result && (![result isKindOfClass:NSDictionary.class] || ![result[@"items"] isKindOfClass:NSArray.class] ||
-                       !ValidCurrentIDFV(result[@"currentIDFV"]))) {
-            error = BackupError(6, @"The backup helper returned an invalid result.", NO);
-            result = nil;
-        }
-        completion(result, error);
-    }];
-}
-- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending
-                  completion:(void (^)(NSDictionary *, NSError *))completion {
-    [self loadCatalogForSearch:search region:region businessStatus:nil orderedFrom:nil orderedTo:nil sortByOrderDate:NO offset:offset refresh:refresh ascending:ascending completion:completion];
 }
 - (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status
                   orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder
                        offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending
                    completion:(void (^)(NSDictionary *, NSError *))completion {
-    NSMutableDictionary *query = [SHDWAppStateCatalogQuery(search, region, offset, SHDWAppStateCatalogPageSize, refresh) mutableCopy];
+    NSMutableArray<NSString *> *conditions = [NSMutableArray array];
+    NSMutableArray *args = [NSMutableArray array];
+    if (region) {
+        [conditions addObject:@"region = ?"];
+        [args addObject:region];
+    }
+    if (status) {
+        BOOL assigned = [status isEqual:SHDWAppStateCatalogBusinessStatusSet];
+        [conditions addObject:assigned ? @"businessStatus != ?" : @"businessStatus = ?"];
+        [args addObject:assigned ? @"unset" : status];
+    }
+    if (from) {
+        [conditions addObject:@"orderedAt >= ?"];
+        [args addObject:from];
+    }
+    if (to) {
+        [conditions addObject:@"orderedAt < ?"];
+        [args addObject:to];
+    }
+    NSString *expression = conditions.count ? [conditions componentsJoinedByString:@" AND "] : nil;
+    NSMutableDictionary *query = [SHDWAppStateCatalogQuery(search, expression, expression ? args : nil,
+        offset, SHDWAppStateCatalogPageSize, refresh) mutableCopy];
     query[@"dateOrder"] = ascending ? @"asc" : @"desc";
-    if (status) query[@"businessStatus"] = status;
-    if (from) query[@"orderedFrom"] = from;
-    if (to) query[@"orderedTo"] = to;
     if (byOrder) query[@"sortBy"] = @"orderedAt";
-    [self queryCatalog:query completion:completion];
+    [self performAction:@"queryCatalog" request:query progress:nil completion:completion];
 }
-- (void)queryCatalog:(NSDictionary *)query completion:(void (^)(NSDictionary *, NSError *))completion {
-    [self performAction:@"queryCatalog" request:query progress:nil completion:^(id result, NSError *error) {
-        BOOL valid = [result isKindOfClass:NSDictionary.class] && [result[@"items"] isKindOfClass:NSArray.class] &&
-            [result[@"currentSnapshot"] isKindOfClass:NSDictionary.class] && [result[@"restorePending"] isKindOfClass:NSNumber.class] &&
-            [result[@"total"] isKindOfClass:NSNumber.class] && [result[@"nextOffset"] isKindOfClass:NSNumber.class] && [result[@"hasMore"] isKindOfClass:NSNumber.class];
-        if (valid) {
-            NSDictionary *snapshot = result[@"currentSnapshot"];
-            valid = ValidCurrentIDFV(result[@"currentIDFV"]) &&
-                (!snapshot.count || [snapshot[@"idfv"] isEqual:result[@"currentIDFV"]]);
-            id recovery = result[@"recoverySnapshot"];
-            if (valid && recovery) valid = [recovery isKindOfClass:NSDictionary.class] &&
-                [recovery[@"recoverySource"] isKindOfClass:NSNumber.class] &&
-                [recovery[@"recoverySource"] boolValue] && ValidCurrentIDFV(recovery[@"idfv"]) && [recovery[@"idfv"] length];
-        }
-        if (result && !valid) { error = BackupError(6, @"The backup helper returned an invalid result.", NO); result = nil; }
-        completion(result, error);
-    }];
+- (BOOL)running {
+    @synchronized (self) { return self.exclusiveRunning || self.metadataReaders > 0; }
 }
-- (void)setDeleteLocked:(BOOL)locked forIDFV:(NSString *)idfv completion:(SHDWBackupCompletion)completion {
-    [self performAction:@"setDeleteLocked" request:@{@"idfv":idfv, @"deleteLocked":locked ? @YES : @NO} progress:nil completion:^(id result, NSError *error) {
-        if (result && (![result isKindOfClass:NSDictionary.class] || ![result[@"idfv"] isEqual:idfv] || ![result[@"deleteLocked"] isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)result[@"deleteLocked"]) != CFBooleanGetTypeID())) {
-            result = nil; error = BackupError(6, @"The backup helper returned an invalid result.", NO);
+- (BOOL)beginRequestForFlags:(SHDWActionFlags)flags error:(NSError **)error {
+    BOOL metadata = (flags & SHDWActionMetadataQuery) != 0;
+    @synchronized (self) {
+        if (self.exclusiveRunning || (!metadata && self.metadataReaders)) {
+            *error = BackupError(7, @"An operation is already running.", NO);
+            return NO;
         }
-        completion(result, error);
-    }];
+        if (metadata) self.metadataReaders++;
+        else self.exclusiveRunning = YES;
+    }
+    // The coordinator posts synchronously on the main thread. Reserve first,
+    // then notify outside the service lock so observers see the correct state.
+    if ((flags & SHDWActionWrites) && ![SHDWOperationCoordinator beginOperation:error]) {
+        @synchronized (self) { self.exclusiveRunning = NO; }
+        return NO;
+    }
+    return YES;
+}
+- (void)endRequestForFlags:(SHDWActionFlags)flags {
+    @synchronized (self) {
+        if (flags & SHDWActionMetadataQuery) self.metadataReaders--;
+        else self.exclusiveRunning = NO;
+    }
+    if (flags & SHDWActionWrites) [SHDWOperationCoordinator endOperation];
 }
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(SHDWBackupProgress)progress completion:(SHDWBackupCompletion)completion {
     SHDWActionFlags flags = SHDWActionOptions(action);
-    BOOL readOnly = !(flags & SHDWActionWrites);
     NSError *failure = nil;
     if (!(flags & SHDWActionManager) || !self.bundleIdentifier.length || ![request isKindOfClass:NSDictionary.class])
         failure = BackupError(2, @"Invalid backup request.", NO);
-    @synchronized(self) {
-        if (!failure && self.running) failure = BackupError(7, @"An operation is already running.", NO);
-        if (!failure && !readOnly && ![SHDWOperationCoordinator beginOperation:&failure]) {}
-        if (!failure) self.running = YES;
+    if (failure || ![self beginRequestForFlags:flags error:&failure]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, failure); });
+        return;
     }
-    if (failure) { dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, failure); }); return; }
     NSDictionary *copied = [request copy]; NSString *operation = [action copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil; id result = nil;
         @try { result = [self invokeAction:operation request:copied progress:progress error:&error]; }
-        @catch (NSException *exception) { error = BackupError(8, @"Unable to complete backup operation.", (flags & SHDWActionMayPartiallyApply) != 0); }
+        @catch (__unused NSException *exception) {
+            error = BackupError(8, @"Unable to complete backup operation.", (flags & SHDWActionMayPartiallyApply) != 0);
+            if (flags & SHDWActionWrites) {
+                NSMutableDictionary *info = [error.userInfo mutableCopy];
+                info[@"outcomeUnknown"] = @YES;
+                info[@"errorCode"] = @"outcome_unknown";
+                error = [NSError errorWithDomain:error.domain code:error.code userInfo:info];
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.running = NO; if (!readOnly) [SHDWOperationCoordinator endOperation];
+            [self endRequestForFlags:flags];
             completion(result, error);
         });
     });

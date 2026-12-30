@@ -3,9 +3,6 @@
 NS_ASSUME_NONNULL_BEGIN
 @interface SHDWAppStateIndex : NSObject
 @property(nonatomic, readonly) BOOL requiresMigration;
-// Optional display data only. Never creates, repairs or migrates the index.
-+ (nullable NSDictionary *)catalogMetadataAtRoot:(NSString *)root ownerUID:(uid_t)uid ownerGID:(gid_t)gid
-                                          bundle:(NSString *)bundle idfv:(NSString *)idfv;
 - (BOOL)markMigrationRequired:(NSError **)error;
 - (BOOL)markConsistent:(NSError **)error;
 - (BOOL)beginMigration:(NSError **)error;
@@ -32,6 +29,8 @@ NS_ASSUME_NONNULL_BEGIN
               bundle:(NSString *)bundle
                 idfv:(NSString *)idfv
                error:(NSError **)error;
+// Same projection as a list row, without fetching or decoding the BLOB.
+- (nullable NSDictionary *)summaryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error;
 - (nullable NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv error:(NSError **)error;
 - (nullable NSDictionary *)entryForBundle:(NSString *)bundle idfv:(NSString *)idfv rawData:(BOOL)rawData error:(NSError **)error;
 - (nullable NSDictionary *)backupOverviewForBundle:(NSString *)bundle error:(NSError **)error;

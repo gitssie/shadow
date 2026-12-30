@@ -63,10 +63,11 @@ FOUNDATION_EXPORT NSString *const SHDWAppStateErrorDomain;
     reset:(NSDictionary * _Nullable (^)(NSDictionary *target, NSError **error))reset error:(NSError **)error;
 // Indexed Manager queries leave snapshot files and their manifests unchanged.
 + (BOOL)validateCatalogQuery:(NSDictionary *)query error:(NSError **)error;
+// No page or count. A missing selected snapshot is represented by an empty dictionary.
+- (nullable NSDictionary *)environmentStateForBundle:(NSString *)bundleID selectedIDFV:(nullable NSString *)idfv error:(NSError **)error;
 - (nullable NSDictionary *)queryCatalogBundle:(NSString *)bundleID query:(NSDictionary *)query error:(NSError **)error;
 - (nullable NSDictionary *)backupDetailBundle:(NSString *)bundleID idfv:(NSString *)idfv error:(NSError **)error;
 - (nullable NSDictionary *)backupOverviewBundle:(NSString *)bundleID error:(NSError **)error;
-- (nullable NSArray<NSDictionary *> *)catalogBundle:(NSString *)bundleID error:(NSError **)error;
 - (nullable NSDictionary *)exportBundle:(NSString *)bundleID idfv:(NSString *)idfv part:(NSString *)part expectedStateSHA:(nullable NSString *)sha error:(NSError **)error;
 - (BOOL)importBundle:(NSString *)bundleID idfv:(NSString *)idfv manifest:(NSData *)manifest state:(NSData *)state expectedManifestSHA:(NSString *)sha error:(NSError **)error;
 // A nil batch reads the Jar. A nonempty batch merges response Set-Cookie headers.

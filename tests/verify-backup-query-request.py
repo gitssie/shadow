@@ -24,7 +24,7 @@ int main(void){@autoreleasepool{
  NSString *search=@"été";NSUInteger nextOffset=100;
  for(int appendValue=0;appendValue<2;appendValue++)for(int refreshValue=0;refreshValue<2;refreshValue++){
  BOOL append=(BOOL)appendValue,refreshCatalog=(BOOL)refreshValue;
- NSDictionary *request=SHDWAppStateCatalogQuery(search,@"FR",append?nextOffset:0,SHDWAppStateCatalogPageSize,!append && refreshCatalog);
+ NSDictionary *request=SHDWAppStateCatalogQuery(search,@"region = ?",@[@"FR"],append?nextOffset:0,SHDWAppStateCatalogPageSize,!append && refreshCatalog);
 
  NSData *data=[NSPropertyListSerialization dataWithPropertyList:request format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
  NSDictionary *decoded=[NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
@@ -33,7 +33,7 @@ int main(void){@autoreleasepool{
  assert(CFGetTypeID((__bridge CFTypeRef)decoded[@"refresh"])==CFBooleanGetTypeID());
  }
  for(NSString *order in @[@"asc",@"desc"]){
- NSMutableDictionary *request=[SHDWAppStateCatalogQuery(search,nil,0,100,NO)mutableCopy];request[@"dateOrder"]=order;
+ NSMutableDictionary *request=[SHDWAppStateCatalogQuery(search,nil,nil,0,100,NO)mutableCopy];request[@"dateOrder"]=order;
  NSData *data=[NSPropertyListSerialization dataWithPropertyList:request format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
  NSDictionary *decoded=[NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL];
  assert([SHDWAppStateStore validateCatalogQuery:decoded error:NULL]);

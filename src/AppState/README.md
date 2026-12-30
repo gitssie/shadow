@@ -10,9 +10,21 @@ module itself has no UIKit or device-service dependency.
 ## Manager search index
 
 Manager uses the helper's `queryCatalog` action for bounded pages, title/note/business-note
-substring search and optional configuration-region, business-status and order-date filtering. The original
-`catalog` and `externalCatalog` responses remain available. Queries return
-`currentSnapshot` and `restorePending` separately from filtered page items.
+substring search and the [shared catalogue expression format](../../sdk/AppState/README.md#indexed-list-and-detail).
+The index validates fields, operators and argument types before binding the values.
+Bundle, search and expression constraints apply to both the count and the page.
+For a Manager page or environment query, the helper validates the installed
+application and reads its registration and current IDFV from one mobile
+preferences snapshot. It skips full container resolution and the identity
+worker. A missing or empty stored IDFV leaves the Manager list visible with no
+active row. An explicit lookup still requires a valid UUID. Writes keep their
+full target validation. When the current or recovery row appears on a page,
+the reply reuses it. Only missing context rows need a separate lookup.
+
+`environmentState` looks up the active and recovery rows and an optional selected
+`idfv` under the same lock. It skips pagination, counts and the fingerprint BLOB.
+A requested but absent selection yields an empty `selectedSnapshot`. Both actions
+return `currentSnapshot` and `restorePending` independently of filtered page items.
 While a restore or reset is pending, `recoverySnapshot` supplies the recovery
 target independently of search and pagination. An active directory slot whose
 data has been consumed is projected as `activeWithoutBackup` so Manager can
@@ -25,7 +37,8 @@ meanings follow the existing catalog: `title`, `note`, `date`, `version`, `build
 saved Shadow display fingerprint. `Fingerprint_Data` is a binary plist BLOB;
 `Fingerprint_Config` is JSON TEXT with its original keys and nesting, including
 `Localization.Region`. `status` records the saved environment's workflow state;
-its shared constants live in `BackupStatus.h`. `deleteLocked` is a boolean
+its shared constants live in `BackupStatus.h`. Reads map the historical
+`reset_completed` status to `backed_up` without a bulk database update. `deleteLocked` is a boolean
 projection of the authoritative manifest field, defaulting to false when absent.
 It is retained for compatibility and no longer controls deletion; index rebuilds
 restore the projection from each manifest. Deletion requires SQLite
@@ -46,9 +59,11 @@ An upgrade migration imports existing snapshots across all apps in one transacti
 The database version is committed only when that migration completes, so an
 interruption can be retried. New snapshots write their in-memory identity values
 directly. Searches, pages and ordinary refreshes do not decode state archives;
-source-file presence is checked for returned entries. Explicit refresh may
-rebuild a corrupt database, which then requires the same upgrade migration;
-unsupported newer schemas are preserved and reported. Writers acquire the index
+source-file presence is checked for returned entries. Manager skips the full
+SQLite integrity check on ordinary pages. If SQLite reports corruption,
+Manager asks before requesting verification and a possible rebuild. Rebuilding
+imports the existing backups again and can lose business fields held only in
+the index. Busy, inaccessible and newer databases are preserved and reported. Writers acquire the index
 gate before the application lock and mark the index incomplete before source
 changes. Successful source and index updates restore the completed version;
 interruption or failed cache updates require the same unified recovery migration.
@@ -289,9 +304,10 @@ an app automatically.
 
 Snapshot deletion atomically renames the selected directory outside the published
 catalog before removing its contents. Interrupted physical deletion is retried on
-a later backup/delete operation. A corrupt snapshot is returned as an unavailable
-catalog item without hiding healthy snapshots, and can be deleted without parsing
-its manifest unless it is the protected pending source.
+a later backup/delete operation. The index marks snapshots with unreadable
+manifests during migration. A warm query checks the presence and ownership of
+the required files. Full verification checks the archive contents. Deletion
+requires a readable manifest and protects pending recovery sources.
 
 The coordinator stops the target before work and checks its state at phase
 boundaries. Streaming progress only forwards progress events; it does not scan
@@ -306,12 +322,14 @@ valid empty results. Fingerprint writes run as mobile, preserve unrelated app
 fields, and save data/configuration/lock in one app-dictionary write. The helper
 retains its caller's real UID so the manager can stop its process group on timeout.
 
-The app uses a single operation gate for backups, restoration, cleanup, and manual
-fingerprint refresh. Existing same-IDFV backups are updated rather than duplicated.
-Cleanup of an already backed-up environment offers backup-first/direct/cancel;
-backup failure prevents cleanup. Restore is unavailable when the selected backup
-has the active IDFV. For a different IDFV, restore defaults to saving the live
-environment; an interrupted restore retry never backs up its partial state.
+Manager allows concurrent metadata reads. Backups, restoration, cleanup and
+manual fingerprint refresh share a write gate. An existing backup with the same
+IDFV is updated in place. Cleanup of a saved environment requires a backup first.
+A failed status check offers another read. An uncertain or partial cleanup
+requires inspection before another attempt. A fresh restore defaults to saving
+the live environment. Pending recovery uses the designated source and skips
+saving incomplete state. A change to the current IDFV invalidates the previous
+choice in the restore sheet.
 
 ## Build and verification
 
@@ -355,8 +373,10 @@ interrupted restore from an earlier version.
 
 ## External helper API
 
-The installed helper accepts additive `capabilities`, `externalCatalog`,
-`externalEdit`, `exportState`, and `importState` actions through its existing
+The installed helper advertises public operations through `capabilities`.
+`externalEnvironmentState` reads the current and recovery summaries.
+`externalQueryCatalog` always returns one indexed page, including for an empty
+query. Each operation uses the
 `state <bundle> <action> <request>` entry point. External requests may use `-`
 for a bounded binary property list on standard input (96 MiB maximum). Existing
 Manager commands and scoped-worker limits are unchanged. Responses retain the

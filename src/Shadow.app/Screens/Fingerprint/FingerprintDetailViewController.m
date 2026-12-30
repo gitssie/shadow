@@ -83,6 +83,12 @@
     [self readSnapshot];
     [self.tableView reloadData];
 }
+- (NSString *)nativeSystemDetail {
+    NSDictionary *system = [SHDWFingerprintConfiguration resolvedSystemForConfiguration:@{@"System": @{@"Mode": @"native"}}];
+    NSString *version = UIDevice.currentDevice.systemVersion;
+    NSString *build = system[@"Build"];
+    return build.length ? [NSString stringWithFormat:@"%@ (%@)", version, build] : version;
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 10 : 2; }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -98,7 +104,7 @@
         cell.accessibilityIdentifier = @[@"fingerprint.system", @"fingerprint.region", @"fingerprint.time-zone", @"fingerprint.language", @"fingerprint.network", @"fingerprint.receipts-row", @"fingerprint.advertising-mode", @"fingerprint.network-privacy-row", @"fingerprint.tls-row", @"fingerprint.gps-row"][indexPath.row];
         if (indexPath.row == 0) {
             NSDictionary *profile = [SHDWFingerprintConfiguration systemProfileForConfiguration:configuration];
-            cell.detailTextLabel.text = profile[@"Version"] ?: UIDevice.currentDevice.systemVersion;
+            cell.detailTextLabel.text = profile[@"Version"] ?: [self nativeSystemDetail];
         } else if (indexPath.row == 1) cell.detailTextLabel.text = localization[@"CountryCode"] ?: @"—";
         else if (indexPath.row == 2) cell.detailTextLabel.text = localization[@"TimeZone"];
         else if (indexPath.row == 3) cell.detailTextLabel.text = [localization[@"Languages"] firstObject] ?: @"—";
@@ -300,7 +306,7 @@
         controller.options = options;
         controller.selection = [NSMutableSet setWithObject:configuration[@"Localization"][localizationKey] ?: @"native"];
     } else {
-        NSMutableArray *options = [NSMutableArray arrayWithObject:@{@"ID": @"native", @"Name": SHDWText(@"Use device system"), @"Detail": UIDevice.currentDevice.systemVersion}];
+        NSMutableArray *options = [NSMutableArray arrayWithObject:@{@"ID": @"native", @"Name": SHDWText(@"Use device system"), @"Detail": [self nativeSystemDetail]}];
         for (NSDictionary *profile in [SHDWFingerprintConfiguration systemProfilesForCurrentDevice]) [options addObject:@{@"ID": profile[@"ID"], @"Name": profile[@"Version"], @"Detail": profile[@"Build"] ?: @""}];
         controller.options = options;
         controller.selection = [NSMutableSet setWithObject:[configuration[@"System"][@"Mode"] isEqual:@"profile"] ? configuration[@"System"][@"ProfileID"] : @"native"];

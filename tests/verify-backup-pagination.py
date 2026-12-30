@@ -71,6 +71,7 @@ enum { UIMenuElementStateOff, UIMenuElementStateOn };
 }
 @end
 @implementation NSIndexPath (TableRows)
+- (NSInteger)row { return [self indexAtPosition:1]; }
 + (instancetype)indexPathForRow:(NSUInteger)row inSection:(NSUInteger)section {
     NSUInteger indexes[] = {section, row};
     return [self indexPathWithIndexes:indexes length:2];
@@ -78,12 +79,19 @@ enum { UIMenuElementStateOff, UIMenuElementStateOn };
 @end
 enum { UITableViewRowAnimationNone };
 #define UIButton UIView
+#define UITableViewCell UIView
+#define SHDWBackupListCell UIView
 @interface UIView : NSObject
+@property(copy) NSArray *visibleCells;
+@property(strong) UIView *businessButton, *actionsButton;
+@property(copy) NSDictionary *snapshot;
+@property(strong) NSIndexPath *cellPath;
 @property(strong) UIView *leftBarButtonItem, *customView;
 @property NSUInteger accessibilityTraits;
 @property BOOL enabled, hidden, userInteractionEnabled, dragging, decelerating, animating, on;
 @property double constant, alpha;
 @property BOOL showingWorking;
+@property NSUInteger tableReloads;
 @property CGPoint contentOffset;
 @property CGRect bounds;
 @property CGSize contentSize;
@@ -101,6 +109,7 @@ enum { UITableViewRowAnimationNone };
 - (void)stopAnimating;
 @end
 @implementation UIView
+- (NSIndexPath *)indexPathForCell:(UIView *)cell { return cell.cellPath; }
 + (void)performWithoutAnimation:(dispatch_block_t)block { block(); }
 - (void)insertRowsAtIndexPaths:(NSArray *)paths withRowAnimation:(NSInteger)animation {
     NSCAssert(paths.count && animation == UITableViewRowAnimationNone, @"expected nonanimated insert");
@@ -108,7 +117,7 @@ enum { UITableViewRowAnimationNone };
 - (void)setImage:(id)image forState:(NSInteger)state { (void)state; self.image=image; }
 - (void)setWorking:(BOOL)value { self.showingWorking=value; }
 - (void)setTitle:(NSString *)title forState:(NSInteger)state { (void)state; self.text=title; }
-- (void)reloadData {}
+- (void)reloadData { self.tableReloads++; }
 - (void)setContentOffset:(CGPoint)point animated:(BOOL)animated { self.contentOffset=point; (void)animated; }
 - (void)startAnimating { self.animating=YES; }
 - (void)stopAnimating { self.animating=NO; }
@@ -124,29 +133,30 @@ enum { UITableViewRowAnimationNone };
 @property(copy) void (^pageCompletion)(NSDictionary *, NSError *);
 @property(copy) void (^operationCompletion)(id, NSError *);
 @property(copy) void (^operationProgress)(NSDictionary *);
-@property NSUInteger offset, requests;
-@property(copy) NSString *search, *region, *businessStatus;
+@property NSUInteger offset, requests, stateRequests, writes;
+@property(copy) NSString *selectedID;
+- (void)loadEnvironmentForIDFV:(NSString *)idfv completion:(void (^)(NSDictionary *, NSError *))completion;
+@property(copy) NSString *search, *region, *businessStatus, *bundleIdentifier;
 @property(strong) NSNumber *orderedFrom, *orderedTo;
 @property BOOL byOrder;
 @property BOOL refresh, ascending;
 @property BOOL running;
-- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion;
 - (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion;
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(void (^)(NSDictionary *))progress completion:(void (^)(id, NSError *))completion;
 - (void)finishPage:(NSDictionary *)page error:(NSError *)error;
 @end
 @implementation Service
-- (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion {
-    [self loadCatalogForSearch:search region:region businessStatus:nil orderedFrom:nil orderedTo:nil sortByOrderDate:NO offset:offset refresh:refresh ascending:ascending completion:completion];
+- (void)loadEnvironmentForIDFV:(NSString *)idfv completion:(void (^)(NSDictionary *, NSError *))completion {
+    NSCAssert(!self.pageCompletion, @"overlapping requests");
+    self.selectedID=idfv; self.stateRequests++; self.pageCompletion=completion;
 }
-
 - (void)loadCatalogForSearch:(NSString *)search region:(NSString *)region businessStatus:(NSString *)status orderedFrom:(NSNumber *)from orderedTo:(NSNumber *)to sortByOrderDate:(BOOL)byOrder offset:(NSUInteger)offset refresh:(BOOL)refresh ascending:(BOOL)ascending completion:(void (^)(NSDictionary *, NSError *))completion {
     NSCAssert(!self.pageCompletion, @"overlapping requests");
     self.businessStatus=status; self.orderedFrom=from; self.orderedTo=to; self.byOrder=byOrder;
     self.ascending=ascending; self.region=region; self.search=search; self.offset=offset; self.refresh=refresh; self.requests++; self.pageCompletion=completion;
 }
 - (void)performAction:(NSString *)action request:(NSDictionary *)request progress:(void (^)(NSDictionary *))progress completion:(void (^)(id, NSError *))completion {
-    (void)action; (void)request; self.operationProgress=progress; self.operationCompletion=completion;
+    (void)action; (void)request; self.writes++; self.operationProgress=progress; self.operationCompletion=completion;
 }
 - (void)finishPage:(NSDictionary *)page error:(NSError *)error {
     void (^completion)(NSDictionary *, NSError *)=self.pageCompletion;
@@ -157,13 +167,15 @@ enum { UITableViewRowAnimationNone };
 @property(strong) UIView *navigationItem;
 @property(strong) Service *service;
 @property(strong) UIView *regionButton, *searchField, *status, *table, *tableHeight, *selector, *action, *pagingSpinner, *listBackground, *listSpinner, *selected, *emptyIcon, *sortButton, *businessFilterButton;
-@property(nonatomic,copy) NSArray *catalog, *visibleCatalog;
+@property(nonatomic,copy) NSArray *catalog;
 @property(copy) NSDictionary *currentBackup, *recoverySnapshot;
 @property(copy) NSString *liveIDFV, *regionFilter, *businessFilter, *orderDateFilter;
 @property(strong) NSNumber *orderedFrom, *orderedTo;
 @property BOOL sortByOrderDate, onlyWithBusinessStatus;
-@property BOOL loading, loadingMore, working, queryPending, catalogFailed, refreshCatalog, reloadPending, restorePending, hasMore, catalogErrorVisible, dateAscending;
+@property BOOL loading, loadingMore, working, queryPending, catalogFailed, reloadPending, restorePending, hasMore, catalogErrorVisible, dateAscending;
 @property NSUInteger loadGeneration, nextOffset;
+@property BOOL pageVisible;
+@property NSUInteger applicationReloads, repairOffers;
 - (void)loadCatalog;
 - (void)toggleDateOrder;
 - (void)toggleBusinessStatusFilter;
@@ -173,18 +185,18 @@ enum { UITableViewRowAnimationNone };
 - (void)loadMoreIfNeeded;
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView;
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView;
-- (void)loadPage:(BOOL)append;
+- (void)requestPage:(BOOL)append repair:(BOOL)repair;
 - (void)updateRelativeOrderDateFilter;
 - (void)updateControls;
-- (NSDictionary *)currentSnapshot;
+- (NSDictionary *)snapshotForButton:(UIButton *)sender;
 - (void)reloadApplications;
 - (void)collapseSelector;
 - (void)perform:(NSString *)action request:(NSDictionary *)request;
 @end
 @implementation Controller
-@synthesize catalog=_catalog;
-- (void)reloadApplications { NSCAssert(NO,@"unexpected application reload"); }
+- (void)reloadApplications { self.applicationReloads++; self.reloadPending=NO; [self loadCatalog]; }
 - (void)collapseSelector {}
+- (void)offerIndexRepair { self.repairOffers++; }
 '''
 
 RESTORE = r'''
@@ -192,7 +204,12 @@ RESTORE = r'''
 @interface RestoreController : NSObject
 @property(strong) Service *service;
 @property(copy) void (^completion)(void);
-@property BOOL dismissed, retryCatalog, sameIDFV, requiresRecovery, requiresCurrentBackup, savePreference, completed;
+@property(copy) NSString *sheetTitle;
+@property(strong) UIView *snapshotName, *snapshotDate;
+@property(copy) NSString *expectedCurrentIDFV, *selectedIDFV;
+@property(strong) NSError *operationError;
+@property NSUInteger stateGeneration;
+@property BOOL dismissed, retryStateCheck, sameIDFV, requiresRecovery, requiresCurrentBackup, savePreference, completed;
 @property BOOL modalInPresentation;
 @property(strong) UIView *action, *saveCurrent, *status, *saveRow, *hint, *closeButton;
 @property(weak) RestoreController *presentingViewController, *presentedViewController;
@@ -206,6 +223,7 @@ RESTORE = r'''
 - (void)close;
 - (void)dismissViewControllerAnimated:(BOOL)animated completion:(void (^)(void))completion;
 @end
+static NSString *SHDWBackupDate(id value) { return [value description]; }
 static dispatch_block_t restoreDismissal;
 static void ScheduleRestoreDismissal(dispatch_time_t time, dispatch_queue_t queue, dispatch_block_t block) {
     (void)time; (void)queue; restoreDismissal = [block copy];
@@ -234,7 +252,7 @@ static Controller *Fixture(void) {
     for(NSString *key in @[@"searchField",@"status",@"table",@"tableHeight",@"selector",@"action",@"pagingSpinner",@"listBackground",@"listSpinner",@"selected",@"emptyIcon",@"sortButton",@"businessFilterButton"])
         [c setValue:[UIView new] forKey:key];
     c.sortButton.image=@"clock";
-    c.searchField.text=@""; c.liveIDFV=@"active"; c.selected.bundleIdentifier=@"fixture.app"; c.refreshCatalog=YES;
+    c.searchField.text=@""; c.liveIDFV=@"active"; c.selected.bundleIdentifier=@"fixture.app"; c.pageVisible=YES;
     c.table.bounds=CGRectMake(0,0,320,400); c.table.contentSize=CGSizeMake(320,1000);
     c.table.adjustedContentInset=(UIEdgeInsets){0,0,20,0};
     return c;
@@ -252,14 +270,14 @@ int main(void) { @autoreleasepool {
         RestoreController *restored=[RestoreController new], *presenter=[RestoreController new];
         restored.service=[Service new]; restored.action=[UIView new]; restored.action.symbol=[UIView new];
         restored.closeButton=[UIView new]; restored.hint=[UIView new]; restored.status=[UIView new];
-        restored.snapshot=@{@"idfv":@"saved"}; restored.completion=^{refreshes++;};
+        restored.action.enabled=YES; restored.saveRow=[UIView new]; restored.snapshot=@{@"idfv":@"saved"}; restored.completion=^{refreshes++;};
         restored.presentingViewController=presenter; presenter.presentedViewController=restored;
         [restored restore];
         if (manual) {
             NSError *failure=[NSError errorWithDomain:@"fixture" code:1 userInfo:nil];
             restored.service.operationCompletion(nil,failure);
             Check(!refreshes && !restoreDismissal && !restored.dismissed,@"failed restore stays open without refreshing the list");
-            [restored.service finishPage:Page(@[restored.snapshot],1,NO) error:nil];
+            [restored.service finishPage:@{@"selectedSnapshot":restored.snapshot, @"currentIDFV":@"active", @"currentSnapshot":@{}, @"restorePending":@NO} error:nil];
             Check(restored.action.enabled,@"failed restore can retry");
             [restored restore];
         }
@@ -269,6 +287,7 @@ int main(void) { @autoreleasepool {
               [restored.action.symbol.image isEqual:@"checkmark.circle"] && restored.hint.hidden,
               @"success immediately refreshes once while showing completion");
         Check(restoreDismissal!=nil,@"successful restore schedules dismissal");
+        restored.service.running=YES; // The completed sheet shares a service with the refreshing list.
         if (manual) {
             [restored close];
             Check(restored.dismissed && refreshes==1,@"manual close does not refresh again");
@@ -281,7 +300,7 @@ int main(void) { @autoreleasepool {
     NSDictionary *first=@{@"idfv":@"one"}, *second=@{@"idfv":@"two"};
     NSError *error=[NSError errorWithDomain:@"fixture" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Temporary query failure"}];
     [c loadCatalog];
-    Check(c.loading && s.offset==0 && s.refresh,@"first page request bounds/refresh");
+    Check(c.loading && s.offset==0 && !s.refresh,@"ordinary first page ran a database integrity check");
     Check(!c.action.showingWorking,@"catalog refresh must not animate the backup action");
     c.working=YES; [c updateControls];
     Check(c.action.showingWorking,@"actual operation must animate the backup action");
@@ -471,28 +490,123 @@ int main(void) { @autoreleasepool {
     page[@"currentIDFV"] = @"unbacked";
     page[@"currentSnapshot"] = @{};
     [c loadCatalog]; [s finishPage:page error:nil];
-    Check([c.liveIDFV isEqual:@"unbacked"] && !c.currentSnapshot,@"active identity is independent of a saved backup");
+    Check([c.liveIDFV isEqual:@"unbacked"] && !c.currentBackup,@"active identity is independent of a saved backup");
     page[@"currentIDFV"] = @"restored";
     [c loadCatalog]; [s finishPage:page error:nil];
     Check([c.liveIDFV isEqual:@"restored"],@"refresh directly applies the helper identity");
     page[@"currentIDFV"] = @"";
     [c loadCatalog]; [s finishPage:page error:nil];
-    Check(!c.liveIDFV,@"absent identity clears prior state");
+    Check(!c.liveIDFV && !c.currentBackup && !c.action.enabled && c.table.userInteractionEnabled &&
+          [c.catalog isEqual:@[first]],@"missing current ID must clear selection and keep saved rows accessible");
     RestoreController *retry = [RestoreController new];
     retry.service = [Service new]; retry.action = [UIView new]; retry.saveCurrent = [UIView new];
+    retry.saveRow = [UIView new]; retry.hint = [UIView new]; retry.snapshotName = [UIView new];
     retry.status = [UIView new]; retry.snapshot = @{@"idfv":@"saved"};
     retry.savePreference = YES; retry.requiresRecovery = YES; retry.saveCurrent.on = NO;
     NSMutableDictionary *rechecked = [Page(@[],0,NO) mutableCopy];
     rechecked[@"currentSnapshot"] = @{};
+    rechecked[@"selectedSnapshot"] = @{@"idfv":@"saved", @"title":@"Fresh title"};
     [retry refreshRecoveryState]; [retry.service finishPage:nil error:error];
-    Check(retry.action.enabled && [retry.action.text isEqual:@"Try again"] && !retry.status.hidden,
+    Check(retry.action.enabled && [retry.action.text isEqual:@"Check status"] && !retry.status.hidden,
           @"catalog failure stranded the restore sheet");
-    [retry refreshRecoveryState]; [retry.service finishPage:rechecked error:nil];
+    [retry restore];
+    Check(!retry.service.writes && !retry.service.requests && retry.service.stateRequests == 2 &&
+          [retry.service.selectedID isEqual:@"saved"], @"retry of a status failure issued a write or a list request");
+    [retry.service finishPage:rechecked error:nil];
+    Check([retry.snapshotName.text isEqual:@"Fresh title"], @"off-page title stale after recheck");
     Check(!retry.requiresRecovery && retry.action.enabled && retry.saveCurrent.on,
           @"interrupted helper without a journal discarded the original save choice");
     retry.savePreference = NO;
     [retry refreshRecoveryState]; [retry.service finishPage:rechecked error:nil];
     Check(!retry.saveCurrent.on, @"refresh overrode an explicit discard choice");
+    retry.operationError = [NSError errorWithDomain:@"fixture" code:2
+                                          userInfo:@{@"outcomeUnknown":@YES, NSLocalizedDescriptionKey:@"write uncertain"}];
+    [retry applyEnvironment:rechecked]; [retry restore];
+    Check(!retry.action.enabled && !retry.service.writes, @"unknown outcome replayed a mutation");
+    [retry refreshRecoveryState]; [retry.service finishPage:nil error:error];
+    Check(retry.hint.hidden && [retry.status.text containsString:@"write uncertain"] &&
+          [retry.status.text containsString:error.localizedDescription], @"status failure lost the original operation error");
+    [retry restore]; [retry.service finishPage:rechecked error:nil];
+    Check(!retry.status.hidden && [retry.status.text isEqual:@"write uncertain"] && !retry.action.enabled,
+          @"successful status recheck hid an unknown write result");
+    retry.operationError = nil;
+    rechecked[@"selectedSnapshot"] = @{@"idfv":@"saved",@"owner":@"rv"};
+    [retry applyEnvironment:rechecked]; [retry restore];
+    Check(!retry.action.enabled && [retry.hint.text isEqual:@"Controlled by RV"] && !retry.service.writes,
+          @"owner change left stale access");
+    rechecked[@"selectedSnapshot"] = @{@"idfv":@"saved"};
+    [retry applyEnvironment:rechecked];
+    retry.saveCurrent.on = NO;
+    [retry enteredForeground:nil];
+    rechecked[@"currentIDFV"] = @"another";
+    [retry.service finishPage:rechecked error:nil]; [retry restore];
+    Check(!retry.action.enabled && retry.savePreference && !retry.service.writes && [retry.expectedCurrentIDFV isEqual:@"active"],
+          @"discard decision was reused for a different current environment");
+    rechecked[@"currentIDFV"] = @"active";
+    rechecked[@"selectedSnapshot"] = @{};
+    [retry applyEnvironment:rechecked]; [retry restore];
+    Check(!retry.action.enabled && !retry.snapshot.count && !retry.service.writes &&
+          [retry.hint.text isEqual:@"Backup unavailable"], @"deleted selection used old metadata");
+
+    [c loadCatalog]; [s finishPage:Page(@[first],1,YES) error:nil];
+    UIView *row=[UIView new]; c.table.visibleCells=@[row];
+    [c loadMore];
+    Check(!row.userInteractionEnabled && c.table.userInteractionEnabled, @"paging allowed row actions or blocked scrolling");
+    [s finishPage:pending error:nil];
+    Check(c.loading && !c.loadingMore && s.offset==0, @"same-ID pending transition appended stale rows");
+    [s finishPage:pending error:nil];
+    Check(c.restorePending && !c.catalog.count && row.userInteractionEnabled, @"replacement page left stale controls");
+    Controller *same=Fixture(); Service *existing=same.service;
+    NSDictionary *unchanged=Page(@[first],1,NO);
+    [same loadCatalog]; [existing finishPage:unchanged error:nil];
+    NSUInteger tableReloads=same.table.tableReloads;
+    [same loadCatalog];
+    Check(!same.table.userInteractionEnabled && same.catalog.count==1,@"same-app page reload should keep visible rows inactive");
+    [existing finishPage:unchanged error:nil];
+    Check(same.table.tableReloads==tableReloads && same.table.userInteractionEnabled,@"identical page caused a table rebuild");
+    NSMutableDictionary *newActive=unchanged.mutableCopy; newActive[@"currentIDFV"]=@"one";
+    [same loadCatalog]; [existing finishPage:newActive error:nil];
+    Check(same.table.tableReloads==tableReloads+1,@"changed active row was not repainted");
+    [same perform:@"edit" request:@{}]; same.reloadPending=YES;
+    NSUInteger pages=existing.requests;
+    existing.operationCompletion(@{},nil);
+    Check(!same.reloadPending && same.applicationReloads==1 && existing.requests==pages+1 && !existing.refresh,
+          @"edit with a deferred foreground reload did not coalesce its refresh");
+    [existing finishPage:newActive error:nil];
+    Check(existing.requests==pages+1 && !same.loading,@"edit issued two sequential page loads");
+    same.pageVisible=NO; same.hasMore=YES;
+    [same loadCatalog]; [same loadMore];
+    Check(existing.requests==pages+1,@"hidden page performed list work");
+    same.pageVisible=YES; [same loadCatalog];
+    same.pageVisible=NO; same.queryPending=YES;
+    [existing finishPage:unchanged error:nil];
+    Check(existing.requests==pages+2 && !same.loading,@"hidden completion issued a new query");
+    Controller *rowController=Fixture();
+    row=[UIView new]; row.businessButton=[UIView new]; row.actionsButton=[UIView new];
+    rowController.table.visibleCells=@[row]; row.cellPath=[NSIndexPath indexPathForRow:1 inSection:0];
+    row.snapshot=@{@"idfv":@"B"}; rowController.catalog=@[@{@"idfv":@"A"},row.snapshot];
+    Check([rowController snapshotForButton:row.businessButton]==row.snapshot &&
+          [rowController snapshotForButton:row.actionsButton]==row.snapshot,@"visible buttons should target the configured snapshot");
+    rowController.loading=YES;
+    Check(![rowController snapshotForButton:row.businessButton],@"row action accepted during a refresh");
+    rowController.loading=NO;
+    row.cellPath=[NSIndexPath indexPathForRow:0 inSection:0];
+    Check(![rowController snapshotForButton:row.actionsButton],@"stale row targeted another backup");
+    row.snapshot=rowController.catalog[0];
+    Check([rowController snapshotForButton:row.actionsButton]==row.snapshot,@"reused row retained previous action target");
+    rowController.table.visibleCells=@[];
+    Check(![rowController snapshotForButton:row.businessButton],@"offscreen button targeted an old backup");
+    Controller *broken=Fixture(); Service *brokenService=broken.service;
+    NSError *corrupt=[NSError errorWithDomain:@"fixture" code:1 userInfo:@{@"errorCode":@"index_corrupt"}];
+    [broken loadCatalog]; [brokenService finishPage:nil error:error];
+    Check(!broken.repairOffers,@"ordinary read failure offered a destructive rebuild");
+    [broken loadCatalog]; [brokenService finishPage:nil error:corrupt];
+    Check(broken.repairOffers==1 && !brokenService.refresh && !brokenService.pageCompletion && broken.catalogFailed,
+          @"confirmed corruption must offer repair without automatically rebuilding");
+    [broken requestPage:NO repair:YES];
+    Check(brokenService.refresh && brokenService.offset==0,@"explicit recovery must verify and reload the first page");
+    [brokenService finishPage:nil error:corrupt];
+    Check(broken.repairOffers==1 && broken.catalogFailed,@"failed repair repeated the destructive offer");
     if(failures)return 1;
     puts("backup pagination: real scroll callbacks, bounded auto paging, spinner, retry, query recovery and operation messages passed");
 } return 0; }
@@ -504,11 +618,11 @@ def main():
         raise SystemExit("This optional check requires macOS Foundation")
     source = SOURCE.read_text()
     signatures = [
-        "- (void)setCatalog:", "- (void)toggleDateOrder {", "- (void)toggleRegion {", "- (void)loadCatalog {", "- (void)loadMore {",
+        "- (void)toggleDateOrder {", "- (void)toggleRegion {", "- (void)loadCatalog {", "- (void)loadMore {",
         "- (NSString *)effectiveBusinessFilter {", "- (void)toggleBusinessStatusFilter {", "- (void)updateBusinessFilterMenu {",
         "- (void)loadMoreIfNeeded {", "- (void)scrollViewDidScroll:",
         "- (void)scrollViewWillBeginDragging:",
-        "- (void)updateRelativeOrderDateFilter", "- (void)loadPage:", "- (NSDictionary *)currentSnapshot",
+        "- (void)updateRelativeOrderDateFilter", "- (void)requestPage:", "- (NSDictionary *)snapshotForButton:",
         "- (void)updateControls {", "- (void)perform:",
     ]
     presentation = (ROOT / "src/Shadow.app/Services/BackupPresentation.m").read_text()
@@ -522,7 +636,9 @@ def main():
     prelude = PRELUDE.replace("#include <stdlib.h>", "#include <stdlib.h>\n" + bounds)
     code = (prelude + "\n".join(method(source, s) for s in signatures)
             + RESTORE + method(source, "- (void)notifyCompletion {")
-            + method(source, "- (void)close {") + method(source, "- (void)refreshRecoveryState {")
+            + method(source, "- (void)close {") + method(source, "- (void)enteredForeground:")
+            + method(source, "- (void)applyEnvironment:")
+            + method(source, "- (void)refreshRecoveryState {")
             + method(source, "- (void)restore {") + SCENARIOS)
     with tempfile.TemporaryDirectory(prefix="shadow-backup-pagination-") as directory:
         temp = Path(directory)

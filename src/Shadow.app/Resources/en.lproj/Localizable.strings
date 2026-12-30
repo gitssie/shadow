@@ -176,6 +176,11 @@
 
 "Finish verification" = "Finish verification";
 "Verify the restored data and finish the interrupted operation." = "Verify the restored data and finish the interrupted operation.";
+"Finish the interrupted operation in Backups before cleaning." = "Finish the interrupted operation in Backups before cleaning.";
+"The current environment changed. Close this window and check Backups." = "The current environment changed. Close this window and check Backups.";
+"Check the backup before cleaning again." = "Check the backup before cleaning again.";
+"Check status" = "Check status";
+"Close this window and check the backup before trying again." = "Close this window and check the backup before trying again.";
 "Backup unavailable" = "Backup unavailable";
 
 "Container data" = "Container data";
@@ -386,3 +391,10 @@
 "Invalid order date range." = "Invalid order date range.";
 
 "Only backups marked as Dead account can be deleted." = "Only backups marked as Dead account can be deleted.";
+"Backup index is corrupt." = "Backup index is corrupt.";
+"Rebuild backup index?" = "Rebuild backup index?";
+"Rebuilding uses existing backups for all apps. Business status, order dates and business notes stored only in the index may be lost." = "Rebuilding uses existing backups for all apps. Business status, order dates and business notes stored only in the index may be lost.";
+"Rebuild index" = "Rebuild index";
+"Invalid current IDFV" = "Invalid current IDFV";
+"Cannot synchronize current Shadow identity" = "Cannot synchronize current Shadow identity";
+"Cannot verify backup index." = "Cannot verify backup index.";
